@@ -233,14 +233,32 @@ describe.each(LANGUAGES)("add drive (%s)", (lng) => {
     });
   });
 
-  it("refuses a folder that is not empty", async () => {
+  it("allows a non-empty mirror folder but refuses it in on-demand mode", async () => {
     cloudreveServer();
-    mockCommands({ is_dir_empty: () => false });
+    mockCommands({ is_dir_empty: () => false, add_drive: () => null });
     dialog.open.mockResolvedValueOnce("/Users/alice/Documents");
     const { user } = await reachFinalStep(lng);
+    const mirror = screen.getByRole("button", { name: s.mirror });
+    const onDemand = screen.getByRole("button", { name: `${s.onDemand} ${s.beta}` });
+    const finish = screen.getByRole("button", { name: s.finish });
+
+    await user.click(onDemand);
     await user.click(screen.getByRole("button", { name: s.browse }));
     expect(await screen.findByText(s.notEmpty)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: s.finish })).toBeDisabled();
+    expect(finish).toBeDisabled();
+
+    await user.click(mirror);
+    expect(screen.queryByText(s.notEmpty)).not.toBeInTheDocument();
+    expect(finish).toBeEnabled();
+    await user.click(onDemand);
+    expect(screen.getByText(s.notEmpty)).toBeInTheDocument();
+    expect(finish).toBeDisabled();
+    await user.click(mirror);
+    await user.click(finish);
+    expect(await screen.findByText(s.success)).toBeInTheDocument();
+    expect(callsTo("add_drive")[0]).toMatchObject({
+      config: { local_path: "/Users/alice/Documents", mode: "full_mirror" },
+    });
   });
 
   it("keeps the user on the last step with the reason when adding fails", async () => {
