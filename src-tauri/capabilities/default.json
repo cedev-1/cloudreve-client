@@ -16,7 +16,7 @@
     "opener:default",
     {
       "identifier": "http:default",
-      "allow": [{ "url": "http://**" }, { "url": "https://**" }]
+      "allow": [{ "url": "http://*:*" }, { "url": "https://*:*" }]
     },
     "dialog:default",
     "core:window:allow-close",
