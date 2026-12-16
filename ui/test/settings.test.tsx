@@ -336,6 +336,7 @@ describe.each(LANGUAGES)("settings (%s)", (lng) => {
       get_general_settings: () => generalSettings,
       set_auto_start: (args) => args!.enabled,
       set_heartbeat_interval: () => null,
+      set_log_retention_days: () => null,
     });
     const { user } = await renderApp("/settings", lng);
     await user.click(screen.getByRole("button", { name: s.general }));
@@ -355,9 +356,9 @@ describe.each(LANGUAGES)("settings (%s)", (lng) => {
     fireEvent.change(heartbeat, { target: { value: "7" } });
     await waitFor(() => expect(heartbeat).toHaveValue(10));
     expect(callsTo("set_heartbeat_interval")).toEqual([{ secs: 10 }]);
-    // Language "auto" (null in the config), log level, kept log files.
+    // Language "auto" (null in the config), log level, days of logs kept.
     const selects = screen.getAllByRole("combobox");
-    expect(selects.map((el) => el.textContent)).toEqual([s.languageAuto, "Info", "5"]);
+    expect(selects.map((el) => el.textContent)).toEqual([s.languageAuto, "Info", "7"]);
 
     await user.click(selects[0]);
     const listbox = await screen.findByRole("listbox");
@@ -365,6 +366,10 @@ describe.each(LANGUAGES)("settings (%s)", (lng) => {
       expect(within(listbox).getByRole("option", { name })).toBeInTheDocument();
     }
     await user.keyboard("{Escape}");
+
+    await user.click(selects[2]);
+    await user.click(await screen.findByRole("option", { name: "14" }));
+    await waitFor(() => expect(callsTo("set_log_retention_days")).toEqual([{ days: 14 }]));
 
     const autoStart = screen.getByText(s.autoStart).parentElement!.parentElement!;
     const toggle = within(autoStart).getByRole("switch");

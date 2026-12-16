@@ -186,7 +186,7 @@ applies and the setting stays editable in the UI.
 | `heartbeat_interval_secs` | int, 10-120 | `15` | Seconds between server connectivity checks. |
 | `log_to_file` | bool | `true` | Write logs to `~/.cloudreve/logs`. |
 | `log_level` | `"trace"` ... `"error"` | `"info"` | Log verbosity. |
-| `log_max_files` | positive int | `5` | Rotated log files kept. |
+| `log_retention_days` | positive int | `7` | Days of logs kept, one file per day (formerly `log_max_files`). |
 
 Any other key is written as-is (freeform), for settings added to the app later. The app drops keys
 it doesn't know the next time it saves its config.

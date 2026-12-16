@@ -131,11 +131,11 @@ in
         [ "$(stat -c %a "$HOME/.cloudreve")" = 700 ] || fail "config dir mode is $(stat -c %a "$HOME/.cloudreve")"
 
         # 2. existing config edited in the UI: managed keys win, the rest is kept
-        echo '{"language":"de","log_level":"debug","log_max_files":7,"fast_popup_launch":false}' > "$cfg"
+        echo '{"language":"de","log_level":"debug","log_retention_days":7,"fast_popup_launch":false}' > "$cfg"
         cloudreve-client-merge-config managed.json "$cfg"
         [ "$(jq -r .language "$cfg")" = fr ] || fail "managed language did not win"
         [ "$(jq -r .log_level "$cfg")" = warn ] || fail "managed log_level did not win"
-        [ "$(jq -r .log_max_files "$cfg")" = 7 ] || fail "unmanaged log_max_files was lost"
+        [ "$(jq -r .log_retention_days "$cfg")" = 7 ] || fail "unmanaged log_retention_days was lost"
         [ "$(jq -r .fast_popup_launch "$cfg")" = false ] || fail "unmanaged fast_popup_launch was lost"
 
         # 3. nothing to change: the file is not rewritten
@@ -200,14 +200,14 @@ in
 
         export HOME=$PWD/home
         mkdir -p $HOME/.cloudreve
-        echo '{"language":"de","log_max_files":7,"fast_popup_launch":false}' > $HOME/.cloudreve/config.json
+        echo '{"language":"de","log_retention_days":7,"fast_popup_launch":false}' > $HOME/.cloudreve/config.json
 
         ${activationScript managed}
         cfg=$HOME/.cloudreve/config.json
         jq -e '.language == "fr" and .log_level == "warn" and .heartbeat_interval_secs == 30
                and .notify_file_conflict == false and .notify_connection_status == false' "$cfg" \
           || fail "managed settings not applied: $(cat "$cfg")"
-        jq -e '.log_max_files == 7 and .fast_popup_launch == false' "$cfg" \
+        jq -e '.log_retention_days == 7 and .fast_popup_launch == false' "$cfg" \
           || fail "unmanaged settings lost: $(cat "$cfg")"
         jq -e 'has("log_to_file") | not' "$cfg" || fail "an unset option was written: $(cat "$cfg")"
 

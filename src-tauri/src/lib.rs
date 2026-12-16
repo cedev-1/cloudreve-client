@@ -389,7 +389,7 @@ pub fn run() {
             commands::set_auto_install_updates,
             commands::set_log_to_file,
             commands::set_log_level,
-            commands::set_log_max_files,
+            commands::set_log_retention_days,
             commands::set_language,
             commands::open_log_folder,
             commands::get_user_profile,

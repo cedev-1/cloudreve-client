@@ -188,7 +188,7 @@ export const generalSettings = {
   fast_popup_launch: true,
   log_to_file: true,
   log_level: "info",
-  log_max_files: 5,
+  log_retention_days: 7,
   log_dir: "/Users/alice/.cloudreve/logs",
   language: null,
   heartbeat_interval: 15,

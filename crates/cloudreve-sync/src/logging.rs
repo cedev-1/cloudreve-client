@@ -50,7 +50,7 @@ impl LogConfig {
             Self {
                 log_dir: ConfigManager::get_log_dir(),
                 file_prefix: "cloudreve-sync".to_string(),
-                retention_days: config.log_max_files,
+                retention_days: config.log_retention_days,
                 log_to_file: config.log_to_file,
                 log_level: config.log_level.as_str().to_string(),
             }

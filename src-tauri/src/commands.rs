@@ -573,7 +573,7 @@ pub async fn get_general_settings() -> CommandResult<GeneralSettings> {
         fast_popup_launch: config.fast_popup_launch,
         log_to_file: config.log_to_file,
         log_level: config.log_level.as_str().to_string(),
-        log_max_files: config.log_max_files,
+        log_retention_days: config.log_retention_days,
         log_dir: ConfigManager::get_log_dir().display().to_string(),
         language: config.language,
         heartbeat_interval: config.heartbeat_interval_secs,
@@ -590,7 +590,7 @@ pub struct GeneralSettings {
     pub fast_popup_launch: bool,
     pub log_to_file: bool,
     pub log_level: String,
-    pub log_max_files: usize,
+    pub log_retention_days: usize,
     pub log_dir: String,
     pub language: Option<String>,
     pub heartbeat_interval: u64,
@@ -618,8 +618,8 @@ pub async fn set_log_level(level: String) -> CommandResult<()> {
 }
 
 #[tauri::command]
-pub async fn set_log_max_files(max_files: usize) -> CommandResult<()> {
-    ConfigManager::get().set_log_max_files(max_files).map_err(|e| e.to_string())
+pub async fn set_log_retention_days(days: usize) -> CommandResult<()> {
+    ConfigManager::get().set_log_retention_days(days).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

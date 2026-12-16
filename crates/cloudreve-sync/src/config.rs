@@ -60,8 +60,8 @@ pub struct AppConfig {
     pub log_to_file: bool,
     /// Log level (trace, debug, info, warn, error)
     pub log_level: LogLevel,
-    /// Maximum number of log files to keep
-    pub log_max_files: usize,
+    /// Number of days of log files to keep (one file per day)
+    pub log_retention_days: usize,
     /// Language/locale setting (e.g., "en-US", "zh-CN"). None means use system default.
     pub language: Option<String>,
     /// Heartbeat interval in seconds for checking server connectivity (10-120)
@@ -87,7 +87,7 @@ impl Default for AppConfig {
             fast_popup_launch: true,
             log_to_file: true,
             log_level: LogLevel::Info,
-            log_max_files: 5,
+            log_retention_days: 7,
             language: None,
             heartbeat_interval_secs: 15,
             check_updates_on_startup: true,
@@ -118,6 +118,20 @@ fn migrate_defaults(config: &mut AppConfig) -> bool {
     }
     config.defaults_version = CURRENT_DEFAULTS_VERSION;
     true
+}
+
+/// Keys renamed since an older version, read under their new name.
+///
+/// `log_max_files` counted daily log files, so it already was a number of
+/// days: it becomes `log_retention_days` unless the file has that key too
+/// (the Nix modules can write the new key next to the old one the app saved).
+fn rename_legacy_keys(value: &mut serde_json::Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    if let Some(old) = object.remove("log_max_files") {
+        object.entry("log_retention_days").or_insert(old);
+    }
 }
 
 /// Thread-safe configuration manager that persists settings to JSON
@@ -170,8 +184,11 @@ impl ConfigManager {
         let content = fs::read_to_string(path).context("Failed to read config file")?;
 
         // serde's #[serde(default)] handles missing fields automatically
-        let mut config: AppConfig =
+        let mut value: serde_json::Value =
             serde_json::from_str(&content).context("Failed to parse config file")?;
+        rename_legacy_keys(&mut value);
+        let mut config: AppConfig =
+            serde_json::from_value(value).context("Failed to parse config file")?;
         if migrate_defaults(&mut config) {
             tracing::info!(target: "config", log_level = config.log_level.as_str(), "Migrated saved defaults");
         }
@@ -334,18 +351,19 @@ impl ConfigManager {
         })
     }
 
-    /// Get the max log files
-    pub fn log_max_files(&self) -> usize {
+    /// Get the number of days of logs to keep
+    pub fn log_retention_days(&self) -> usize {
         self.config
             .read()
-            .map(|c| c.log_max_files)
-            .unwrap_or(5)
+            .map(|c| c.log_retention_days)
+            .unwrap_or(7)
     }
 
-    /// Set the max log files
-    pub fn set_log_max_files(&self, max_files: usize) -> Result<()> {
+    /// Set the number of days of logs to keep
+    pub fn set_log_retention_days(&self, days: usize) -> Result<()> {
+        anyhow::ensure!(days > 0, "Logs must be kept for at least one day");
         self.update(|config| {
-            config.log_max_files = max_files;
+            config.log_retention_days = days;
         })
     }
 
@@ -487,6 +505,24 @@ mod tests {
     fn debug_managed_by_the_nix_modules_is_kept() {
         let config = load(r#"{"language": "de", "log_level": "debug", "defaults_version": 1}"#);
         assert_eq!(config.log_level, LogLevel::Debug);
+    }
+
+    /// `log_max_files` counted one file per day: the number carries over.
+    #[test]
+    fn the_old_log_file_count_becomes_the_retention_in_days() {
+        assert_eq!(load(r#"{"log_max_files": 3}"#).log_retention_days, 3);
+        assert_eq!(load(r#"{"log_retention_days": 14}"#).log_retention_days, 14);
+        assert_eq!(load("{}").log_retention_days, 7);
+    }
+
+    /// Both keys can be in the file when the Nix modules manage the new one:
+    /// the new one wins, and the file still parses.
+    #[test]
+    fn the_new_retention_key_wins_over_the_old_one() {
+        let config = load(r#"{"log_max_files": 5, "log_retention_days": 30}"#);
+        assert_eq!(config.log_retention_days, 30);
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(!saved.contains("log_max_files"), "{saved}");
     }
 
     #[test]
