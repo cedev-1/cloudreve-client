@@ -169,6 +169,8 @@ async fn warn_if_sync_will_not_fit(mount: &Mount, local_root: &PathBuf, needed: 
 /// - `(false, true, false)` : new local file → upload
 /// - `(false, false, true)` : new remote file → download
 /// - `(false, true, true)` : exists on both sides, not yet tracked → mark as synced in DB
+///   when the sizes match, else flag a conflict (a folder that already had
+///   files when the drive was added, or a drive re-added on its old folder)
 /// - `(true, true, true)` : already in sync, SSE handles live changes
 ///
 /// Paths a queued delete or move is about to act on are left alone.
@@ -403,9 +405,14 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
                     mount.task_queue.enqueue(payload).await?;
                 }
             }
-            // Exists on both sides but not tracked → mark as synced in DB (no transfer needed)
+            // Exists on both sides but not tracked → mark as synced in DB (no
+            // transfer needed). Sizes that differ mean two different files:
+            // the user picks one, as for an edit on both sides.
             (false, true, true) => {
                 if let (Some(rf), Some(uuid)) = (remote_map.get(rel), drive_uuid) {
+                    let local_size = std::fs::metadata(&local_path).ok().map(|m| m.len());
+                    // A listed size is final only once the upload is done.
+                    let differs = !is_uploading(rf) && local_size.is_some_and(|len| len != rf.size as u64);
                     let parse_ts = |s: &str| -> i64 {
                         chrono::DateTime::parse_from_rfc3339(s).map(|dt| dt.timestamp()).unwrap_or(0)
                     };
@@ -419,6 +426,24 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
                         .inventory
                         .upsert(&entry)
                         .context("Failed to mark existing file as synced in inventory")?;
+                    if differs {
+                        tracing::warn!(
+                            target: "drive::sync",
+                            path = %rel.display(),
+                            local_size,
+                            remote_size = rf.size,
+                            "Conflict detected: a file not yet synced differs between local and remote"
+                        );
+                        mount
+                            .inventory
+                            .mark_as_conflicted(
+                                &path_str,
+                                Some(crate::inventory::ConflictState::Pending),
+                            )
+                            .context("Failed to persist conflict state in inventory")?;
+                        crate::utils::toast::send_conflict_toast(&mount.id, &local_path, None);
+                        mount.task_queue.notifier().notify();
+                    }
                 }
             }
             // Already tracked and present everywhere → check for modifications

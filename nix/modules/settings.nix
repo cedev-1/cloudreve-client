@@ -101,19 +101,28 @@ in
           "error"
         ]) "info" "Log verbosity.";
 
-        log_max_files = managed types.ints.positive "5" "Number of rotated log files kept.";
+        log_retention_days = managed types.ints.positive "7" "Days of logs kept, one file per day.";
       };
     };
   };
 
   # The JSON object to merge: unmanaged (null) options dropped, `"system"`
-  # language mapped to the app's own representation (JSON null).
+  # language mapped to the app's own representation (JSON null), and
+  # `log_max_files` (renamed, still accepted as a freeform key) written under
+  # its new name: the app ignores it next to a `log_retention_days`.
   render =
     settings:
     let
       set = lib.filterAttrs (_: v: v != null) settings;
+      legacy = lib.optionalAttrs (set ? log_max_files) (
+        lib.warn "programs.cloudreve-client.settings.log_max_files is renamed to log_retention_days" {
+          log_retention_days = set.log_retention_days or set.log_max_files;
+        }
+      );
     in
-    set // lib.optionalAttrs ((set.language or null) == "system") { language = null; };
+    removeAttrs set [ "log_max_files" ]
+    // legacy
+    // lib.optionalAttrs ((set.language or null) == "system") { language = null; };
 
   file = name: settings: jsonFormat.generate name settings;
 }

@@ -14,7 +14,7 @@ fn log_crate_records_reach_the_log_file() {
     let guard = cloudreve_sync::logging::init_logging(LogConfig {
         log_dir: dir.path().to_path_buf(),
         file_prefix: "bridge".to_string(),
-        max_files: 2,
+        retention_days: 2,
         log_to_file: true,
         log_level: "info".to_string(),
     })

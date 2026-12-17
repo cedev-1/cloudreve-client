@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
-use chrono::Datelike;
 use std::sync::OnceLock;
+
+mod daily;
 use tracing_subscriber::{
     EnvFilter,
     fmt,
@@ -17,8 +18,8 @@ pub struct LogConfig {
     pub log_dir: PathBuf,
     /// Prefix for log file names
     pub file_prefix: String,
-    /// Maximum number of log files to keep (rotation)
-    pub max_files: usize,
+    /// Number of days of log files to keep (one file per day)
+    pub retention_days: usize,
     /// Whether to write logs to file
     pub log_to_file: bool,
     /// Log level filter string
@@ -34,7 +35,7 @@ impl Default for LogConfig {
         Self {
             log_dir,
             file_prefix: "cloudreve-sync".to_string(),
-            max_files: 5,
+            retention_days: 7,
             log_to_file: true,
             log_level: "info".to_string(),
         }
@@ -49,7 +50,7 @@ impl LogConfig {
             Self {
                 log_dir: ConfigManager::get_log_dir(),
                 file_prefix: "cloudreve-sync".to_string(),
-                max_files: config.log_max_files,
+                retention_days: config.log_retention_days,
                 log_to_file: config.log_to_file,
                 log_level: config.log_level.as_str().to_string(),
             }
@@ -65,7 +66,7 @@ static FILE_LOGGING_ENABLED: OnceLock<std::sync::RwLock<bool>> = OnceLock::new()
 /// Initialize the logging system with both file and stdout output
 ///
 /// This sets up:
-/// - File logging with rotation (max 5 files by default)
+/// - File logging, one file per day, kept `retention_days` days (see `daily`)
 /// - Stdout logging with colors
 /// - Component-specific log targets (api, drive, events, sync)
 /// - Configurable log levels via RUST_LOG environment variable
@@ -93,33 +94,35 @@ static FILE_LOGGING_ENABLED: OnceLock<std::sync::RwLock<bool>> = OnceLock::new()
 /// RUST_LOG=api::drives=debug cargo run
 /// ```
 pub fn init_logging(config: LogConfig) -> Result<LogGuard> {
-    // Ensure log directory exists
-    std::fs::create_dir_all(&config.log_dir).context("Failed to create log directory")?;
-
-    // Store file logging state
-    FILE_LOGGING_ENABLED.get_or_init(|| std::sync::RwLock::new(config.log_to_file));
-
     // RUST_LOG, when set, replaces the whole filter (dependency caps included).
     let rust_log_set = std::env::var_os("RUST_LOG").is_some();
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(filter_directives(&config.log_level)));
 
     // The file is what users send with a bug report: plain text, no color
-    // escapes. Its size is bounded by `max_files` days of at most
-    // `DAILY_LOG_CAP_BYTES` each (`SizeCappedWriter`).
-    let (file_layer, worker_guard) = if config.log_to_file {
-        let file_appender = tracing_appender::rolling::RollingFileAppender::builder()
-            .rotation(tracing_appender::rolling::Rotation::DAILY)
-            .filename_prefix(&config.file_prefix)
-            .filename_suffix("log")
-            .max_log_files(config.max_files)
-            .build(&config.log_dir)
-            .context("Failed to create file appender")?;
-        // Same day boundary as the appender's own rotation (UTC dates).
-        let capped = SizeCappedWriter::new(file_appender, DAILY_LOG_CAP_BYTES, || {
-            chrono::Utc::now().date_naive().num_days_from_ce() as u32
-        });
-        let (non_blocking_file, worker_guard) = tracing_appender::non_blocking(capped);
+    // escapes. A log folder that cannot be written to must not keep the app
+    // from starting: the logs then go to stdout.
+    let file_writer = if config.log_to_file {
+        match daily::DailyWriter::new(
+            config.log_dir.clone(),
+            config.file_prefix.clone(),
+            config.retention_days,
+            || chrono::Utc::now().date_naive(),
+        ) {
+            Ok(writer) => Some(writer),
+            Err(error) => {
+                eprintln!("Cannot write logs to {}, using stdout: {error}", config.log_dir.display());
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let log_to_file = file_writer.is_some();
+    FILE_LOGGING_ENABLED.get_or_init(|| std::sync::RwLock::new(log_to_file));
+
+    let (file_layer, worker_guard) = if let Some(file_writer) = file_writer {
+        let (non_blocking_file, worker_guard) = tracing_appender::non_blocking(file_writer);
         let layer = fmt::layer()
             .compact()
             .with_writer(non_blocking_file)
@@ -138,7 +141,7 @@ pub fn init_logging(config: LogConfig) -> Result<LogGuard> {
     // Nobody reads the stdout of a GUI app launched from the Dock or a
     // desktop entry: only a development build, or someone who asked for
     // logs on the terminal with RUST_LOG, gets them there.
-    let stdout_layer = (cfg!(debug_assertions) || rust_log_set || !config.log_to_file).then(|| {
+    let stdout_layer = (cfg!(debug_assertions) || rust_log_set || !log_to_file).then(|| {
         fmt::layer()
             .compact()
             .with_target(true)
@@ -154,13 +157,14 @@ pub fn init_logging(config: LogConfig) -> Result<LogGuard> {
         .with(env_filter)
         .with(file_layer)
         .with(stdout_layer)
-        .init();
+        .try_init()
+        .context("Failed to install the logging subscriber")?;
 
     tracing::info!(
         target: "main",
         log_dir = %config.log_dir.display(),
-        max_files = config.max_files,
-        log_to_file = config.log_to_file,
+        retention_days = config.retention_days,
+        log_to_file,
         log_level = %config.log_level,
         "Logging system initialized"
     );
@@ -169,13 +173,6 @@ pub fn init_logging(config: LogConfig) -> Result<LogGuard> {
         _worker_guard: worker_guard,
     })
 }
-
-/// Upper bound on one day's log file. A loop logging the same failure over
-/// and over (a server answering every upload with an error, a dead mount
-/// polled by Finder) must not fill the disk: past this, the rest of the day
-/// is dropped. With the default `log_max_files` that bounds the whole log
-/// directory to a few hundred MiB.
-const DAILY_LOG_CAP_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The filter used when RUST_LOG is not set: the user's level for the app,
 /// with the dependencies that log every request capped. `nfs3_server` logs
@@ -187,52 +184,6 @@ fn filter_directives(user_level: &str) -> String {
         "{user_level},nfs3_server=warn,nfs3_server::mount_handlers=error,hyper_util=warn,hyper=warn,\
          reqwest=warn,globset=warn,tauri_runtime_wry=warn,fuser=warn"
     )
-}
-
-/// A writer that stops forwarding once `cap` bytes were written on the
-/// current day (as told by `day`), writes one line saying so, and resumes
-/// when the day changes — i.e. when the rolling appender behind it starts
-/// a new file.
-struct SizeCappedWriter<W, D> {
-    inner: W,
-    cap: u64,
-    day: D,
-    current_day: u32,
-    written: u64,
-    announced: bool,
-}
-
-impl<W: std::io::Write, D: Fn() -> u32> SizeCappedWriter<W, D> {
-    fn new(inner: W, cap: u64, day: D) -> Self {
-        let current_day = day();
-        Self { inner, cap, day, current_day, written: 0, announced: false }
-    }
-}
-
-impl<W: std::io::Write, D: Fn() -> u32> std::io::Write for SizeCappedWriter<W, D> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let today = (self.day)();
-        if today != self.current_day {
-            self.current_day = today;
-            self.written = 0;
-            self.announced = false;
-        }
-        if self.written >= self.cap {
-            if !self.announced {
-                self.announced = true;
-                self.inner.write_all(b"--- daily log size limit reached, dropping further lines until tomorrow ---\n")?;
-            }
-            // Report success: the logging pipeline must never fail over this.
-            return Ok(buf.len());
-        }
-        self.inner.write_all(buf)?;
-        self.written += buf.len() as u64;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
 }
 
 /// Update the log level setting (note: requires restart to take effect)
@@ -277,7 +228,7 @@ mod tests {
     fn test_default_log_config() {
         let config = LogConfig::default();
         assert_eq!(config.file_prefix, "cloudreve-sync");
-        assert_eq!(config.max_files, 5);
+        assert_eq!(config.retention_days, 7);
         assert!(config.log_to_file);
         assert_eq!(config.log_level, "info");
     }
@@ -339,29 +290,5 @@ mod tests {
             tracing::warn!(target: "drive::sync", "trouble");
         });
         assert!(!out.contains("routine") && out.contains("trouble"), "{out}");
-    }
-
-    /// A runaway loop logging the same failure must not fill the disk: past
-    /// the daily cap, lines are dropped (after one line saying so) until the
-    /// next day's file starts.
-    #[test]
-    fn a_day_of_logs_stops_growing_past_its_cap() {
-        let sink = Buf(Arc::new(Mutex::new(Vec::new())));
-        let day = Arc::new(Mutex::new(1u32));
-        let clock = day.clone();
-        let mut w = SizeCappedWriter::new(sink.clone(), 1000, move || *clock.lock().unwrap());
-
-        let line = [b'x'; 99];
-        for _ in 0..50 {
-            w.write_all(&line).unwrap();
-            w.write_all(b"\n").unwrap();
-        }
-        let first_day = sink.text();
-        assert!(first_day.len() < 1200, "wrote {} bytes on a 1000-byte cap", first_day.len());
-        assert!(first_day.contains("log size limit"), "the cut is announced");
-
-        *day.lock().unwrap() = 2;
-        w.write_all(b"next day\n").unwrap();
-        assert!(sink.text().ends_with("next day\n"), "a new day writes again");
     }
 }

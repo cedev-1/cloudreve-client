@@ -68,6 +68,30 @@ async fn identical_file_on_both_sides_is_adopted_without_transfer() {
     assert!(entry.conflict_state.is_none());
 }
 
+/// A drive added on a folder that already has its own files: a file with
+/// the same name but another size on the server is a different file. It must
+/// not be taken as synced (the local version would then be silently replaced
+/// by the next server change): the user picks one, as for an edit on both
+/// sides.
+#[tokio::test]
+async fn different_file_on_both_sides_flags_conflict_and_preserves_local_data() {
+    let env = TestEnv::new().await;
+    env.write_local("cv.docx", b"the local version");
+    env.set_remote_files(vec![remote_file("cv.docx", 4096, "etag-server")])
+        .await;
+
+    env.full_sync().await.unwrap();
+
+    assert!(env.all_tasks().is_empty(), "no side may be picked for the user");
+    let entry = env.db_entry("cv.docx").expect("file must be tracked");
+    assert_eq!(entry.conflict_state, Some(ConflictState::Pending));
+    assert_eq!(std::fs::read(env.local_path("cv.docx")).unwrap(), b"the local version");
+
+    // It stays that way until resolved.
+    env.full_sync().await.unwrap();
+    assert!(env.all_tasks().is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // Modifications on one side only
 // ---------------------------------------------------------------------------
