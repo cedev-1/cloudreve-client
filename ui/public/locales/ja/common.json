@@ -90,7 +90,9 @@
     "signInAgainStatus": "{{count}} 個のドライブを同期するには再度サインインしてください",
     "credentialExpired": "「{{name}}」には再度サインインが必要です。それまでは何も同期されません。",
     "uploadProblemStatus": "一部の変更がアップロードされていません",
-    "somePausedStatus": "{{count}} 個のドライブで同期が一時停止中"
+    "somePausedStatus": "{{count}} 個のドライブで同期が一時停止中",
+    "pauseFailed": "「{{name}}」を一時停止できませんでした: {{message}}",
+    "resumeFailed": "「{{name}}」を再開できませんでした: {{message}}"
   },
   "settings": {
     "title": "設定",

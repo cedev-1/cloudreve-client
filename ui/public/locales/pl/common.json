@@ -90,7 +90,9 @@
     "signInAgainStatus": "Zaloguj się ponownie, aby synchronizować dyski: {{count}}",
     "credentialExpired": "„{{name}}” wymaga ponownego zalogowania. Do tego czasu nic nie jest synchronizowane.",
     "uploadProblemStatus": "Niektóre zmiany nie są wysyłane",
-    "somePausedStatus": "Synchronizacja wstrzymana, dyski: {{count}}"
+    "somePausedStatus": "Synchronizacja wstrzymana, dyski: {{count}}",
+    "pauseFailed": "Nie udało się wstrzymać „{{name}}”: {{message}}",
+    "resumeFailed": "Nie udało się wznowić „{{name}}”: {{message}}"
   },
   "settings": {
     "title": "Ustawienia",

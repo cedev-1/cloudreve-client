@@ -90,7 +90,9 @@
     "signInAgainStatus": "请重新登录以同步 {{count}} 个云盘",
     "credentialExpired": "“{{name}}”需要您重新登录，在此之前不会同步任何内容。",
     "uploadProblemStatus": "部分更改未能上传",
-    "somePausedStatus": "{{count}} 个云盘已暂停同步"
+    "somePausedStatus": "{{count}} 个云盘已暂停同步",
+    "pauseFailed": "无法暂停“{{name}}”：{{message}}",
+    "resumeFailed": "无法恢复“{{name}}”：{{message}}"
   },
   "settings": {
     "title": "设置",

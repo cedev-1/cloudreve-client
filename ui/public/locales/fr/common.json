@@ -90,7 +90,9 @@
     "signInAgainStatus": "Reconnectez-vous pour synchroniser {{count}} disque(s)",
     "credentialExpired": "« {{name}} » demande de vous reconnecter. Rien n'est synchronisé d'ici là.",
     "uploadProblemStatus": "Certaines modifications ne sont pas envoyées",
-    "somePausedStatus": "Synchronisation en pause sur {{count}} disque(s)"
+    "somePausedStatus": "Synchronisation en pause sur {{count}} disque(s)",
+    "pauseFailed": "« {{name}} » n'a pas pu être mis en pause : {{message}}",
+    "resumeFailed": "« {{name}} » n'a pas pu reprendre : {{message}}"
   },
   "settings": {
     "title": "Paramètres",

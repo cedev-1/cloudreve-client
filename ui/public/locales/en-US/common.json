@@ -90,7 +90,9 @@
     "signInAgainStatus": "Sign in again to sync {{count}} drive(s)",
     "credentialExpired": "\"{{name}}\" needs you to sign in again. Nothing syncs until then.",
     "uploadProblemStatus": "Some changes are not uploading",
-    "somePausedStatus": "Sync paused on {{count}} drive(s)"
+    "somePausedStatus": "Sync paused on {{count}} drive(s)",
+    "pauseFailed": "\"{{name}}\" could not be paused: {{message}}",
+    "resumeFailed": "\"{{name}}\" could not be resumed: {{message}}"
   },
   "settings": {
     "title": "Settings",

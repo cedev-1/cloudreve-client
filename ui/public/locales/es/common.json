@@ -90,7 +90,9 @@
     "signInAgainStatus": "Inicie sesión de nuevo para sincronizar {{count}} unidad(es)",
     "credentialExpired": "\"{{name}}\" requiere que inicie sesión de nuevo. Hasta entonces no se sincroniza nada.",
     "uploadProblemStatus": "Algunos cambios no se están subiendo",
-    "somePausedStatus": "Sincronización en pausa en {{count}} unidad(es)"
+    "somePausedStatus": "Sincronización en pausa en {{count}} unidad(es)",
+    "pauseFailed": "No se pudo pausar \"{{name}}\": {{message}}",
+    "resumeFailed": "No se pudo reanudar \"{{name}}\": {{message}}"
   },
   "settings": {
     "title": "Configuración",

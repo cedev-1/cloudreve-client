@@ -90,7 +90,9 @@
     "signInAgainStatus": "請重新登入以同步 {{count}} 個雲端硬碟",
     "credentialExpired": "「{{name}}」需要您重新登入，在此之前不會同步任何內容。",
     "uploadProblemStatus": "部分變更未能上傳",
-    "somePausedStatus": "{{count}} 個雲端硬碟已暫停同步"
+    "somePausedStatus": "{{count}} 個雲端硬碟已暫停同步",
+    "pauseFailed": "無法暫停「{{name}}」：{{message}}",
+    "resumeFailed": "無法恢復「{{name}}」：{{message}}"
   },
   "settings": {
     "title": "設定",

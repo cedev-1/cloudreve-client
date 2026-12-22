@@ -38,6 +38,9 @@ const S = {
     resume: "Resume sync",
     paused: "Sync paused",
     somePaused: "Sync paused on 1 drive(s)",
+    pauseFailed: "\"Photos\" could not be paused: watcher busy",
+    resumeFailed: "\"Photos\" could not be resumed: watcher busy",
+    retryFailed: "\"Work\" could not be resumed: Drive not found: drive-work",
     loading: "Loading...",
     statusUnavailable: "Can't check the status of your files. Trying again...",
     driveUnavailable: "1 drive(s) not available",
@@ -77,6 +80,9 @@ const S = {
     resume: "Reprendre la synchronisation",
     paused: "Synchronisation en pause",
     somePaused: "Synchronisation en pause sur 1 disque(s)",
+    pauseFailed: "« Photos » n'a pas pu être mis en pause : watcher busy",
+    resumeFailed: "« Photos » n'a pas pu reprendre : watcher busy",
+    retryFailed: "« Work » n'a pas pu reprendre : Drive not found: drive-work",
     loading: "Chargement...",
     statusUnavailable: "Impossible de vérifier l'état de vos fichiers. Nouvel essai...",
     driveUnavailable: "1 disque(s) indisponible(s)",
@@ -318,5 +324,53 @@ describe.each(LANGUAGES)("popup (%s)", (lng) => {
     await renderApp("/popup", lng);
     expect((await screen.findAllByText(s.loading)).length).toBeGreaterThan(0);
     expect(screen.queryByText(s.upToDate)).not.toBeInTheDocument();
+  });
+
+  it("pauses or resumes the other drives when one fails, and says which", async () => {
+    let paused: string[] = [];
+    const flip = (next: () => string[]) => (args: Record<string, unknown> | undefined) => {
+      if (args!.driveId === photosDrive.id) throw "watcher busy";
+      paused = next();
+      return null;
+    };
+    mockCommands({
+      get_status_summary: () => emptySummary({ paused_drives: paused }),
+      pause_sync: flip(() => [workDrive.id]),
+      resume_sync: flip(() => []),
+    });
+    const { user } = await renderApp("/popup", lng);
+    await user.click(await screen.findByTitle(s.pause));
+    expect(await screen.findByText(s.pauseFailed)).toBeInTheDocument();
+    expect(await screen.findByText(s.somePaused)).toBeInTheDocument();
+    expect(callsTo("pause_sync")).toEqual([{ driveId: photosDrive.id }, { driveId: workDrive.id }]);
+
+    paused = [photosDrive.id, workDrive.id];
+    act(() => focusWindow(true));
+    await user.click(await screen.findByTitle(s.resume));
+    expect(await screen.findByText(s.resumeFailed)).toBeInTheDocument();
+    expect(screen.queryByText(s.pauseFailed)).not.toBeInTheDocument();
+    expect(callsTo("resume_sync")).toEqual([{ driveId: photosDrive.id }, { driveId: workDrive.id }]);
+  });
+
+  it("says why a Retry failed, once", async () => {
+    let error = "Drive not found: drive-work";
+    const reason = "The folder is in use by another program.";
+    mockCommands({
+      get_status_summary: () => emptySummary({ mount_errors: { [workDrive.id]: reason } }),
+      resume_sync: () => {
+        throw error;
+      },
+    });
+    const { user } = await renderApp("/popup", lng);
+    const retry = await screen.findByRole("button", { name: s.retry });
+    await user.click(retry);
+    expect(await screen.findByText(s.retryFailed)).toBeInTheDocument();
+
+    // Usually the reason already on screen: not repeated.
+    error = reason;
+    await user.click(retry);
+    await waitFor(() => expect(screen.queryByText(s.retryFailed)).not.toBeInTheDocument());
+    expect(callsTo("resume_sync")).toHaveLength(2);
+    expect(screen.getAllByText(reason, { exact: false })).toHaveLength(1);
   });
 });

@@ -90,7 +90,9 @@
     "signInAgainStatus": "Melden Sie sich erneut an, um {{count}} Laufwerk(e) zu synchronisieren",
     "credentialExpired": "Für „{{name}}“ müssen Sie sich erneut anmelden. Bis dahin wird nichts synchronisiert.",
     "uploadProblemStatus": "Einige Änderungen werden nicht hochgeladen",
-    "somePausedStatus": "Synchronisierung auf {{count}} Laufwerk(en) pausiert"
+    "somePausedStatus": "Synchronisierung auf {{count}} Laufwerk(en) pausiert",
+    "pauseFailed": "„{{name}}“ konnte nicht pausiert werden: {{message}}",
+    "resumeFailed": "„{{name}}“ konnte nicht fortgesetzt werden: {{message}}"
   },
   "settings": {
     "title": "Einstellungen",

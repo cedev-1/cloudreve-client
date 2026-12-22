@@ -42,6 +42,7 @@ const S = {
       "Remove \"Work\" from this computer? Your files stay in the cloud; the folder on this computer will be empty.",
     removing: "Removing... Changes being uploaded get a few seconds to finish.",
     deleteFailed: "\"Work\" could not be removed: database is locked",
+    retryFailed: "\"Work\" could not be resumed: Drive not found: drive-work",
     driveSettingsTitle: "Drive Settings",
     builtIn: "Always ignored, whatever you configure:",
     maxFileSize: "Max file size (MB)",
@@ -101,6 +102,7 @@ const S = {
       "Retirer « Work » de cet ordinateur ? Vos fichiers restent dans le cloud ; le dossier sur cet ordinateur sera vide.",
     removing: "Suppression... Les envois en cours ont quelques secondes pour se terminer.",
     deleteFailed: "« Work » n'a pas pu être supprimé : database is locked",
+    retryFailed: "« Work » n'a pas pu reprendre : Drive not found: drive-work",
     driveSettingsTitle: "Paramètres du drive",
     builtIn: "Toujours ignorés, quels que soient vos réglages :",
     maxFileSize: "Taille max du fichier (Mo)",
@@ -405,6 +407,30 @@ describe.each(LANGUAGES)("settings (%s)", (lng) => {
     status = "active";
     act(() => focusWindow(true));
     expect(await screen.findByText(s.active)).toBeInTheDocument();
+  });
+
+  it("says why a Retry failed, once", async () => {
+    let error = "Drive not found: drive-work";
+    drivesCommands(
+      { [mirrorDriveInfo.id]: true, [onDemandDriveInfo.id]: true, [expiredDriveInfo.id]: true },
+      {
+        resume_sync: () => {
+          throw error;
+        },
+      }
+    );
+    const { user } = await renderApp("/settings", lng);
+    const retry = await screen.findByRole("button", { name: s.retry });
+    await user.click(retry);
+    expect(await screen.findByText(s.retryFailed)).toBeInTheDocument();
+
+    // Usually the reason already on the card: not repeated.
+    error = MOUNT_ERROR;
+    await user.click(retry);
+    await waitFor(() => expect(screen.queryByText(s.retryFailed)).not.toBeInTheDocument());
+    await waitFor(() => expect(retry).toBeEnabled());
+    expect(callsTo("resume_sync")).toHaveLength(2);
+    expect(screen.getAllByText(MOUNT_ERROR, { exact: false })).toHaveLength(1);
   });
 
   it("invites to add a drive when there is none", async () => {

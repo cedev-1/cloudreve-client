@@ -90,7 +90,9 @@
     "signInAgainStatus": "Войдите снова, чтобы синхронизировать диски: {{count}}",
     "credentialExpired": "Для «{{name}}» нужно войти снова. До этого ничего не синхронизируется.",
     "uploadProblemStatus": "Некоторые изменения не отправляются",
-    "somePausedStatus": "Синхронизация приостановлена, дисков: {{count}}"
+    "somePausedStatus": "Синхронизация приостановлена, дисков: {{count}}",
+    "pauseFailed": "Не удалось приостановить «{{name}}»: {{message}}",
+    "resumeFailed": "Не удалось возобновить «{{name}}»: {{message}}"
   },
   "settings": {
     "title": "Настройки",

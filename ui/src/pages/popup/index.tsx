@@ -54,6 +54,9 @@ export default function Popup() {
   const [connected, setConnected] = useState(true);
   // The last request for the summary failed: what is on screen may be old.
   const [unavailable, setUnavailable] = useState(false);
+  // What the last pause, resume or Retry could not do.
+  const [actionErrors, setActionErrors] = useState<{ text: string; reason: string }[]>([]);
+  const [acting, setActing] = useState(false);
   const isFetchingRef = useRef(false);
   const refetchQueuedRef = useRef(false);
 
@@ -191,23 +194,34 @@ export default function Popup() {
     return (summary?.drives.length ?? 0) > 0 && paused.length >= (summary?.drives.length ?? 0);
   })();
 
-  const handleTogglePause = async () => {
-    try {
-      if (selectedDrive) {
-        // Pause/resume a single drive
-        await invoke(isPaused ? "resume_sync" : "pause_sync", { driveId: selectedDrive });
-      } else {
-        // Pause/resume all drives
-        const drives = summary?.drives ?? [];
-        for (const drive of drives) {
-          await invoke(isPaused ? "resume_sync" : "pause_sync", { driveId: drive.id });
-        }
+  // One drive at a time; one that fails does not keep the others from it.
+  const runOnDrives = async (command: "pause_sync" | "resume_sync", drives: DriveConfig[]) => {
+    setActing(true);
+    const failures: { text: string; reason: string }[] = [];
+    for (const { id, name } of drives) {
+      try {
+        await invoke(command, { driveId: id });
+      } catch (error) {
+        const reason = String(error);
+        failures.push({
+          reason,
+          text:
+            command === "pause_sync"
+              ? t("popup.pauseFailed", { name, message: reason })
+              : t("popup.resumeFailed", { name, message: reason }),
+        });
       }
-      fetchSummary();
-    } catch (error) {
-      console.error("Failed to toggle pause:", error);
     }
+    setActionErrors(failures);
+    setActing(false);
+    fetchSummary();
   };
+
+  const handleTogglePause = () =>
+    runOnDrives(
+      isPaused ? "resume_sync" : "pause_sync",
+      (summary?.drives ?? []).filter((drive) => !selectedDrive || drive.id === selectedDrive)
+    );
 
   const hasActiveTasks =
     summary?.active_tasks && summary.active_tasks.length > 0;
@@ -265,6 +279,7 @@ export default function Popup() {
               <IconButton
                 size="small"
                 onClick={handleTogglePause}
+                disabled={acting}
                 title={isPaused
                   ? t("popup.resume", "Resume sync")
                   : t("popup.pause", "Pause sync")}
@@ -291,6 +306,21 @@ export default function Popup() {
           pendingUploads={summary?.pending_uploads}
         />
 
+        {/* A pause, resume or Retry that failed, unless the reason is already
+            shown below as why the drive is not mounted. */}
+        {actionErrors
+          .filter(({ reason }) => !Object.values(summary?.mount_errors ?? {}).includes(reason))
+          .map(({ text }) => (
+            <Alert
+              key={text}
+              severity="error"
+              sx={{ mt: 1, py: 0, "& .MuiAlert-message": { fontSize: 12 } }}
+              onClose={() => setActionErrors((errors) => errors.filter((e) => e.text !== text))}
+            >
+              {text}
+            </Alert>
+          ))}
+
         {/* On-demand drives whose folder could not be mounted: the reason and
             a Retry, right where the user looks first. */}
         {Object.entries(summary?.mount_errors ?? {}).map(([driveId, message]) => {
@@ -304,14 +334,10 @@ export default function Popup() {
                 <Button
                   color="inherit"
                   size="small"
-                  onClick={async () => {
-                    try {
-                      await invoke("resume_sync", { driveId });
-                    } catch (error) {
-                      console.error("Retry mount failed:", error);
-                    }
-                    fetchSummary();
-                  }}
+                  disabled={acting}
+                  onClick={() =>
+                    runOnDrives("resume_sync", (summary?.drives ?? []).filter((d) => d.id === driveId))
+                  }
                 >
                   {t("popup.retry")}
                 </Button>

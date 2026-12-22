@@ -178,13 +178,13 @@ export default function DrivesSection() {
   };
 
   // The drive being removed (the backend gives uploads under way up to 20 s),
-  // and why the last removal failed. Not on the drive's card: a drive whose
-  // removal failed half-way has none anymore.
+  // and why the last removal or Retry failed. Not on the drive's card: a drive
+  // whose removal failed half-way has none anymore.
   const [removing, setRemoving] = useState<string | null>(null);
-  const [removeError, setRemoveError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<{ text: string; reason: string } | null>(null);
 
   const handleDelete = async (listed: DriveInfo) => {
-    setRemoveError(null);
+    setActionError(null);
     let drive: DriveInfo | undefined = listed;
     try {
       drive = (await loadDrives()).find((d) => d.id === listed.id);
@@ -225,7 +225,7 @@ export default function DrivesSection() {
           done = false;
         } else {
           const reason = error?.kind === "failed" ? error.message : String(e);
-          setRemoveError(t("settings.deleteDriveFailed", { name, message: reason }));
+          setActionError({ reason, text: t("settings.deleteDriveFailed", { name, message: reason }) });
         }
       } finally {
         setRemoving(null);
@@ -237,12 +237,14 @@ export default function DrivesSection() {
   // "Retry" for an on-demand drive that could not be mounted. The backend
   // answers with the same plain-language explanation when it fails again.
   const [retrying, setRetrying] = useState<string | null>(null);
-  const handleRetryMount = async (driveId: string) => {
-    setRetrying(driveId);
+  const handleRetryMount = async ({ id, name }: DriveInfo) => {
+    setRetrying(id);
+    setActionError(null);
     try {
-      await invoke("resume_sync", { driveId });
+      await invoke("resume_sync", { driveId: id });
     } catch (error) {
-      console.error("Retry mount failed:", error);
+      const reason = String(error);
+      setActionError({ reason, text: t("popup.resumeFailed", { name, message: reason }) });
     } finally {
       setRetrying(null);
       await fetchDrives();
@@ -391,9 +393,10 @@ export default function DrivesSection() {
 
   return (
     <Box>
-      {removeError && (
-        <Alert severity="error" sx={{ mb: 2 }} onClose={() => setRemoveError(null)}>
-          {removeError}
+      {/* Not when a card already gives that reason (a Retry that failed). */}
+      {actionError && !drives.some((d) => d.mount_error === actionError.reason) && (
+        <Alert severity="error" sx={{ mb: 2 }} onClose={() => setActionError(null)}>
+          {actionError.text}
         </Alert>
       )}
       {drives.length === 0 ? (
@@ -579,7 +582,7 @@ export default function DrivesSection() {
                             color="inherit"
                             size="small"
                             disabled={retrying === drive.id}
-                            onClick={() => handleRetryMount(drive.id)}
+                            onClick={() => handleRetryMount(drive)}
                           >
                             {t("settings.retryMount")}
                           </Button>
