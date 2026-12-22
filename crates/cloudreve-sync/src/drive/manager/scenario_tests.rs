@@ -1030,3 +1030,22 @@ async fn a_file_saved_during_its_upload_is_sent_again() {
     assert_eq!(app.cloud.content("notes.txt").unwrap(), b"version 2");
     assert!(app.conflicts(&id).is_empty());
 }
+
+/// The comparison gets an error page instead of the file: that says nothing
+/// about the file, so no conflict; a later sync settles it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_page_met_while_comparing_is_not_a_conflict() {
+    let app = App::new().await;
+    app.cloud.put("same.txt", b"exactly the same");
+    app.cloud.expire_links(true);
+    app.write("same.txt", b"exactly the same");
+    let id = app.add_mirror().await;
+    assert!(app.conflicts(&id).is_empty());
+
+    app.cloud.expire_links(false);
+    app.sync(&id).await;
+
+    let path = app.dir().join("same.txt");
+    let row = app.manager.inventory.query_by_path(path.to_str().unwrap()).unwrap().expect("tracked");
+    assert_eq!(row.etag, app.cloud.etag("same.txt"));
+}

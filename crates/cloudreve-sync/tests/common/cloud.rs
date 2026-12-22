@@ -37,6 +37,7 @@ struct State {
     /// Bytes served by the download endpoint.
     served: usize,
     downloads_fail: bool,
+    links_expired: bool,
     download_delay: Duration,
     upload_delay: Duration,
 }
@@ -156,6 +157,11 @@ impl FakeCloud {
         self.state.lock().unwrap().downloads_fail = fail;
     }
 
+    /// Download links answer like expired ones: a 200 with an error in it.
+    pub fn expire_links(&self, expired: bool) {
+        self.state.lock().unwrap().links_expired = expired;
+    }
+
     /// Every download takes this long to answer.
     pub fn delay_downloads(&self, delay: Duration) {
         self.state.lock().unwrap().download_delay = delay;
@@ -176,6 +182,9 @@ fn respond(state: &Mutex<State>, base: &str, req: &Request) -> ResponseTemplate 
         if let Some(name) = path.strip_prefix("/dl/") {
             if st.downloads_fail {
                 return ResponseTemplate::new(500);
+            }
+            if st.links_expired {
+                return refused(40001, "signature expired");
             }
             let Some(file) = st.files.values().find(|f| f.etag == name).cloned() else {
                 return ResponseTemplate::new(404);

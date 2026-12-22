@@ -17,6 +17,7 @@
 
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use cloudreve_api::{
@@ -61,7 +62,13 @@ pub(crate) async fn is_same_file(client: &Client, local: &Path, uri: &str, remot
     } else {
         vec![(0, SAMPLE_BYTES), (size / 2, SAMPLE_BYTES), (size - SAMPLE_BYTES, SAMPLE_BYTES)]
     };
-    let http = reqwest::Client::new();
+    // As for a download: a server gone silent fails the task.
+    let http = reqwest::Client::builder()
+        .user_agent(crate::USER_AGENT)
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(60))
+        .build()
+        .context("failed to build the download client")?;
     let file = std::fs::File::open(local).context("failed to open the local file")?;
     for (start, len) in ranges {
         let response = http
@@ -75,6 +82,11 @@ pub(crate) async fn is_same_file(client: &Client, local: &Path, uri: &str, remot
         let whole = response.status() != reqwest::StatusCode::PARTIAL_CONTENT;
         if !response.status().is_success() {
             anyhow::bail!("failed to fetch the server's file to compare it: {}", response.status());
+        }
+        // An expired link is a 200 with a JSON body, a proxy can answer with
+        // a page: not the file, so nothing to conclude from it.
+        if whole && response.content_length().is_some_and(|sent| sent != size) {
+            anyhow::bail!("the server sent something else than the file to compare");
         }
         let expected = if whole { size } else { len };
         let mut offset = if whole { 0 } else { start };
