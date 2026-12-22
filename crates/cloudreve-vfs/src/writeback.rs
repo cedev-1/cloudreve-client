@@ -901,7 +901,10 @@ pub struct WriteBackQueue {
     /// [`RunGuard`] so a panic cannot leave one behind. Tells a draft that
     /// merely looks `Uploading` in `DraftStore` (its cycle panicked) from
     /// one being uploaded. Locked after `drafts` and `tickets`.
-    in_flight: Arc<StdMutex<HashSet<String>>>,
+    in_flight: Arc<StdMutex<HashMap<String, Flight>>>,
+    /// Paths a rename or a delete is working on, with how many: no cycle
+    /// starts for them meanwhile — see [`WriteBackQueue::hold`].
+    held: Arc<StdMutex<HashMap<String, usize>>>,
     /// Test-only fault injection: when `true`, the NEXT `process` call
     /// panics right before handing the draft's bytes to the uploader
     /// (after the `Uploading` state transition has already landed, exactly
@@ -961,6 +964,45 @@ impl Drop for RunGuard<'_> {
     }
 }
 
+/// A running upload cycle — see `WriteBackQueue::in_flight`.
+#[derive(Default)]
+struct Flight {
+    /// Asked to stop — see `WriteBackQueue::supersede`.
+    superseded: bool,
+    /// Set once the cycle starts sending.
+    uploader: Option<Arc<Uploader>>,
+}
+
+/// What became of a ticket when its turn came.
+enum Claim {
+    Started,
+    /// Taken back meanwhile (reopen, rename, delete, shutdown), or its draft
+    /// is gone.
+    Void,
+    /// Its path is held: try again later.
+    Held,
+}
+
+/// Keeps upload cycles from starting for some paths until dropped.
+pub(crate) struct Hold<'a> {
+    queue: &'a WriteBackQueue,
+    paths: Vec<String>,
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        let mut held = self.queue.held.lock().unwrap();
+        for path in &self.paths {
+            if let Some(count) = held.get_mut(path) {
+                *count -= 1;
+                if *count == 0 {
+                    held.remove(path);
+                }
+            }
+        }
+    }
+}
+
 /// How far one cycle's upload got.
 enum Attempt {
     /// Every byte acknowledged, not confirmed yet (`confirm_upload`).
@@ -1009,7 +1051,8 @@ impl WriteBackQueue {
             parked_retry_base: Arc::new(StdMutex::new(PARKED_RETRY_BASE)),
             parked_retry_scheduled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             parked_retry_streak: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            in_flight: Arc::new(StdMutex::new(HashSet::new())),
+            in_flight: Arc::new(StdMutex::new(HashMap::new())),
+            held: Arc::new(StdMutex::new(HashMap::new())),
             panic_next_upload: Arc::new(StdMutex::new(false)),
             settle_pause: Arc::new(StdMutex::new(None)),
             log_limiter: Arc::default(),
@@ -1151,14 +1194,13 @@ impl WriteBackQueue {
 
     /// Marks `remote_path` as deleted while its upload is in flight
     /// (`Vfs::unlink` of a file being uploaded). Returns whether an upload
-    /// was actually in flight. The running cycle cannot be stopped midway
-    /// (its bytes may already be on the server), so it finishes and then
-    /// deletes whatever it created and ends as `UploadCancelled` — instead
+    /// was actually in flight. Its bytes may already be on the server: it
+    /// ends when it can, then deletes whatever it created and ends as `UploadCancelled` — instead
     /// of bringing the deleted file back on the server, or reporting a
     /// failure for a file the user no longer has.
     pub fn discard_in_flight(&self, remote_path: &str) -> bool {
         let in_flight = self.in_flight.lock().unwrap();
-        if !in_flight.contains(remote_path) {
+        if !in_flight.contains_key(remote_path) {
             return false;
         }
         self.discarded.lock().unwrap().insert(remote_path.to_string());
@@ -1167,7 +1209,50 @@ impl WriteBackQueue {
 
     /// Whether an upload cycle for `remote_path` is running right now.
     pub fn is_in_flight(&self, remote_path: &str) -> bool {
-        self.in_flight.lock().unwrap().contains(remote_path)
+        self.in_flight.lock().unwrap().contains_key(remote_path)
+    }
+
+    /// Asks the running upload of `remote_path` to stop: its file is being
+    /// renamed, replaced or deleted. Returns whether one was running. It
+    /// ends shortly after (`is_in_flight` turns false), its draft queued
+    /// again — or settled, if the bytes were on the server already.
+    pub fn supersede(&self, remote_path: &str) -> bool {
+        let mut in_flight = self.in_flight.lock().unwrap();
+        let Some(flight) = in_flight.get_mut(remote_path) else { return false };
+        flight.superseded = true;
+        if let Some(uploader) = &flight.uploader {
+            uploader.cancel();
+        }
+        true
+    }
+
+    fn is_superseded(&self, remote_path: &str) -> bool {
+        self.in_flight.lock().unwrap().get(remote_path).is_some_and(|f| f.superseded)
+    }
+
+    /// Whether the running cycle has no reason to go on.
+    fn is_called_off(&self, remote_path: &str) -> bool {
+        self.is_discarded(remote_path) || self.is_superseded(remote_path)
+    }
+
+    /// Sleeps for `delay`, less if the cycle is called off.
+    async fn pause(&self, remote_path: &str, delay: Duration) {
+        let end = tokio::time::Instant::now() + delay;
+        while tokio::time::Instant::now() < end && !self.is_called_off(remote_path) {
+            tokio::time::sleep_until(end.min(tokio::time::Instant::now() + Duration::from_millis(50))).await;
+        }
+    }
+
+    /// Keeps the queue away from `paths` while their entries change on the
+    /// server: an upload to a name being moved or deleted would bring it
+    /// back. Queued cycles wait; the running one, if any, is the caller's to
+    /// wait for or stop — looked for after this call, none can be missed.
+    pub(crate) fn hold(&self, paths: &[&str]) -> Hold<'_> {
+        let mut held = self.held.lock().unwrap();
+        for path in paths {
+            *held.entry(path.to_string()).or_insert(0) += 1;
+        }
+        Hold { queue: self, paths: paths.iter().map(|p| p.to_string()).collect() }
     }
 
     fn is_discarded(&self, remote_path: &str) -> bool {
@@ -1319,24 +1404,35 @@ impl WriteBackQueue {
             biased;
             _ = stopped.wait_for(|s| *s) => {}
             _ = async {
-                let _gate = self.upload_gate.lock().await;
-                if !self.claim(&remote_path, ticket).await {
-                    return;
-                }
+                let _gate = loop {
+                    let gate = self.upload_gate.lock().await;
+                    match self.claim(&remote_path, ticket).await {
+                        Claim::Started => break gate,
+                        Claim::Void => return,
+                        Claim::Held => {}
+                    }
+                    // Without the gate: the others can go first.
+                    drop(gate);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
                 let _guard = RunGuard { queue: self, remote_path: &remote_path };
                 self.process(&remote_path).await;
             } => {}
         }
     }
 
-    /// Turns `ticket` into a running cycle. `false`: the ticket was taken
-    /// back meanwhile (reopen, rename, delete, shutdown), or its draft is
-    /// gone. Atomic with every draft transition, under the `drafts` lock.
-    async fn claim(&self, remote_path: &str, ticket: u64) -> bool {
+    /// Turns `ticket` into a running cycle. Atomic with every draft
+    /// transition, under the `drafts` lock.
+    async fn claim(&self, remote_path: &str, ticket: u64) -> Claim {
         let drafts = self.drafts.lock().await;
         let mut tickets = self.tickets.lock().unwrap();
         if tickets.get(remote_path).map(|t| t.id) != Some(ticket) {
-            return false;
+            return Claim::Void;
+        }
+        // Kept until `in_flight` has the path: see `hold`.
+        let held = self.held.lock().unwrap();
+        if held.contains_key(remote_path) {
+            return Claim::Held;
         }
         tickets.remove(remote_path);
         if drafts.state(remote_path) != Some(DraftState::Pending) {
@@ -1344,10 +1440,10 @@ impl WriteBackQueue {
             let _ = self
                 .events
                 .send(crate::vfs::VfsEvent::UploadCancelled { remote_path: remote_path.to_string() });
-            return false;
+            return Claim::Void;
         }
-        self.in_flight.lock().unwrap().insert(remote_path.to_string());
-        true
+        self.in_flight.lock().unwrap().insert(remote_path.to_string(), Flight::default());
+        Claim::Started
     }
 
     /// D5 (conflict check) + upload + D6 (success promotion) / retry, for
@@ -1456,7 +1552,13 @@ impl WriteBackQueue {
 
         let backoff = *self.retry_backoff.lock().unwrap();
         let uploader =
-            Uploader::new(self.client.clone(), Arc::new(NoSessionStore), self.uploader_config());
+            Arc::new(Uploader::new(self.client.clone(), Arc::new(NoSessionStore), self.uploader_config()));
+        if let Some(flight) = self.in_flight.lock().unwrap().get_mut(remote_path) {
+            if flight.superseded {
+                uploader.cancel(); // asked before there was anything to stop
+            }
+            flight.uploader = Some(uploader.clone());
+        }
         // The uploader sends its chunks from tasks of its own: dropping this
         // future (`shutdown`, see `run`) must also stop those.
         let _cancel_chunks = CancelOnDrop(&uploader);
@@ -1524,9 +1626,38 @@ impl WriteBackQueue {
                     self.arm(remote_path.to_string());
                 }
             }
+            Attempt::Failed { .. } if self.is_superseded(remote_path) => {
+                self.finish_superseded(remote_path, sent, started).await
+            }
             Attempt::Failed { err, terminal, .. } => self.park_failed(remote_path, err, terminal).await,
             Attempt::Sent { .. } => unreachable!("resolved by confirm_upload above"),
         }
+    }
+
+    /// Ends a cycle stopped by [`Self::supersede`]: the draft goes back in
+    /// the queue — unless the stop came too late and the server has it all,
+    /// which the next cycle would otherwise take for someone else's edit.
+    async fn finish_superseded(&self, remote_path: &str, sent: Snapshot, started: std::time::Instant) {
+        if let Ok(Some(current)) = self.server_file(remote_path).await {
+            if etag_of(&current) != sent.base_etag
+                && self.already_landed(remote_path, &current).await.is_some_and(|now| now.seq == sent.seq)
+            {
+                self.finish_in_place(remote_path, sent, etag_of(&current), started).await;
+                return;
+            }
+        }
+        {
+            let mut drafts = self.drafts.lock().await;
+            if drafts.state(remote_path) == Some(DraftState::Uploading) {
+                if let Err(err) = drafts.set_state(remote_path, DraftState::Pending) {
+                    tracing::warn!(remote_path, err = %format!("{err:#}"), "writeback: failed to persist a stopped upload's queued state");
+                }
+            }
+        }
+        let _ = self
+            .events
+            .send(crate::vfs::VfsEvent::UploadCancelled { remote_path: remote_path.to_string() });
+        self.arm(remote_path.to_string());
     }
 
     /// Sends the draft's bytes: in place, or next to the server's version as
@@ -1554,7 +1685,7 @@ impl WriteBackQueue {
                 Ok(()) => return Attempt::Sent { uri: params.remote_uri, copy: false },
                 Err(err) => err,
             };
-            if !is_name_taken(&err) || self.is_discarded(remote_path) {
+            if !is_name_taken(&err) || self.is_called_off(remote_path) {
                 return Attempt::Failed { err, terminal: false, copy: false };
             }
             match self.server_file(remote_path).await {
@@ -1584,7 +1715,7 @@ impl WriteBackQueue {
 
     /// Up to `UPLOAD_RETRIES` attempts of the same request, sleeping
     /// `backoff` between failures. Ends early once trying again is
-    /// pointless: the name is taken, or the file was deleted mid-upload.
+    /// pointless: the name is taken, or the cycle was called off.
     async fn retry_upload(
         &self,
         remote_path: &str,
@@ -1597,13 +1728,13 @@ impl WriteBackQueue {
             match uploader.upload(params.clone(), NoOpProgress).await {
                 Ok(()) => return Ok(()),
                 Err(err) => {
-                    let give_up = is_name_taken(&err) || self.is_discarded(remote_path);
+                    let give_up = is_name_taken(&err) || self.is_called_off(remote_path);
                     last_err = Some(err);
                     if give_up {
                         break;
                     }
                     if attempt + 1 < UPLOAD_RETRIES {
-                        tokio::time::sleep(backoff[attempt as usize]).await;
+                        self.pause(remote_path, backoff[attempt as usize]).await;
                     }
                 }
             }
@@ -1631,7 +1762,7 @@ impl WriteBackQueue {
             params.remote_uri = if n == 1 { base_uri.clone() } else { append_uniqueness_suffix(&base_uri, n) };
             match self.retry_upload(remote_path, uploader, &params, backoff).await {
                 Ok(()) => return Attempt::Sent { uri: params.remote_uri, copy: true },
-                Err(err) if is_name_taken(&err) && !self.is_discarded(remote_path) => {}
+                Err(err) if is_name_taken(&err) && !self.is_called_off(remote_path) => {}
                 Err(err) => return Attempt::Failed { err, terminal: false, copy: true },
             }
         }
@@ -1735,11 +1866,11 @@ impl WriteBackQueue {
                 Err(err) => err.context("the upload finished but could not be confirmed"),
             };
             last = Some(why);
-            if self.is_discarded(remote_path) {
+            if self.is_called_off(remote_path) {
                 break;
             }
             if attempt + 1 < UPLOAD_RETRIES {
-                tokio::time::sleep(backoff[attempt as usize]).await;
+                self.pause(remote_path, backoff[attempt as usize]).await;
             }
         }
         Err(last.expect("the loop always records an error before falling through"))

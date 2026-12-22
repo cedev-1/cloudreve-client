@@ -68,6 +68,10 @@ const USER_AGENT: &str = concat!("cloudreve-desktop/", env!("CARGO_PKG_VERSION")
 /// `Vfs::settle_closed`. Under NFS's 3 s soft timeout.
 pub const BUSY_GRACE: Duration = Duration::from_millis(1500);
 
+/// How long, out of [`BUSY_GRACE`], a rename lets a running upload of its
+/// source or destination land before stopping it — see `Vfs::settle_upload`.
+pub const UPLOAD_GRACE: Duration = Duration::from_millis(700);
+
 /// Largest one local-only junk file may grow (see `crate::junk`). A
 /// `.DS_Store` reaches a few hundred KiB in a big folder; an AppleDouble
 /// sidecar carrying a resource fork or a Finder thumbnail a few MB.
@@ -1945,14 +1949,13 @@ impl Vfs {
             return Err(anyhow::Error::new(RenameBusyError { remote_path: new_path }));
         }
         // An upload of the destination's draft already in flight would land
-        // its bytes over whatever this rename puts there: wait it out.
+        // its bytes over whatever this rename puts there, and one of the
+        // source targets `old_path`: let it land or stop it, and keep new
+        // ones from starting on either name until this rename is over.
+        let _hold = self.write_queue.hold(&[&old_path, &new_path]);
         if !self.settle_upload(&new_path).await {
             return Err(anyhow::Error::new(RenameBusyError { remote_path: new_path }));
         }
-        // Same for the source: a running upload targets `old_path` and
-        // cannot be redirected — accepting the rename would leave a stray
-        // copy under the old name and strand the moved draft. Busy until
-        // it lands (NFS: a transparent JUKEBOX retry by the client).
         if !self.settle_upload(&old_path).await {
             return Err(anyhow::Error::new(RenameBusyError { remote_path: old_path }));
         }
@@ -2529,19 +2532,23 @@ impl Vfs {
         }
     }
 
-    /// Whether no upload of `remote_path` is running, after waiting up to
-    /// [`BUSY_GRACE`] for one to land (a small file's upload usually
-    /// does) — see `rename`'s upload guards.
+    /// Gets the running upload of `remote_path` out of the way: a small
+    /// file's usually lands within [`UPLOAD_GRACE`]; a longer one is stopped
+    /// and starts over later, under the name the draft then has. `false` if
+    /// it is still there after [`BUSY_GRACE`] (a server slow to answer): the
+    /// caller answers busy, and a second try finds it gone.
     async fn settle_upload(&self, remote_path: &str) -> bool {
-        let deadline = tokio::time::Instant::now() + BUSY_GRACE;
+        let started = tokio::time::Instant::now();
+        let mut stopping = false;
         loop {
-            let uploading = self.write_queue.is_in_flight(remote_path)
-                || matches!(self.drafts.lock().await.state(remote_path), Some(DraftState::Uploading));
-            if !uploading {
+            if !self.write_queue.is_in_flight(remote_path) {
                 return true;
             }
-            if tokio::time::Instant::now() >= deadline {
+            if started.elapsed() >= BUSY_GRACE {
                 return false;
+            }
+            if !stopping && started.elapsed() >= UPLOAD_GRACE {
+                stopping = self.write_queue.supersede(remote_path);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

@@ -13,7 +13,7 @@ use std::time::Duration;
 use cloudreve_uploader::{
     NoSessionStore, ProgressCallback, ProgressUpdate, UploadParams, Uploader, UploaderConfig,
 };
-use cloudreve_vfs::vfs::{RenameBusyError, StaleHandleError, Vfs, VfsEvent, DEFAULT_CACHE_MAX_BYTES};
+use cloudreve_vfs::vfs::{StaleHandleError, Vfs, VfsEvent, DEFAULT_CACHE_MAX_BYTES};
 use cloudreve_vfs::writeback::{DraftState, UPLOAD_RETRIES};
 use common::{remote_dir, remote_file, uri_of, VfsTestEnv};
 use tempfile::NamedTempFile;
@@ -1809,20 +1809,25 @@ async fn deleting_a_new_file_while_its_upload_runs_leaves_nothing_on_the_server(
     assert!(vfs.lookup(root, "draft.txt").await.unwrap().is_none());
 }
 
-/// Rename a brand-new file while its upload is running: the running upload
-/// targets the OLD name and cannot be redirected. Accepting the rename left
-/// a stray copy under the old name on the server and the moved draft
-/// stranded (`Uploading`, no timer). The rename waits up to `BUSY_GRACE`
-/// for the upload to land, then is refused as busy (NFS turns that into a
-/// transparent client-side retry); it succeeds once the upload is done,
-/// leaving only the new name.
+/// Waits until the upload of `name` reached the server's door.
+async fn upload_started(env: &VfsTestEnv, name: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while env.uploaded_content(name).is_none() {
+        assert!(std::time::Instant::now() < deadline, "the upload of {name} never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Rename a brand-new file while a long upload of it runs: the upload is
+/// stopped and starts over under the new name. The old name never appears
+/// on the server.
 #[tokio::test]
-async fn renaming_a_file_while_a_long_upload_runs_is_busy_then_succeeds() {
+async fn renaming_a_file_while_a_long_upload_runs_uploads_it_under_the_new_name() {
     let env = VfsTestEnv::new().await;
     env.expect_uploads().await;
     env.expect_namespace_ops().await;
     env.set_remote_files(vec![]).await;
-    // Longer than `BUSY_GRACE`: the rename gives up waiting.
+    // 3 chunks: far longer than a rename may wait.
     env.slow_down_chunk_uploads(Duration::from_millis(3000));
 
     let (vfs, _rx) =
@@ -1834,31 +1839,90 @@ async fn renaming_a_file_while_a_long_upload_runs_is_busy_then_succeeds() {
     let (_node, h) = vfs.create(root, "Untitled.txt").await.unwrap();
     vfs.write(h, 0, b"meeting notes").await.unwrap();
     vfs.close(h).await.unwrap();
+    upload_started(&env, "Untitled.txt").await;
+    env.slow_down_chunk_uploads(Duration::ZERO);
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while env.uploaded_content("Untitled.txt").is_none() {
-        assert!(std::time::Instant::now() < deadline, "the upload never started");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    // The mock does not list what it received: list it like the real
-    // server does once the upload completes.
-    env.set_remote_files(vec![remote_file("Untitled.txt", 13, "e-up")]).await;
-
-    let err = vfs
-        .rename(root, "Untitled.txt", root, "Meeting.txt")
-        .await
-        .expect_err("a rename racing the running upload must be refused");
-    assert!(err.downcast_ref::<RenameBusyError>().is_some(), "unexpected error: {err:#}");
-
-    vfs.wait_for_writeback_idle().await;
-    vfs.rename(root, "Untitled.txt", root, "Meeting.txt")
-        .await
-        .expect("once the upload is done the rename goes through");
+    vfs.rename(root, "Untitled.txt", root, "Meeting.txt").await.expect("the rename must not fail");
     vfs.wait_for_writeback_idle().await;
 
+    assert_eq!(env.uploaded_content("Meeting.txt").as_deref(), Some(&b"meeting notes"[..]));
+    assert_eq!(env.remote_entry(&uri_of("Untitled.txt")), None, "a stray copy under the old name");
     assert!(vfs.lookup(root, "Untitled.txt").await.unwrap().is_none());
     assert!(vfs.lookup(root, "Meeting.txt").await.unwrap().is_some());
-    assert_eq!(env.last_rename().map(|(_, to)| to), Some("Meeting.txt".to_string()));
+}
+
+/// Save again while the first save is still uploading, the way editors do
+/// (a temporary file renamed over the document): the second save used to be
+/// refused as busy, and the app reported that it could not save.
+#[tokio::test]
+async fn a_second_save_during_a_long_upload_of_the_first_replaces_it() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.add_remote_file("doc.txt", b"original".to_vec(), "e1").await;
+    env.slow_down_chunk_uploads(Duration::from_millis(3000));
+
+    let (vfs, mut rx) =
+        Vfs::new(env.client(), common::REMOTE_BASE.into(), env.cache_dir(), DEFAULT_CACHE_MAX_BYTES)
+            .unwrap();
+    vfs.set_debounce_for_tests(Duration::from_millis(20));
+    let root = vfs.tree().root();
+    let save = |content: &'static [u8]| {
+        let vfs = &vfs;
+        async move {
+            let (_node, h) = vfs.create(root, ".doc.txt.tmp").await.unwrap();
+            vfs.write(h, 0, content).await.unwrap();
+            vfs.close(h).await.unwrap();
+            vfs.rename(root, ".doc.txt.tmp", root, "doc.txt").await
+        }
+    };
+    save(b"the first save").await.expect("first save");
+    upload_started(&env, "doc.txt").await;
+    save(b"the second save").await.expect("second save, during the first one's upload");
+    env.slow_down_chunk_uploads(Duration::ZERO);
+    vfs.wait_for_writeback_idle().await;
+
+    assert_eq!(env.uploaded_content("doc.txt").as_deref(), Some(&b"the second save"[..]));
+    assert_eq!(env.remote_entry(&uri_of("doc.txt")).unwrap().0, 15);
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(event, VfsEvent::ConflictSaved { .. }), "a save conflicted with the previous one: {event:?}");
+    }
+}
+
+/// The upload being replaced lands at the very moment it is stopped: the
+/// server has the first save, and the second must not take it for someone
+/// else's edit.
+#[tokio::test]
+async fn a_second_save_after_an_upload_stopped_too_late_is_no_conflict() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.add_remote_file("doc.txt", b"original".to_vec(), "e1").await;
+    // One chunk: the server has it all long before it answers.
+    env.slow_down_chunk_uploads(Duration::from_millis(3000));
+    let (vfs, mut rx) =
+        Vfs::new(env.client(), common::REMOTE_BASE.into(), env.cache_dir(), DEFAULT_CACHE_MAX_BYTES)
+            .unwrap();
+    vfs.set_debounce_for_tests(Duration::from_millis(20));
+    let root = vfs.tree().root();
+    let node = vfs.lookup(root, "doc.txt").await.unwrap().unwrap().0;
+    let h = vfs.open(node).await.unwrap();
+    vfs.truncate(h, 0).await.unwrap();
+    vfs.write(h, 0, b"one").await.unwrap();
+    vfs.close(h).await.unwrap();
+    upload_started(&env, "doc.txt").await;
+
+    let (_node, h) = vfs.create(root, ".doc.txt.tmp").await.unwrap();
+    vfs.write(h, 0, b"two").await.unwrap();
+    vfs.close(h).await.unwrap();
+    env.slow_down_chunk_uploads(Duration::ZERO);
+    vfs.rename(root, ".doc.txt.tmp", root, "doc.txt").await.expect("second save");
+    vfs.wait_for_writeback_idle().await;
+
+    assert_eq!(env.uploaded_content("doc.txt").as_deref(), Some(&b"two"[..]));
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(event, VfsEvent::ConflictSaved { .. }), "false conflict: {event:?}");
+    }
 }
 
 /// A save fails because the server had a hiccup (5xx, a short network
@@ -1906,7 +1970,7 @@ async fn a_failed_upload_is_retried_on_its_own_later() {
 }
 
 /// The common case of the race above: a small file's upload lands within
-/// `BUSY_GRACE`, so the rename just waits for it and succeeds — the app
+/// `UPLOAD_GRACE`, so the rename just waits for it and succeeds — the app
 /// never sees an error, and the server ends up with the new name only.
 #[tokio::test]
 async fn renaming_a_file_during_a_short_upload_waits_and_succeeds() {
@@ -1914,7 +1978,7 @@ async fn renaming_a_file_during_a_short_upload_waits_and_succeeds() {
     env.expect_uploads().await;
     env.expect_namespace_ops().await;
     env.set_remote_files(vec![]).await;
-    env.slow_down_chunk_uploads(Duration::from_millis(300));
+    env.slow_down_chunk_uploads(Duration::from_millis(100));
 
     let (vfs, _rx) =
         Vfs::new(env.client(), common::REMOTE_BASE.into(), env.cache_dir(), DEFAULT_CACHE_MAX_BYTES)
@@ -1926,12 +1990,7 @@ async fn renaming_a_file_during_a_short_upload_waits_and_succeeds() {
     vfs.write(h, 0, b"meeting notes").await.unwrap();
     vfs.close(h).await.unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while env.uploaded_content("Untitled.txt").is_none() {
-        assert!(std::time::Instant::now() < deadline, "the upload never started");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    env.set_remote_files(vec![remote_file("Untitled.txt", 13, "e-up")]).await;
+    upload_started(&env, "Untitled.txt").await;
 
     vfs.rename(root, "Untitled.txt", root, "Meeting.txt")
         .await

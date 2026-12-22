@@ -176,6 +176,10 @@ impl Uploader {
             "Starting upload"
         );
 
+        if self.cancel_token.is_cancelled() {
+            return Err(UploadError::Cancelled.into());
+        }
+
         // Try to resume existing session or create new one
         let mut session = match self.get_or_create_session(&params).await? {
             Some(session) => {
