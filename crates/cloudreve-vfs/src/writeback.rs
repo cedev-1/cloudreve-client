@@ -71,11 +71,21 @@ struct DraftMeta {
     /// See `Entry::attempted`. Absent from drafts of older versions.
     #[serde(default)]
     attempted: bool,
+    /// See `Entry::unsynced`.
+    #[serde(default)]
+    unsynced: bool,
+    /// See `Entry::incomplete`.
+    #[serde(default)]
+    incomplete: bool,
+    /// The boot (`boot_id`) this was written under.
+    #[serde(default)]
+    boot_id: Option<String>,
 }
 
 /// In-memory state for one draft. Mirrors `DraftMeta` plus `write_seq` —
 /// unlike `BlockCache`'s `Entry`, a draft has no derived/recency state, so
 /// this struct exists only to avoid re-parsing JSON on every accessor call.
+#[derive(Clone)]
 struct Entry {
     remote_path: String,
     base_etag: String,
@@ -103,6 +113,13 @@ struct Entry {
     /// of taking it for someone else's file. Persisted: the app may quit
     /// in between.
     attempted: bool,
+    /// Written since the content was last flushed to the disk. Read back
+    /// after a reboot, such a draft may lack some of its bytes.
+    unsynced: bool,
+    /// Found at launch in a state that says bytes may be missing (see
+    /// `load_draft`). Such a draft never replaces the server's version: it
+    /// goes up as a conflict copy.
+    incomplete: bool,
 }
 
 /// A draft's content as one upload sends it.
@@ -178,10 +195,10 @@ pub fn fsync_syncer() -> Syncer {
 
 impl DraftStore {
     /// Rebuilds draft state by scanning every `draft.json` under `root`, so
-    /// drafts survive an app restart. A directory whose `draft.json` is
-    /// missing or unreadable is dropped entirely (its `data` file, if any,
-    /// is unusable without the metadata describing it) rather than failing
-    /// `open()` — same policy as `BlockCache::open`.
+    /// drafts survive an app restart. A draft that cannot be used — its
+    /// `draft.json` or its `data` missing or unreadable — is moved to
+    /// `quarantine/` rather than deleted: unlike a cache block, it may be
+    /// the only copy of what the user wrote.
     ///
     /// A draft found in `Uploading` is demoted to `Pending` here, in memory
     /// AND on disk. `Uploading` only ever means "an upload attempt is in
@@ -200,65 +217,70 @@ impl DraftStore {
         fs::create_dir_all(root)
             .with_context(|| format!("failed to create drafts root {}", root.display()))?;
 
-        let mut entries = HashMap::new();
+        let mut found = Vec::new();
         for dir_entry in fs::read_dir(root)
             .with_context(|| format!("failed to read drafts root {}", root.display()))?
         {
             let dir_entry = dir_entry?;
-            if !dir_entry.file_type()?.is_dir() {
+            let name = dir_entry.file_name().to_string_lossy().into_owned();
+            if !dir_entry.file_type()?.is_dir() || name == QUARANTINE {
                 continue;
             }
-            let hash = dir_entry.file_name().to_string_lossy().into_owned();
-            let meta_path = dir_entry.path().join("draft.json");
-            let Ok(raw) = fs::read(&meta_path) else {
-                tracing::warn!(hash = %hash, "drafts: dropping entry with no draft.json");
-                delete_orphaned_dir(&hash, &dir_entry.path());
-                continue;
-            };
-            let mut meta: DraftMeta = match serde_json::from_slice(&raw) {
-                Ok(meta) => meta,
+            match load_draft(&dir_entry.path()) {
+                Ok(Some(entry)) => found.push((name, entry)),
+                Ok(None) => delete_orphaned_dir(&name, &dir_entry.path()),
                 Err(err) => {
-                    tracing::warn!(hash = %hash, err = %format!("{err:#}"), "drafts: dropping unreadable draft.json");
-                    delete_orphaned_dir(&hash, &dir_entry.path());
+                    tracing::warn!(dir = %name, err = %format!("{err:#}"), "drafts: setting an unusable draft aside");
+                    quarantine(root, &name);
+                }
+            }
+        }
+        // Normally one directory per path, named after it. Not so after a
+        // rename cut midway (`rename`): then the draft being moved, under a
+        // name that is not its path's, wins over the one it replaces.
+        found.sort_by_key(|(name, entry)| {
+            if name.ends_with(REPLACED) {
+                2
+            } else if *name == hash16(&entry.remote_path) {
+                1
+            } else {
+                0
+            }
+        });
+
+        let mut store = Self { root: root.to_path_buf(), entries: HashMap::new(), local_only: HashMap::new(), last_seq: 0, fail_next_set_state: false, syncer };
+        for (name, mut entry) in found {
+            let hash = hash16(&entry.remote_path);
+            let dir = root.join(&name);
+            if store.entries.contains_key(&hash) {
+                if name != hash {
+                    delete_orphaned_dir(&name, &dir);
+                }
+                continue;
+            }
+            if name != hash {
+                if root.join(&hash).exists() {
+                    quarantine(root, &hash);
+                }
+                if let Err(err) = fs::rename(&dir, root.join(&hash)) {
+                    tracing::warn!(dir = %name, %err, "drafts: failed to finish moving a draft, left for the next launch");
                     continue;
                 }
-            };
-
+            }
             // `Editing` too: no handle survives a restart, so a draft still
             // `Editing` here was being written when the app quit or crashed
             // with the file open (a FUSE handle stays open as long as the
             // editor keeps the document). Its bytes are already in the
             // draft; no `close` will ever come to queue them.
-            let demoted = matches!(meta.state, DraftState::Uploading | DraftState::Editing);
-            // The process died mid-upload: the server may have it all.
-            meta.attempted |= meta.state == DraftState::Uploading;
-            if demoted {
-                meta.state = DraftState::Pending;
-            }
-
-            let entry = Entry {
-                remote_path: meta.remote_path.clone(),
-                base_etag: meta.base_etag.clone(),
-                size: meta.size,
-                state: meta.state,
-                last_write_unix: meta.last_write_unix,
-                write_seq: 0,
-                attempted: meta.attempted,
-            };
-
-            if demoted {
-                // Persist the demotion immediately: every mutation of a
-                // draft's state is written atomically, and being found
-                // mid-upload after a crash is itself a state change.
-                write_meta(root, &hash, &entry, Some(&syncer))?;
-            }
-
-            entries.insert(hash, entry);
-        }
-
-        let mut store = Self { root: root.to_path_buf(), entries: HashMap::new(), local_only: HashMap::new(), last_seq: 0, fail_next_set_state: false, syncer };
-        for (hash, mut entry) in entries {
+            entry.state = DraftState::Pending;
             entry.write_seq = store.next_seq();
+            // Being found mid-upload after a crash is itself a state change,
+            // and what `load_draft` concluded about the content is only
+            // true once. A full disk must not make the whole drive
+            // unavailable, though.
+            if let Err(err) = write_meta(root, &hash, &entry, Some(&store.syncer)) {
+                tracing::warn!(remote_path = %entry.remote_path, err = %format!("{err:#}"), "drafts: failed to persist a resumed draft");
+            }
             store.insert_entry(hash, entry);
         }
         Ok(store)
@@ -302,9 +324,20 @@ impl DraftStore {
             last_write_unix: now_unix(),
             write_seq: self.next_seq(),
             attempted: false,
+            unsynced: true, // about to be written
+            incomplete: false,
         };
-        write_meta(&self.root, &hash, &entry, Some(&self.syncer))?;
-        flush(&self.syncer, Durable::Dir(self.root.clone()))?;
+        // The content first, as in `set_state`: what was just downloaded
+        // is most of what this draft will upload.
+        let persisted = flush(&self.syncer, Durable::File(data_path))
+            .and_then(|()| write_meta(&self.root, &hash, &entry, Some(&self.syncer)))
+            .and_then(|()| flush(&self.syncer, Durable::Dir(self.root.clone())));
+        if let Err(err) = persisted {
+            if !self.entries.contains_key(&hash) {
+                delete_orphaned_dir(&hash, &dir);
+            }
+            return Err(err);
+        }
         self.insert_entry(hash, entry);
         Ok(())
     }
@@ -317,7 +350,7 @@ impl DraftStore {
     /// makes for its `data` file.
     pub fn write(&mut self, remote_path: &str, offset: u64, data: &[u8]) -> Result<()> {
         let hash = hash16(remote_path);
-        anyhow::ensure!(self.entries.contains_key(&hash), "no draft open for {remote_path}");
+        self.mark_unsynced(&hash, remote_path)?;
 
         let data_path = self.data_path_for_hash(&hash);
         let mut file = OpenOptions::new()
@@ -368,7 +401,7 @@ impl DraftStore {
     /// gives both for free on a regular file.
     pub fn truncate(&mut self, remote_path: &str, size: u64) -> Result<()> {
         let hash = hash16(remote_path);
-        anyhow::ensure!(self.entries.contains_key(&hash), "no draft open for {remote_path}");
+        self.mark_unsynced(&hash, remote_path)?;
 
         let data_path = self.data_path_for_hash(&hash);
         let file = OpenOptions::new()
@@ -386,6 +419,24 @@ impl DraftStore {
         entry.write_seq = seq;
         entry.attempted = false;
         write_meta(&self.root, &hash, entry, None)?;
+        Ok(())
+    }
+
+    /// Records on the disk that the draft's content is about to change,
+    /// before it does: once per flushed state, not per write. A power loss
+    /// can then never leave half-written content described as complete.
+    fn mark_unsynced(&mut self, hash: &str, remote_path: &str) -> Result<()> {
+        let entry = self
+            .entries
+            .get_mut(hash)
+            .ok_or_else(|| anyhow::anyhow!("no draft open for {remote_path}"))?;
+        if !entry.unsynced {
+            entry.unsynced = true;
+            if let Err(err) = write_meta(&self.root, hash, entry, Some(&self.syncer)) {
+                entry.unsynced = false;
+                return Err(err);
+            }
+        }
         Ok(())
     }
 
@@ -464,6 +515,7 @@ impl DraftStore {
         // describe content that did not (closing the file is the moment
         // its content is final, see `write_meta`).
         flush(&self.syncer, Durable::File(self.root.join(&hash).join("data")))?;
+        entry.unsynced = false;
         write_meta(&self.root, &hash, entry, Some(&self.syncer))?;
         Ok(())
     }
@@ -481,6 +533,11 @@ impl DraftStore {
     /// See `Entry::attempted`.
     pub fn attempted(&self, remote_path: &str) -> bool {
         self.entries.get(&hash16(remote_path)).is_some_and(|e| e.attempted)
+    }
+
+    /// See `Entry::incomplete`.
+    pub fn incomplete(&self, remote_path: &str) -> bool {
+        self.entries.get(&hash16(remote_path)).is_some_and(|e| e.incomplete)
     }
 
     pub fn base_etag(&self, remote_path: &str) -> Option<String> {
@@ -632,41 +689,69 @@ impl DraftStore {
     /// rename`'s drafted-source bridge exists to avoid — see its call site
     /// for the full story). `None` is the ordinary Task 10 rename with no
     /// identity adoption involved.
+    ///
+    /// Whatever step fails or is cut by a crash, the draft survives under
+    /// one of its two names: the metadata moves first, in place, then the
+    /// directory. `open` finishes a move cut in between, by filing each
+    /// draft under the path its metadata names. On error the draft stays
+    /// under `from`, and `to`'s own is untouched.
     pub fn rename(&mut self, from: &str, to: &str, new_base_etag: Option<&str>) -> Result<()> {
         let from_hash = hash16(from);
-        let mut entry = self
-            .take_entry(&from_hash)
-            .ok_or_else(|| anyhow::anyhow!("no draft open for {from}"))?;
-        entry.remote_path = to.to_string();
-        if let Some(etag) = new_base_etag {
-            entry.base_etag = etag.to_string();
-        }
-
         let to_hash = hash16(to);
-        if to_hash == from_hash {
-            // Same shard (only possible if `from == to`): nothing to move
-            // on disk, just persist the updated `remote_path`.
-            write_meta(&self.root, &to_hash, &entry, Some(&self.syncer))?;
-            self.insert_entry(to_hash, entry);
-            return Ok(());
+        let current = self
+            .entries
+            .get(&from_hash)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no draft open for {from}"))?;
+        let mut renamed = current.clone();
+        renamed.remote_path = to.to_string();
+        if let Some(etag) = new_base_etag {
+            renamed.base_etag = etag.to_string();
         }
 
-        let from_dir = self.entry_dir(&from_hash);
-        let to_dir = self.entry_dir(&to_hash);
-        if to_dir.exists() {
-            // Renaming onto a path that already has its own draft: the
-            // destination's old draft is being overwritten by this one,
-            // same as `begin` overwriting an existing draft.
-            fs::remove_dir_all(&to_dir)
-                .with_context(|| format!("failed to clear {}", to_dir.display()))?;
+        let moved = write_meta(&self.root, &from_hash, &renamed, Some(&self.syncer)).and_then(|()| {
+            if to_hash == from_hash { Ok(()) } else { self.replace_dir(&from_hash, &to_hash) }
+        });
+        if let Err(err) = moved {
+            if let Err(undo) = write_meta(&self.root, &from_hash, &current, Some(&self.syncer)) {
+                tracing::warn!(remote_path = from, err = %format!("{undo:#}"), "drafts: failed to restore a draft whose rename failed");
+            }
+            return Err(err);
         }
-        fs::rename(&from_dir, &to_dir).with_context(|| {
-            format!("failed to rename {} to {}", from_dir.display(), to_dir.display())
-        })?;
+        self.take_entry(&from_hash);
+        self.insert_entry(to_hash.clone(), renamed);
 
-        write_meta(&self.root, &to_hash, &entry, Some(&self.syncer))?;
-        flush(&self.syncer, Durable::Dir(self.root.clone()))?;
-        self.insert_entry(to_hash, entry);
+        // Done: what is left only tidies up.
+        let replaced = self.root.join(format!("{to_hash}{REPLACED}"));
+        if replaced.exists() {
+            delete_orphaned_dir(&to_hash, &replaced);
+        }
+        if let Err(err) = flush(&self.syncer, Durable::Dir(self.root.clone())) {
+            tracing::warn!(remote_path = to, err = %format!("{err:#}"), "drafts: a draft's rename may not survive a power loss");
+        }
+        Ok(())
+    }
+
+    /// Puts the directory `from_hash` in the place of `to_hash`. The one it
+    /// replaces is moved aside, not deleted, until that worked.
+    fn replace_dir(&self, from_hash: &str, to_hash: &str) -> Result<()> {
+        let (from_dir, to_dir) = (self.entry_dir(from_hash), self.entry_dir(to_hash));
+        let aside = self.root.join(format!("{to_hash}{REPLACED}"));
+        if aside.exists() {
+            fs::remove_dir_all(&aside).with_context(|| format!("failed to clear {}", aside.display()))?;
+        }
+        let replacing = to_dir.exists();
+        if replacing {
+            fs::rename(&to_dir, &aside).with_context(|| format!("failed to move {} aside", to_dir.display()))?;
+        }
+        if let Err(err) = fs::rename(&from_dir, &to_dir) {
+            if replacing {
+                if let Err(undo) = fs::rename(&aside, &to_dir) {
+                    tracing::warn!(dir = %aside.display(), err = %undo, "drafts: failed to put a draft back");
+                }
+            }
+            return Err(err).with_context(|| format!("failed to rename {} to {}", from_dir.display(), to_dir.display()));
+        }
         Ok(())
     }
 
@@ -1279,8 +1364,15 @@ impl WriteBackQueue {
         // anything. A brand-new file's `base_etag` is empty by construction
         // (see `Vfs::create`) and never conflicts here — but an earlier
         // upload of it may have landed unconfirmed.
-        let mut conflict_copy: Option<String> = None;
-        let attempted = self.drafts.lock().await.attempted(remote_path);
+        //
+        // A draft that may have lost bytes to a power cut never replaces the
+        // server's version, changed or not.
+        let (attempted, incomplete) = {
+            let drafts = self.drafts.lock().await;
+            (drafts.attempted(remote_path), drafts.incomplete(remote_path))
+        };
+        let mut conflict_copy: Option<String> =
+            (incomplete && !base_etag.is_empty()).then(|| conflict_copy_path(remote_path));
         // From here on, not only during the upload itself: a write landing
         // while the checks below run must be noticed by the settling.
         if let Err(err) =
@@ -1922,6 +2014,9 @@ fn write_meta(root: &Path, hash: &str, entry: &Entry, syncer: Option<&Syncer>) -
         state: entry.state.clone(),
         last_write_unix: entry.last_write_unix,
         attempted: entry.attempted,
+        unsynced: entry.unsynced,
+        incomplete: entry.incomplete,
+        boot_id: boot_id().map(str::to_string),
     };
     let json = serde_json::to_vec(&meta)?;
     let dir = root.join(hash);
@@ -1962,6 +2057,101 @@ fn move_into(from: &Path, to: &Path) -> Result<()> {
     fs::remove_file(from)
         .with_context(|| format!("failed to remove {} after copying", from.display()))?;
     Ok(())
+}
+
+/// Where `DraftStore::open` puts the drafts it cannot use.
+const QUARANTINE: &str = "quarantine";
+/// Suffix of the directory of a draft being replaced (`DraftStore::rename`).
+const REPLACED: &str = ".replaced";
+
+/// Reads one draft's directory back at launch. `None`: nothing worth keeping
+/// in it. An error: something is there, but not a usable draft.
+///
+/// The size recorded and the content may disagree: they are written one
+/// after the other. Under the same boot the content is right — the OS still
+/// had every write when the app died. After a reboot nothing written since
+/// the last flush is certain, sizes agreeing or not: the draft is marked
+/// `incomplete`. Drafts of older versions do not say whether they were
+/// flushed; a size mismatch is all there is to go by.
+fn load_draft(dir: &Path) -> Result<Option<Entry>> {
+    let not_found = |err: &std::io::Error| err.kind() == std::io::ErrorKind::NotFound;
+    let data_len = match fs::metadata(dir.join("data")) {
+        Ok(data) => Some(data.len()),
+        Err(err) if not_found(&err) => None,
+        Err(err) => return Err(err).context("failed to look at its content"),
+    };
+    let raw = match fs::read(dir.join("draft.json")) {
+        Ok(raw) => raw,
+        Err(err) if not_found(&err) && data_len.unwrap_or(0) == 0 => return Ok(None),
+        Err(err) => return Err(err).context("failed to read draft.json"),
+    };
+    let meta: DraftMeta = serde_json::from_slice(&raw).context("failed to parse draft.json")?;
+    let data_len = data_len.context("its content is missing")?;
+
+    let same_boot = meta.boot_id.is_some() && meta.boot_id.as_deref() == boot_id();
+    let flushed = !(meta.unsynced && meta.boot_id.is_some());
+    Ok(Some(Entry {
+        remote_path: meta.remote_path,
+        base_etag: meta.base_etag,
+        size: data_len,
+        // The process died mid-upload: the server may have it all.
+        attempted: meta.attempted || meta.state == DraftState::Uploading,
+        state: meta.state,
+        last_write_unix: meta.last_write_unix,
+        write_seq: 0, // assigned by the store
+        unsynced: meta.unsynced,
+        incomplete: meta.incomplete || !(same_boot || (flushed && data_len == meta.size)),
+    }))
+}
+
+/// Identifies the running boot of this machine, `None` if it cannot be told.
+fn boot_id() -> Option<&'static str> {
+    static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ID.get_or_init(read_boot_id).as_deref()
+}
+
+#[cfg(target_os = "linux")]
+fn read_boot_id() -> Option<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(id.trim().to_string()).filter(|id| !id.is_empty())
+}
+
+#[cfg(target_os = "macos")]
+fn read_boot_id() -> Option<String> {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // SAFETY: the name is NUL-terminated and `len` is `buf`'s size.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let id = std::ffi::CStr::from_bytes_until_nul(&buf).ok()?.to_str().ok()?;
+    Some(id.to_string()).filter(|id| !id.is_empty())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn read_boot_id() -> Option<String> {
+    None
+}
+
+/// Moves the draft directory `name` out of the way without deleting it.
+/// Best-effort: one that cannot be moved stays where it is, unused.
+fn quarantine(root: &Path, name: &str) {
+    let dir = root.join(QUARANTINE);
+    let to = dir.join(format!("{name}-{}", now_unix()));
+    let moved = fs::create_dir_all(&dir).and_then(|()| fs::rename(root.join(name), &to));
+    match moved {
+        Ok(()) => tracing::warn!(to = %to.display(), "drafts: kept an unusable draft for recovery by hand"),
+        Err(err) => tracing::warn!(dir = name, %err, "drafts: failed to move an unusable draft"),
+    }
 }
 
 /// Deletes a draft directory found unusable during `open()`'s scan.
@@ -2335,10 +2525,190 @@ mod tests {
         s.rename(REPORT, renamed, None).unwrap();
         let flushed = taken(&log);
         assert!(flushed.contains(&Durable::Dir(dir.path().to_path_buf())), "{flushed:?}");
-        assert!(flushed.contains(&Durable::File(dir.path().join(hash16(renamed)).join("draft.json.tmp"))), "{flushed:?}");
+        assert!(flushed.contains(&Durable::File(dir.path().join(hash16(REPORT)).join("draft.json.tmp"))), "{flushed:?}");
         // Uploaded: gone for good, not back as Pending after a crash.
         s.remove(renamed).unwrap();
         assert!(taken(&log).contains(&Durable::Dir(dir.path().to_path_buf())));
+    }
+
+    /// `draft.json` of the draft directory `dir`, edited by `edit`.
+    fn edit_meta(dir: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+        let path = dir.join("draft.json");
+        let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        edit(&mut meta);
+        fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    }
+
+    fn draft(root: &Path, path: &str, base: &str, content: &[u8]) {
+        let mut s = DraftStore::open(root).unwrap();
+        s.begin(path, base, DraftInit::Empty).unwrap();
+        s.write(path, 0, content).unwrap();
+        s.set_state(path, DraftState::Pending).unwrap();
+    }
+
+    fn content(s: &mut DraftStore, path: &str) -> Vec<u8> {
+        s.read(path, 0, 1000).unwrap().to_vec()
+    }
+
+    fn quarantined(root: &Path) -> Vec<Vec<u8>> {
+        fs::read_dir(root.join("quarantine"))
+            .into_iter()
+            .flatten()
+            .map(|e| fs::read(e.unwrap().path().join("data")).unwrap_or_default())
+            .collect()
+    }
+
+    const SAVED: &str = "cloudreve://my/sync/Reports/q3.xlsx.tmp";
+
+    #[test]
+    fn a_crash_midway_through_a_rename_keeps_the_draft_under_its_new_name() {
+        let dir = TempDir::new().unwrap();
+        draft(dir.path(), REPORT, "e1", b"older edits");
+        draft(dir.path(), SAVED, "", b"newer save");
+        // The metadata moved, the directory did not.
+        edit_meta(&dir.path().join(hash16(SAVED)), |m| m["remote_path"] = REPORT.into());
+        for launch in 1..=2 {
+            let mut s = DraftStore::open(dir.path()).unwrap();
+            assert_eq!(content(&mut s, REPORT), b"newer save", "launch {launch}");
+            assert_eq!(s.len(), 1);
+            assert_eq!(s.state(SAVED), None);
+        }
+    }
+
+    /// Builds before this one moved the directory first.
+    #[test]
+    fn a_draft_left_in_another_ones_directory_is_found_by_its_own_path() {
+        let dir = TempDir::new().unwrap();
+        draft(dir.path(), SAVED, "", b"newer save");
+        fs::rename(dir.path().join(hash16(SAVED)), dir.path().join(hash16(REPORT))).unwrap();
+        let mut s = DraftStore::open(dir.path()).unwrap();
+        assert_eq!(content(&mut s, SAVED), b"newer save");
+        s.write(SAVED, 0, b"NEWER").unwrap();
+        assert_eq!(content(&mut DraftStore::open(dir.path()).unwrap(), SAVED), b"NEWER save");
+    }
+
+    #[test]
+    fn a_rename_that_fails_on_a_full_disk_leaves_both_drafts_as_they_were() {
+        let dir = TempDir::new().unwrap();
+        draft(dir.path(), REPORT, "e1", b"older edits");
+        draft(dir.path(), SAVED, "", b"newer save");
+        let full = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let is_full = full.clone();
+        let syncer: Syncer = Arc::new(move |d: &Durable| match d {
+            Durable::File(_) if is_full.load(Ordering::SeqCst) => Err(std::io::Error::from_raw_os_error(libc::ENOSPC)),
+            _ => Ok(()),
+        });
+        let mut s = DraftStore::open_with_syncer(dir.path(), syncer).unwrap();
+        full.store(true, Ordering::SeqCst);
+        s.rename(SAVED, REPORT, Some("e1")).expect_err("the disk is full");
+
+        let mut reopened = DraftStore::open(dir.path()).unwrap();
+        for s in [&mut s, &mut reopened] {
+            assert_eq!(content(s, SAVED), b"newer save");
+            assert_eq!(s.base_etag(SAVED).as_deref(), Some(""));
+            assert_eq!(content(s, REPORT), b"older edits");
+        }
+    }
+
+    #[test]
+    fn a_draft_that_cannot_be_read_back_is_kept_aside_not_deleted() {
+        let dir = TempDir::new().unwrap();
+        draft(dir.path(), REPORT, "e1", b"torn metadata");
+        draft(dir.path(), SAVED, "", b"no metadata");
+        fs::write(dir.path().join(hash16(REPORT)).join("draft.json"), b"{\"remote_pa").unwrap();
+        fs::remove_file(dir.path().join(hash16(SAVED)).join("draft.json")).unwrap();
+        for _launch in 1..=2 {
+            assert!(DraftStore::open(dir.path()).unwrap().is_empty());
+            let mut kept = quarantined(dir.path());
+            kept.sort();
+            assert_eq!(kept, vec![b"no metadata".to_vec(), b"torn metadata".to_vec()]);
+        }
+    }
+
+    #[test]
+    fn a_draft_whose_content_is_gone_is_never_uploaded_as_an_empty_file() {
+        let dir = TempDir::new().unwrap();
+        draft(dir.path(), REPORT, "e1", b"totals");
+        fs::remove_file(dir.path().join(hash16(REPORT)).join("data")).unwrap();
+        assert!(DraftStore::open(dir.path()).unwrap().pending().is_empty());
+    }
+
+    /// Whether the draft reloaded at the next launch may lack bytes, when
+    /// `power_cut` came between this session and that one.
+    fn incomplete_after(root: &Path, power_cut: bool) -> bool {
+        if power_cut {
+            edit_meta(&root.join(hash16(REPORT)), |m| m["boot_id"] = "some-earlier-boot".into());
+        }
+        DraftStore::open(root).unwrap().incomplete(REPORT)
+    }
+
+    #[test]
+    fn only_a_power_cut_makes_unflushed_edits_doubtful() {
+        for (power_cut, doubtful) in [(false, false), (true, true)] {
+            let dir = TempDir::new().unwrap();
+            {
+                let mut s = DraftStore::open(dir.path()).unwrap();
+                s.begin(REPORT, "e1", DraftInit::Empty).unwrap();
+                s.write(REPORT, 0, b"still typing").unwrap();
+            }
+            assert_eq!(incomplete_after(dir.path(), power_cut), doubtful, "power cut: {power_cut}");
+            // And it is not forgotten by the launch after that.
+            assert_eq!(incomplete_after(dir.path(), false), doubtful);
+        }
+    }
+
+    #[test]
+    fn a_closed_file_is_not_doubtful_after_a_power_cut() {
+        let dir = TempDir::new().unwrap();
+        draft(dir.path(), REPORT, "e1", b"saved and closed");
+        assert!(!incomplete_after(dir.path(), true));
+        // Opened and written again: doubtful as of its first write.
+        {
+            let mut s = DraftStore::open(dir.path()).unwrap();
+            s.set_state(REPORT, DraftState::Editing).unwrap();
+            s.write(REPORT, 0, b"SAVED").unwrap();
+        }
+        assert!(incomplete_after(dir.path(), true));
+    }
+
+    #[test]
+    fn a_shorter_content_than_recorded_is_doubtful_after_a_power_cut() {
+        let dir = TempDir::new().unwrap();
+        draft(dir.path(), REPORT, "e1", b"saved and closed");
+        fs::write(dir.path().join(hash16(REPORT)).join("data"), b"saved").unwrap();
+        assert!(incomplete_after(dir.path(), true));
+    }
+
+    /// What 2.x builds wrote: no field added since.
+    #[test]
+    fn a_draft_of_an_older_version_is_resumed_as_is() {
+        let dir = TempDir::new().unwrap();
+        let entry = dir.path().join(hash16(REPORT));
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join("data"), b"totals").unwrap();
+        fs::write(
+            entry.join("draft.json"),
+            format!(r#"{{"remote_path":"{REPORT}","base_etag":"e1","size":6,"state":"Editing","last_write_unix":1780000000}}"#),
+        )
+        .unwrap();
+        let mut s = DraftStore::open(dir.path()).unwrap();
+        assert_eq!(s.pending(), vec![REPORT.to_string()]);
+        assert_eq!(content(&mut s, REPORT), b"totals");
+        assert!(!s.incomplete(REPORT));
+    }
+
+    #[test]
+    fn downloaded_content_is_flushed_before_the_draft_is_recorded() {
+        let dir = TempDir::new().unwrap();
+        let (mut s, log) = recording_store(dir.path());
+        let download = dir.path().join("materialize-1");
+        fs::write(&download, b"server content").unwrap();
+        s.begin(REPORT, "e1", DraftInit::Materialized(download)).unwrap();
+        let flushed = taken(&log);
+        let entry = dir.path().join(hash16(REPORT));
+        let data = flushed.iter().position(|d| *d == Durable::File(entry.join("data")));
+        let meta = flushed.iter().position(|d| *d == Durable::File(entry.join("draft.json.tmp")));
+        assert!(data.is_some() && data < meta, "{flushed:?}");
     }
 
     #[test]

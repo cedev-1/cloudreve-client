@@ -293,3 +293,38 @@ async fn saving_over_unsent_edits_still_notices_a_remote_change() {
     assert_eq!(env.uploaded_content(conflict.rsplit('/').next().unwrap()).as_deref(), Some(&b"second save"[..]));
     assert_eq!(env.remote_entry(&uri_of("doc.txt")).unwrap().1, "e2");
 }
+
+/// Leaves an edit of `name` (known to the server as `e1`) still open when
+/// the session ends, then makes it look like the machine lost power.
+async fn edit_cut_by_a_power_loss(env: &VfsTestEnv, name: &str, content: &[u8]) {
+    {
+        let (vfs, _rx) = open_vfs(env);
+        let node = vfs.lookup(vfs.tree().root(), name).await.unwrap().unwrap().0;
+        let h = vfs.open(node).await.unwrap();
+        vfs.truncate(h, 0).await.unwrap();
+        vfs.write(h, 0, content).await.unwrap();
+    }
+    for draft in std::fs::read_dir(env.cache_dir().join("drafts")).unwrap() {
+        let path = draft.unwrap().path().join("draft.json");
+        let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        meta["boot_id"] = "an-earlier-boot".into();
+        std::fs::write(&path, meta.to_string()).unwrap();
+    }
+}
+
+/// Nothing says the bytes on the disk are all there: they must not replace
+/// the good version in the cloud.
+#[tokio::test]
+async fn an_edit_cut_by_a_power_loss_is_uploaded_next_to_the_cloud_version() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.add_remote_file("budget.txt", b"the good version".to_vec(), "e1").await;
+    edit_cut_by_a_power_loss(&env, "budget.txt", b"the go").await;
+
+    let (_vfs, mut rx) = open_vfs(&env);
+    let VfsEvent::ConflictSaved { conflict_copy, .. } = outcome(&mut rx).await else {
+        panic!("possibly incomplete bytes went over the cloud version")
+    };
+    assert_eq!(env.uploaded_content(conflict_copy.rsplit('/').next().unwrap()).as_deref(), Some(&b"the go"[..]));
+    assert_eq!(env.remote_entry(&uri_of("budget.txt")), Some((16, "e1".to_string())));
+}
