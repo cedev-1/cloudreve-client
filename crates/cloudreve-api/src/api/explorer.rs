@@ -617,7 +617,17 @@ impl ExplorerApi for Client {
             .send()
             .await?;
 
-        let api_response: crate::error::ApiResponse<()> = response.json().await?;
+        let status = response.status();
+        let text = response.text().await?;
+        let api_response: crate::error::ApiResponse<()> = match serde_json::from_str(&text) {
+            Ok(parsed) => parsed,
+            // Not Cloudreve's answer but one of a proxy in front of it (413
+            // from its body size limit, 502...): the status is the cause.
+            Err(_) if !status.is_success() => {
+                return Err(crate::error::ApiError::Other(format!("HTTP {status}")));
+            }
+            Err(err) => return Err(err.into()),
+        };
 
         if api_response.code != 0 {
             return Err(crate::error::ApiError::from_response(api_response));

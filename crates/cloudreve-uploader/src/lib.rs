@@ -197,14 +197,18 @@ impl Uploader {
         // Create chunk uploader based on policy type
         let chunk_uploader = self.create_chunk_uploader(&session)?;
 
-        // Upload all chunks
+        // Upload all chunks. A token of its own: a failed chunk stops the
+        // others by cancelling it, which must not cancel this uploader's
+        // next `upload`. Dropping this future stops the chunk tasks too.
+        let chunks_token = self.cancel_token.child_token();
+        let _stop_chunks = chunks_token.clone().drop_guard();
         let progress = Arc::new(progress);
         let result = chunk_uploader
             .upload_all(
                 &params.local_path,
                 &mut session,
                 progress,
-                &self.cancel_token,
+                &chunks_token,
             )
             .await;
 
@@ -238,7 +242,7 @@ impl Uploader {
                 }
                 // Clean up session from database
                 self.cleanup_session(&session).await?;
-                Err(e.into())
+                Err(e)
             }
         }
     }

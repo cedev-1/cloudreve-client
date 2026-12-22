@@ -170,6 +170,7 @@ impl UploadSession {
         if chunk_index < self.chunk_progress.len() {
             let size = self.chunk_size_for(chunk_index);
             self.chunk_progress[chunk_index].loaded = size;
+            self.chunk_progress[chunk_index].acknowledged = true;
             if let Some(tag) = etag {
                 self.chunk_progress[chunk_index].etag = Some(tag);
             }

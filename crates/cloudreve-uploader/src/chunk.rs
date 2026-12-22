@@ -22,6 +22,7 @@ use std::time::Duration;
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncSeekExt, BufReader, ReadBuf, SeekFrom};
 use tokio::sync::{Mutex, Notify};
+use std::sync::Mutex as StdMutex;
 use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -35,6 +36,10 @@ pub struct ChunkProgress {
     pub loaded: u64,
     /// ETag returned by storage provider (for S3-like providers)
     pub etag: Option<String>,
+    /// The server acknowledged this chunk. `loaded` alone cannot say so for
+    /// the one empty chunk of an empty file.
+    #[serde(default)]
+    pub acknowledged: bool,
 }
 
 impl ChunkProgress {
@@ -44,12 +49,13 @@ impl ChunkProgress {
             index,
             loaded: 0,
             etag: None,
+            acknowledged: false,
         }
     }
 
     /// Check if chunk upload is complete
     pub fn is_complete(&self) -> bool {
-        self.loaded > 0
+        self.acknowledged || self.loaded > 0
     }
 }
 
@@ -457,13 +463,25 @@ impl ChunkUploader {
         }
 
         // Check if there was an error
-        if let Some(error_msg) = pool_state.get_error() {
+        if let Some(err) = pool_state.take_error() {
             error!(
                 target: "uploader::chunk",
-                error = %error_msg,
+                error = %format_args!("{err:#}"),
                 "Upload failed"
             );
-            return Err(anyhow::anyhow!("Upload failed: {}", error_msg));
+            return Err(err.context("Upload failed"));
+        }
+        // Workers stop silently on a cancelled token: never mistake that
+        // for having sent everything.
+        if cancel_token.is_cancelled() {
+            return Err(UploadError::Cancelled.into());
+        }
+        if !session.all_chunks_complete() {
+            return Err(anyhow::anyhow!(
+                "Upload incomplete: {} of {} chunks were not sent",
+                session.pending_chunks().len(),
+                session.num_chunks()
+            ));
         }
 
         info!(
@@ -538,6 +556,7 @@ impl ChunkUploader {
                             if chunk_index < state.chunk_progress.len() {
                                 state.chunk_progress[chunk_index].loaded = chunk_size;
                                 state.chunk_progress[chunk_index].etag = etag;
+                                state.chunk_progress[chunk_index].acknowledged = true;
                                 state.updated_at = chrono::Utc::now().timestamp();
                             }
                         }
@@ -560,7 +579,7 @@ impl ChunkUploader {
                         );
 
                         // Mark error state to stop all uploads
-                        pool_state.set_error(e.to_string());
+                        pool_state.set_error(e);
                         cancel_token.cancel();
                         pool_state.worker_done();
                         return;
@@ -587,9 +606,10 @@ struct ChunkProgressState {
 /// State management for chunk uploads with dynamic worker pool
 struct UploadPoolState {
     /// Chunks waiting to be uploaded
-    pending_chunks: Mutex<Vec<ChunkInfo>>,
-    /// Error message if any upload failed
-    error: Mutex<Option<String>>,
+    pending_chunks: StdMutex<Vec<ChunkInfo>>,
+    /// The first error, whole: callers look for the server's typed error in
+    /// its chain
+    error: StdMutex<Option<anyhow::Error>>,
     /// Flag indicating an error occurred
     has_error: AtomicBool,
     /// Number of active workers
@@ -601,8 +621,8 @@ struct UploadPoolState {
 impl UploadPoolState {
     fn new(chunks: Vec<ChunkInfo>) -> Self {
         Self {
-            pending_chunks: Mutex::new(chunks),
-            error: Mutex::new(None),
+            pending_chunks: StdMutex::new(chunks),
+            error: StdMutex::new(None),
             has_error: AtomicBool::new(false),
             active_workers: AtomicUsize::new(0),
             all_done: Notify::new(),
@@ -616,14 +636,8 @@ impl UploadPoolState {
 
     /// Get the next chunk to upload, if any
     fn next_chunk(&self) -> Option<ChunkInfo> {
-        // Use try_lock to avoid blocking in async context
-        // If we can't get the lock, another worker is getting a chunk
-        if let Ok(mut chunks) = self.pending_chunks.try_lock() {
-            if !chunks.is_empty() {
-                return Some(chunks.remove(0));
-            }
-        }
-        None
+        let mut chunks = self.pending_chunks.lock().unwrap();
+        (!chunks.is_empty()).then(|| chunks.remove(0))
     }
 
     /// Check if an error has occurred
@@ -631,19 +645,15 @@ impl UploadPoolState {
         self.has_error.load(Ordering::SeqCst)
     }
 
-    /// Set error state
-    fn set_error(&self, msg: String) {
+    /// Set error state, keeping the first error
+    fn set_error(&self, err: anyhow::Error) {
         self.has_error.store(true, Ordering::SeqCst);
-        if let Ok(mut error) = self.error.try_lock() {
-            if error.is_none() {
-                *error = Some(msg);
-            }
-        }
+        self.error.lock().unwrap().get_or_insert(err);
     }
 
-    /// Get the error message if any
-    fn get_error(&self) -> Option<String> {
-        self.error.try_lock().ok().and_then(|e| e.clone())
+    /// Take the first error, if any
+    fn take_error(&self) -> Option<anyhow::Error> {
+        self.error.lock().unwrap().take()
     }
 
     /// Get current active worker count
@@ -693,7 +703,7 @@ async fn upload_chunk_with_retry(
 ) -> Result<Option<String>> {
     for attempt in 0..=config.max_retries {
         if cancel_token.is_cancelled() {
-            return Err(anyhow::anyhow!("Upload cancelled"));
+            return Err(UploadError::Cancelled.into());
         }
 
         if attempt > 0 {
@@ -712,7 +722,7 @@ async fn upload_chunk_with_retry(
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
                 _ = cancel_token.cancelled() => {
-                    return Err(anyhow::anyhow!("Upload cancelled during retry delay"));
+                    return Err(UploadError::Cancelled.into());
                 }
             }
         }
@@ -727,16 +737,19 @@ async fn upload_chunk_with_retry(
         // Capture bytes counter before stream is consumed
         let bytes_sent_counter = progress_stream.bytes_sent_counter();
 
-        match providers::upload_chunk_with_progress(
+        let sending = providers::upload_chunk_with_progress(
             http_client,
             cr_client,
             policy_type,
             chunk,
             progress_stream,
             session.as_ref(),
-        )
-        .await
-        {
+        );
+        let sent = tokio::select! {
+            sent = sending => sent,
+            _ = cancel_token.cancelled() => return Err(UploadError::Cancelled.into()),
+        };
+        match sent {
             Ok(etag) => {
                 debug!(
                     target: "uploader::chunk",
