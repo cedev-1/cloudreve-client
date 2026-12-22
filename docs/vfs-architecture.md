@@ -145,6 +145,9 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
 - macOS mount options: `nobrowse` (no Desktop icon), `locallocks`,
   `actimeo=1`, `nonegnamecache`, soft mount with short timeouts; Spotlight is
   kept off with `.metadata_never_index`.
+- macOS: a drive still busy is flushed and retried for about 1.5 s before the
+  unmount is forced (`umount -f` drops what the kernel has not written yet).
+- A drive folder that is a symlink is mounted and recognized at its target.
 - Pause and quit (from the menu, or by SIGTERM/SIGINT) unmount; remove also deletes the cache (after giving running
   uploads up to 20 s). The Linux FUSE session unmounts on drop.
 
@@ -153,9 +156,6 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
 `classify_mount_error` maps the error to a `MountProblem` (folder not empty,
 FUSE missing, permission denied, stale mount, other) and
 `mount_problem_message` turns it into a localized sentence that says what to
-- macOS: a drive still busy is flushed and retried for about 1.5 s before the
-  unmount is forced (`umount -f` drops what the kernel has not written yet).
-- A drive folder that is a symlink is mounted and recognized at its target.
 do (`locales/app.yaml`, `mountError*`).
 
 - Adding a drive: the add window shows that sentence and stays on the last
@@ -226,6 +226,7 @@ docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor:u
 - The quota shown by the OS is a fixed 1 TiB, not the cloud's real quota.
 - Renaming a folder that contains unsaved changes is refused (busy) until they
   are uploaded.
+- Linux: swapping two files (`renameat2` with `RENAME_EXCHANGE`) is refused.
 - An open file deleted on the server keeps its old content for that handle.
 - Changing the mode of an existing drive is not supported (remove and add it
   again).

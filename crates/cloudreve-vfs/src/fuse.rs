@@ -106,15 +106,13 @@
 //!   D7 fixes every entry's reported mode/owner/times regardless, so
 //!   honoring a client-requested change here would be a lie the very next
 //!   `getattr` contradicts.
-//! - `rename`'s `flags` (Linux's `RENAME_NOREPLACE`/`RENAME_EXCHANGE` via
-//!   `renameat2`) are accepted and ignored — the facade has no equivalent
-//!   primitive, same category of simplification as `nfs.rs`'s
-//!   `create_exclusive` accepting-and-ignoring its verifier. `std::fs::rename`
-//!   (what every test in this crate uses) never sets them.
-//! - `flush` is a no-op success, matching `nfs.rs`'s `commit`: every write
-//!   already lands synchronously in the draft store before `write` returns
-//!   (see `Vfs::write`'s own doc), so there is nothing left to flush by the
-//!   time either method is called.
+//! - `rename` refuses `RENAME_EXCHANGE` and `RENAME_WHITEOUT` with EINVAL
+//!   (`renameat2(2)`: "the filesystem does not support one of the flags"):
+//!   the facade cannot swap two files, and a plain rename instead would
+//!   destroy one of them.
+//! - `flush` (sent at every `close(2)`) is a no-op success: every write is
+//!   already in the draft's file before `write` returns, which survives a
+//!   crash of the app. Surviving a power cut is what `fsync` asks for.
 //! - `.`/`..` are NOT synthesized in `readdir`, matching `nfs.rs`'s
 //!   `readdirplus` (`VfsReadDirIter` iterates the facade's listing only).
 //!   The facade tracks no "parent NodeId" for an arbitrary directory (only
@@ -427,9 +425,13 @@ impl Filesystem for VfsFuse {
         name: &OsStr,
         newparent: u64,
         newname: &OsStr,
-        _flags: u32,
+        flags: u32,
         reply: ReplyEmpty,
     ) {
+        if !rename_flags_supported(flags) {
+            reply.error(libc::EINVAL);
+            return;
+        }
         let (Some(name), Some(newname)) = (name.to_str(), newname.to_str()) else {
             reply.error(libc::EINVAL);
             return;
@@ -565,6 +567,14 @@ impl VfsFuse {
     }
 }
 
+/// Whether `rename` can honour `renameat2(2)`'s `flags`. `RENAME_NOREPLACE`
+/// (1) needs nothing here: the kernel itself refuses an existing target,
+/// under the folder's lock, before asking. See the module doc for the rest.
+fn rename_flags_supported(flags: u32) -> bool {
+    const RENAME_NOREPLACE: u32 = 1;
+    flags & !RENAME_NOREPLACE == 0
+}
+
 /// D2's mapping, this frontend's own final step (see the module doc): turns
 /// the portable [`FrontendErrno`] into a plain `libc` errno `c_int`.
 fn to_errno(errno: FrontendErrno) -> i32 {
@@ -648,6 +658,14 @@ mod tests {
     #[test]
     fn not_found_maps_to_enoent() {
         assert_eq!(to_errno(FrontendErrno::NotFound), libc::ENOENT);
+    }
+
+    #[test]
+    fn swapping_two_files_is_refused_not_turned_into_a_plain_rename() {
+        assert!(rename_flags_supported(0));
+        assert!(rename_flags_supported(1), "RENAME_NOREPLACE");
+        assert!(!rename_flags_supported(2), "RENAME_EXCHANGE");
+        assert!(!rename_flags_supported(1 | 4), "RENAME_WHITEOUT");
     }
 
     #[test]
