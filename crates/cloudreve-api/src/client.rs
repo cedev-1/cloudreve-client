@@ -434,34 +434,39 @@ impl Client {
         format!("{}{}{}", self.config.base_url, API_PREFIX, path)
     }
 
-    /// Rewrite a URL's origin (scheme + host + port) to match this client's base URL.
+    /// Make a download URL reachable: one served by Cloudreve itself is
+    /// moved onto this client's base URL, any other is returned untouched.
     ///
-    /// The Cloudreve server may return download/content URLs using its internally configured
-    /// `SiteURL` (e.g. `http://localhost:5212`), which is wrong when the client is connected
-    /// to a remote instance. This method replaces the origin in `url` with the origin of
-    /// `config.base_url` so the request goes to the correct host.
+    /// The server builds the URLs of the content it serves itself
+    /// (`/api/v4/file/content/...`, `routes.MasterFileContentUrl`) from its
+    /// configured `SiteURL` (e.g. `http://localhost:5212`), which is wrong
+    /// when it is not the address this client connected to. It also resolves
+    /// them from the host's root, so a site published under a sub-path
+    /// (`https://host/cloud`) gets its sub-path back here.
+    ///
+    /// Files on S3, OSS, COS, OneDrive or a slave node come with that
+    /// storage's own URL instead: rewriting its host would ask the Cloudreve
+    /// web server for an object it does not have, and get its HTML page.
     pub fn rewrite_url_origin(&self, url: &str) -> String {
-        let base = &self.config.base_url;
+        let base = self.config.base_url.trim_end_matches('/');
+        let path_of = |url: &str| -> usize {
+            match url.find("://") {
+                Some(idx) => url[idx + 3..].find('/').map_or(url.len(), |slash| idx + 3 + slash),
+                None => 0, // already a bare path
+            }
+        };
 
-        // Extract origin from base_url: everything up to (but not including) the first '/'
-        // after "scheme://host[:port]". If no path '/' exists, the whole string is the origin.
-        let base_origin_end = base
-            .find("://")
-            .and_then(|idx| {
-                base[idx + 3..].find('/').map(|slash| idx + 3 + slash)
-            })
-            .unwrap_or(base.len());
-        let base_origin = &base[..base_origin_end];
-
-        // Extract origin from the URL to rewrite.
-        let url_origin_end = url
-            .find("://")
-            .and_then(|idx| {
-                url[idx + 3..].find('/').map(|slash| idx + 3 + slash)
-            })
-            .unwrap_or(url.len());
-
-        format!("{}{}", base_origin, &url[url_origin_end..])
+        let path = &url[path_of(url)..];
+        // A server that does know its sub-path keeps it only once.
+        let path = path
+            .strip_prefix(&base[path_of(base)..])
+            .filter(|rest| rest.starts_with('/'))
+            .unwrap_or(path);
+        if path.starts_with(&format!("{API_PREFIX}/file/content/")) {
+            format!("{base}{path}")
+        } else {
+            url.to_string()
+        }
     }
 
     /// Internal send method that handles the actual HTTP request
@@ -648,5 +653,47 @@ impl Client {
     /// Returns the parsed JSON response on success.
     pub async fn ping(&self) -> ApiResult<serde_json::Value> {
         self.get("/site/ping", RequestOptions::new().no_credential()).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rewritten(base: &str, url: &str) -> String {
+        Client::new(ClientConfig::new(base)).rewrite_url_origin(url)
+    }
+
+    #[test]
+    fn content_served_by_cloudreve_is_reached_at_the_address_the_user_entered() {
+        assert_eq!(
+            rewritten("https://cloud.example.com", "http://localhost:5212/api/v4/file/content/xKv/0/a%20b.pdf?sign=q%3D%3A0"),
+            "https://cloud.example.com/api/v4/file/content/xKv/0/a%20b.pdf?sign=q%3D%3A0"
+        );
+    }
+
+    #[test]
+    fn a_site_under_a_sub_path_keeps_it() {
+        let expected = "https://example.com/cloud/api/v4/file/content/xKv/0/a.pdf?sign=s";
+        for url in [
+            "http://localhost:5212/api/v4/file/content/xKv/0/a.pdf?sign=s",
+            "http://localhost:5212/cloud/api/v4/file/content/xKv/0/a.pdf?sign=s",
+            "/api/v4/file/content/xKv/0/a.pdf?sign=s",
+        ] {
+            assert_eq!(rewritten("https://example.com/cloud", url), expected, "from {url}");
+            assert_eq!(rewritten("https://example.com/cloud/", url), expected, "from {url}");
+        }
+    }
+
+    #[test]
+    fn links_to_another_storage_are_left_alone() {
+        for url in [
+            "https://bucket.s3.eu-west-3.amazonaws.com/uploads/1/a.pdf?X-Amz-Signature=0f3c",
+            "https://bucket.oss-cn-hangzhou.aliyuncs.com/a.pdf?Signature=abc",
+            "https://minio.example.com/files/api/v4/file/content/a.pdf?X-Amz-Signature=0f3c",
+            "https://node2.example.com/api/v4/slave/file/content/2/c3Jj/0/a.pdf?sign=s",
+        ] {
+            assert_eq!(rewritten("https://cloud.example.com", url), url);
+        }
     }
 }
