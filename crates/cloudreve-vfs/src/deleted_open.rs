@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
+use cloudreve_api::models::uri::{canonical_uri, child_uri, names_under};
 
 use crate::tree::NodeId;
 use crate::vfs::{FileHandle, Vfs};
@@ -73,7 +74,7 @@ impl DeletedOpenFiles {
         let _renaming = self.renaming.lock().await;
         let folder = self.vfs.tree().getattr(parent).await?;
         let node = self.vfs.lookup(parent, name).await?.map(|(id, _)| id);
-        let path = folder.map(|folder| format!("{}/{new_name}", folder.remote_path));
+        let path = folder.map(|folder| child_uri(&folder.remote_path, new_name));
         if let Some(path) = &path {
             // First: a crash right after the rename must find it. A rename
             // that then fails leaves a path to nothing, dropped later.
@@ -173,18 +174,17 @@ impl DeletedOpenFiles {
     async fn remove_path(&self, path: &str) -> Result<()> {
         let mut folder = self.vfs.tree().root();
         let Some(root) = self.vfs.tree().getattr(folder).await? else { return Ok(()) };
-        let Some(relative) = path.strip_prefix(&root.remote_path) else { return Ok(()) };
-        let mut names: Vec<&str> = relative.split('/').filter(|name| !name.is_empty()).collect();
+        let Some(mut names) = names_under(&root.remote_path, &canonical_uri(path)) else { return Ok(()) };
         // Whatever the journal says, nothing else is ever deleted here.
         let Some(name) = names.pop().filter(|name| is_deleted_open_name(name)) else { return Ok(()) };
         for ancestor in names {
-            match self.vfs.lookup(folder, ancestor).await? {
+            match self.vfs.lookup(folder, &ancestor).await? {
                 Some((node, _)) => folder = node,
                 None => return Ok(()), // gone with its folder
             }
         }
-        match self.vfs.lookup(folder, name).await? {
-            Some((_, attr)) if !attr.is_dir => self.vfs.unlink(folder, name).await,
+        match self.vfs.lookup(folder, &name).await? {
+            Some((_, attr)) if !attr.is_dir => self.vfs.unlink(folder, &name).await,
             _ => Ok(()),
         }
     }

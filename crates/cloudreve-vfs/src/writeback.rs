@@ -9,7 +9,9 @@
 //! file being edited, named with the first 16 hex chars of
 //! `sha256(remote_path)` (same sharding idiom as `cache.rs`), containing:
 //! - `data`: the full local file content.
-//! - `draft.json`: `{remote_path, base_etag, size, state, last_write_unix}`.
+//! - `draft.json`: `{remote_path, base_etag, size, state, last_write_unix}`
+//!   and what [`DraftMeta`] says, `format` telling how `remote_path` is
+//!   spelled.
 //!
 //! Drafts are deliberately NOT part of `BlockCache`: keeping them in a
 //! separate root means a draft pending upload can never be evicted by the
@@ -27,6 +29,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use cloudreve_api::models::explorer::{file_type, FileResponse, GetFileInfoService};
+use cloudreve_api::models::uri::{canonical_uri, child_uri, uri_name};
 use cloudreve_uploader::{NoSessionStore, UploadParams, Uploader, UploaderConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -69,6 +72,9 @@ pub enum DraftInit {
 /// What `draft.json` holds, verbatim.
 #[derive(Debug, Serialize, Deserialize)]
 struct DraftMeta {
+    /// See [`CANONICAL_PATHS`].
+    #[serde(default)]
+    format: u32,
     remote_path: String,
     base_etag: String,
     size: u64,
@@ -90,6 +96,11 @@ struct DraftMeta {
     #[serde(default)]
     uploaded: Option<DataStamp>,
 }
+
+/// `DraftMeta::format` from which `remote_path` is a canonical URI
+/// (`canonical_uri`). Before it (0, not written), it ended with whatever name
+/// the file was created under, as is: see [`canonical_path_of_old_draft`].
+const CANONICAL_PATHS: u32 = 1;
 
 /// Tells whether a draft's `data` file was touched since.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -241,6 +252,9 @@ impl DraftStore {
     /// draft must never be treated as "already handled" on the next
     /// launch — it must be retried, not silently lost. Demoting back to
     /// `Pending` puts it back in the queue Task 8's flusher drains.
+    ///
+    /// A draft of an older version is filed again under its canonical path
+    /// (`canonical_path_of_old_draft`).
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_with_syncer(root, fsync_syncer())
     }
@@ -261,7 +275,7 @@ impl DraftStore {
                 continue;
             }
             match load_draft(&dir_entry.path()) {
-                Ok(Some(entry)) => found.push((name, entry)),
+                Ok(Some((entry, format))) => found.push(FoundDraft::new(name, entry, format)),
                 Ok(None) => delete_orphaned_dir(&name, &dir_entry.path()),
                 Err(err) => {
                     tracing::warn!(dir = %name, err = %format!("{err:#}"), "drafts: setting an unusable draft aside");
@@ -272,25 +286,49 @@ impl DraftStore {
         // Normally one directory per path, named after it. Not so after a
         // rename cut midway (`rename`): then the draft being moved, under a
         // name that is not its path's, wins over the one it replaces.
-        found.sort_by_key(|(name, entry)| {
-            if name.ends_with(REPLACED) {
-                2
-            } else if *name == hash16(&entry.remote_path) {
+        // Those whose path is respelled come after those that have it already:
+        // two drafts then kept apart by their spelling may claim one path.
+        found.sort_by_key(|draft| {
+            if draft.dir.ends_with(REPLACED) {
+                3
+            } else if draft.dir != hash16(&draft.written_path) {
+                0
+            } else if draft.dir == hash16(&draft.entry.remote_path) {
                 1
             } else {
-                0
+                2
             }
         });
+        let homes: HashMap<String, String> =
+            found.iter().map(|draft| (draft.dir.clone(), draft.written_path.clone())).collect();
+        // The directory given to each path as written in a `draft.json`.
+        let mut placed: HashMap<String, String> = HashMap::new();
 
         let mut store = Self { root: root.to_path_buf(), entries: HashMap::new(), local_only: HashMap::new(), last_seq: 0, fail_next_set_state: false, syncer };
-        for (name, mut entry) in found {
-            let hash = hash16(&entry.remote_path);
+        for FoundDraft { dir: name, written_path, mut entry } in found {
             let dir = root.join(&name);
-            if store.entries.contains_key(&hash) {
-                if name != hash {
+            if let Some(kept) = placed.get(&written_path) {
+                // Replaced by the one kept (`rename`, cut midway).
+                if name != hash16(&written_path) {
                     delete_orphaned_dir(&name, &dir);
+                } else if name != *kept && dir.exists() {
+                    quarantine(root, &name);
                 }
                 continue;
+            }
+            let respelled = entry.remote_path != written_path;
+            let mut hash = hash16(&entry.remote_path);
+            let theirs = |hash: &str| respelled && homes.get(hash).is_some_and(|path| *path != written_path);
+            if store.entries.contains_key(&hash) || theirs(&hash) {
+                // Another file as far as the version that wrote them could
+                // tell, and maybe the only copy of each: this one goes up
+                // under a name of its own.
+                let path = store.free_conflict_path(&entry.remote_path);
+                tracing::warn!(remote_path = %entry.remote_path, copy = %path, "drafts: two drafts of one file, keeping both");
+                entry.remote_path = path;
+                entry.base_etag = String::new();
+                entry.attempted = false;
+                hash = hash16(&entry.remote_path);
             }
             if name != hash {
                 if root.join(&hash).exists() {
@@ -301,6 +339,7 @@ impl DraftStore {
                     continue;
                 }
             }
+            placed.insert(written_path, hash.clone());
             // `Editing` too: no handle survives a restart, so a draft still
             // `Editing` here was being written when the app quit or crashed
             // with the file open (a FUSE handle stays open as long as the
@@ -318,6 +357,19 @@ impl DraftStore {
             store.insert_entry(hash, entry);
         }
         Ok(store)
+    }
+
+    /// A conflict copy's path for the file at `remote_path` that no draft
+    /// has, in memory or on disk.
+    fn free_conflict_path(&self, remote_path: &str) -> String {
+        let first = conflict_copy_path(remote_path);
+        let mut path = first.clone();
+        let mut n = 2;
+        while self.root.join(hash16(&path)).exists() {
+            path = append_uniqueness_suffix(&first, n);
+            n += 1;
+        }
+        path
     }
 
     /// Starts (or restarts) a draft for `remote_path`. Overwrites any
@@ -679,14 +731,15 @@ impl DraftStore {
     fn insert_entry(&mut self, hash: String, entry: Entry) {
         self.take_entry(&hash);
         if entry.base_etag.is_empty() {
-            if let Some((dir, name)) = entry.remote_path.rsplit_once('/') {
+            if let Some((dir, _)) = entry.remote_path.rsplit_once('/') {
+                let name = uri_name(&entry.remote_path);
                 if !name.is_empty() {
                     self.local_only
                         .entry(dir.to_string())
                         .or_default()
-                        .entry(crate::tree::to_nfc(name))
+                        .entry(crate::tree::to_nfc(&name))
                         .or_default()
-                        .push(name.to_string());
+                        .push(name);
                 }
             }
         }
@@ -696,11 +749,12 @@ impl DraftStore {
     /// Takes `hash`'s entry out of `entries` and of the `local_only` index.
     fn take_entry(&mut self, hash: &str) -> Option<Entry> {
         let entry = self.entries.remove(hash)?;
-        if let Some((dir, name)) = entry.remote_path.rsplit_once('/') {
+        if let Some((dir, _)) = entry.remote_path.rsplit_once('/') {
             if let Some(names) = self.local_only.get_mut(dir) {
-                let nfc = crate::tree::to_nfc(name);
+                let name = uri_name(&entry.remote_path);
+                let nfc = crate::tree::to_nfc(&name);
                 if let Some(spellings) = names.get_mut(&nfc) {
-                    spellings.retain(|n| n != name);
+                    spellings.retain(|n| *n != name);
                     if spellings.is_empty() {
                         names.remove(&nfc);
                     }
@@ -2291,15 +2345,10 @@ fn split_stem_ext(filename: &str) -> (&str, String) {
 /// D5/D-const conflict-copy name: `"{stem} (conflict {YYYY-MM-DD}){.ext}"`,
 /// applied to the leaf of `remote_path` only — the directory is unchanged.
 fn conflict_copy_path(remote_path: &str) -> String {
-    let (dir, filename) = remote_path.rsplit_once('/').unwrap_or(("", remote_path));
+    let filename = uri_name(remote_path);
     let date = chrono::Utc::now().format("%Y-%m-%d");
-    let (stem, ext) = split_stem_ext(filename);
-    let conflict_name = format!("{stem} (conflict {date}){ext}");
-    if dir.is_empty() {
-        conflict_name
-    } else {
-        format!("{dir}/{conflict_name}")
-    }
+    let (stem, ext) = split_stem_ext(&filename);
+    sibling_path(remote_path, &format!("{stem} (conflict {date}){ext}"))
 }
 
 /// Appends a uniqueness suffix (` 2`, ` 3`, …) before `path`'s extension —
@@ -2308,14 +2357,14 @@ fn conflict_copy_path(remote_path: &str) -> String {
 /// occurrence number (`n == 2` produces the first disambiguated name, since
 /// the bare `conflict_copy_path` result is implicitly occurrence 1).
 fn append_uniqueness_suffix(path: &str, n: u32) -> String {
-    let (dir, filename) = path.rsplit_once('/').unwrap_or(("", path));
-    let (stem, ext) = split_stem_ext(filename);
-    let named = format!("{stem} {n}{ext}");
-    if dir.is_empty() {
-        named
-    } else {
-        format!("{dir}/{named}")
-    }
+    let filename = uri_name(path);
+    let (stem, ext) = split_stem_ext(&filename);
+    sibling_path(path, &format!("{stem} {n}{ext}"))
+}
+
+/// The path of `name` in the folder of the file at `remote_path`.
+fn sibling_path(remote_path: &str, name: &str) -> String {
+    child_uri(remote_path.rsplit_once('/').map_or("", |(dir, _)| dir), name)
 }
 
 /// Total candidate names tried (the deterministic one plus this many
@@ -2358,6 +2407,7 @@ fn hash16(remote_path: &str) -> String {
 /// (`set_state` to `Pending`).
 fn write_meta(root: &Path, hash: &str, entry: &Entry, syncer: Option<&Syncer>) -> Result<()> {
     let meta = DraftMeta {
+        format: CANONICAL_PATHS,
         remote_path: entry.remote_path.clone(),
         base_etag: entry.base_etag.clone(),
         size: entry.size,
@@ -2415,8 +2465,65 @@ const QUARANTINE: &str = "quarantine";
 /// Suffix of the directory of a draft being replaced (`DraftStore::rename`).
 const REPLACED: &str = ".replaced";
 
-/// Reads one draft's directory back at launch. `None`: nothing worth keeping
-/// in it. An error: something is there, but not a usable draft.
+/// A draft directory read back by `DraftStore::open`.
+struct FoundDraft {
+    /// The directory's name under the drafts root.
+    dir: String,
+    /// `remote_path` as its `draft.json` has it.
+    written_path: String,
+    /// Its `remote_path` is canonical.
+    entry: Entry,
+}
+
+impl FoundDraft {
+    fn new(dir: String, mut entry: Entry, format: u32) -> Self {
+        let written_path = entry.remote_path.clone();
+        if format < CANONICAL_PATHS {
+            entry.remote_path = canonical_path_of_old_draft(&written_path, &entry.base_etag);
+        }
+        Self { dir, written_path, entry }
+    }
+}
+
+/// The canonical form of a `remote_path` written before [`CANONICAL_PATHS`]:
+/// the URI the server gave for the folder, then the file's own name — as the
+/// server spells it for a file it has, plain for one created here. After a
+/// rename, plain too, folders included.
+///
+/// So each name is read by itself. A character no URI may hold as is, or a
+/// `%` that starts no escape, tells a plain name. `100%25` can be either: it
+/// is taken for the server's spelling, unless it names a file that never had
+/// a version there (empty `base_etag`), whose name is always plain.
+fn canonical_path_of_old_draft(written: &str, base_etag: &str) -> String {
+    let start = written.find("://").map_or(0, |i| i + 3);
+    let end = written[start..].find('/').map_or(written.len(), |i| start + i);
+    let (host, path) = written.split_at(end);
+    let names: Vec<&str> = path.split('/').filter(|name| !name.is_empty()).collect();
+    let mut uri = host.to_string();
+    for (i, name) in names.iter().enumerate() {
+        let created_here = base_etag.is_empty() && i + 1 == names.len();
+        uri = if created_here || is_plain_name(name) {
+            child_uri(&uri, name)
+        } else {
+            canonical_uri(&format!("{uri}/{name}"))
+        };
+    }
+    uri
+}
+
+/// Whether `name` cannot be one encoded for a URI.
+fn is_plain_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.iter().enumerate().any(|(i, b)| match b {
+        b'%' => !bytes.get(i + 1..i + 3).is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)),
+        b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' | b'#' | b'?' => true,
+        _ => !b.is_ascii_graphic(),
+    })
+}
+
+/// Reads one draft's directory back at launch, with its `DraftMeta::format`.
+/// `None`: nothing worth keeping in it. An error: something is there, but not
+/// a usable draft.
 ///
 /// The size recorded and the content may disagree: they are written one
 /// after the other. Under the same boot the content is right — the OS still
@@ -2424,7 +2531,7 @@ const REPLACED: &str = ".replaced";
 /// the last flush is certain, sizes agreeing or not: the draft is marked
 /// `incomplete`. Drafts of older versions do not say whether they were
 /// flushed; a size mismatch is all there is to go by.
-fn load_draft(dir: &Path) -> Result<Option<Entry>> {
+fn load_draft(dir: &Path) -> Result<Option<(Entry, u32)>> {
     let not_found = |err: &std::io::Error| err.kind() == std::io::ErrorKind::NotFound;
     let stamp = match fs::metadata(dir.join("data")) {
         Ok(data) => Some(DataStamp::of(&data)),
@@ -2445,7 +2552,7 @@ fn load_draft(dir: &Path) -> Result<Option<Entry>> {
 
     let same_boot = meta.boot_id.is_some() && meta.boot_id.as_deref() == boot_id();
     let flushed = !(meta.unsynced && meta.boot_id.is_some());
-    Ok(Some(Entry {
+    let entry = Entry {
         remote_path: meta.remote_path,
         base_etag: meta.base_etag,
         size: data_len,
@@ -2459,7 +2566,8 @@ fn load_draft(dir: &Path) -> Result<Option<Entry>> {
         uploaded: None,
         diverged: false,
         last_write: std::time::Instant::now(),
-    }))
+    };
+    Ok(Some((entry, meta.format)))
 }
 
 /// Identifies the running boot of this machine, `None` if it cannot be told.
@@ -3053,6 +3161,113 @@ mod tests {
         assert_eq!(s.pending(), vec![REPORT.to_string()]);
         assert_eq!(content(&mut s, REPORT), b"totals");
         assert!(!s.incomplete(REPORT));
+    }
+
+    /// A draft as a version before canonical paths left it.
+    fn old_draft(root: &Path, path: &str, base: &str, content: &str) {
+        let entry = root.join(hash16(path));
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join("data"), content).unwrap();
+        let meta = serde_json::json!({
+            "remote_path": path, "base_etag": base, "size": content.len(), "state": "Pending", "last_write_unix": 1780000000,
+        });
+        fs::write(entry.join("draft.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn drafts_named_by_an_older_version_move_to_the_canonical_path_of_their_file() {
+        for (written, base, expected) in [
+            // Created here: the name as typed.
+            ("cloudreve://my/sync/Invoice #1.pdf", "", "cloudreve://my/sync/Invoice%20%231.pdf"),
+            ("cloudreve://my/sync/100% done", "", "cloudreve://my/sync/100%25%20done"),
+            ("cloudreve://my/sync/%20", "", "cloudreve://my/sync/%2520"),
+            ("cloudreve://my/sync/a+b", "", "cloudreve://my/sync/a%2Bb"),
+            ("cloudreve://my/sync/what?.txt", "", "cloudreve://my/sync/what%3F.txt"),
+            // In a folder the server listed, and in one renamed here.
+            ("cloudreve://my/sync/Mes%20docs/\u{e9}t\u{e9}.txt", "", "cloudreve://my/sync/Mes%20docs/%C3%A9t%C3%A9.txt"),
+            ("cloudreve://my/sync/Mes docs/a.txt", "", "cloudreve://my/sync/Mes%20docs/a.txt"),
+            // Edited: the server's spelling, or a plain name after a rename.
+            ("cloudreve://my/sync/100%25%20done", "e1", "cloudreve://my/sync/100%25%20done"),
+            ("cloudreve://my/sync/a&b=c", "e1", "cloudreve://my/sync/a%26b%3Dc"),
+            ("cloudreve://my/sync/\u{1f389} party", "e1", "cloudreve://my/sync/%F0%9F%8E%89%20party"),
+            ("cloudreve://my/sync/50% off.txt", "e1", "cloudreve://my/sync/50%25%20off.txt"),
+        ] {
+            let dir = TempDir::new().unwrap();
+            old_draft(dir.path(), written, base, "only copy");
+            // The second launch must not convert what the first one wrote.
+            for launch in 1..=2 {
+                let mut s = DraftStore::open(dir.path()).unwrap();
+                assert_eq!(s.pending(), vec![expected.to_string()], "{written}, launch {launch}");
+                assert_eq!(content(&mut s, expected), b"only copy");
+                assert_eq!(s.base_etag(expected).as_deref(), Some(base));
+            }
+        }
+    }
+
+    #[test]
+    fn a_converted_draft_is_found_in_its_folder_by_its_plain_name() {
+        let dir = TempDir::new().unwrap();
+        old_draft(dir.path(), "cloudreve://my/sync/Mes%20docs/100% #1.txt", "", "x");
+        let s = DraftStore::open(dir.path()).unwrap();
+        assert_eq!(s.local_only_children("cloudreve://my/sync/Mes%20docs"), vec!["100% #1.txt".to_string()]);
+    }
+
+    #[test]
+    fn two_old_drafts_of_one_file_both_survive() {
+        let dir = TempDir::new().unwrap();
+        let (listed, typed) = ("cloudreve://my/sync/my%20plan.txt", "cloudreve://my/sync/my plan.txt");
+        old_draft(dir.path(), listed, "e1", "edited");
+        old_draft(dir.path(), typed, "e0", "renamed onto it");
+        for launch in 1..=2 {
+            let mut s = DraftStore::open(dir.path()).unwrap();
+            let mut paths = s.pending();
+            paths.sort();
+            assert_eq!(paths.len(), 2, "launch {launch}: {paths:?}");
+            assert_eq!(content(&mut s, listed), b"edited");
+            assert_eq!(s.base_etag(listed).as_deref(), Some("e1"));
+            let copy = paths.iter().find(|p| *p != listed).unwrap();
+            assert!(copy.starts_with("cloudreve://my/sync/my%20plan%20(conflict%20"), "{copy}");
+            assert_eq!(content(&mut s, copy), b"renamed onto it");
+            // Never over a file it does not come from.
+            assert_eq!(s.base_etag(copy).as_deref(), Some(""));
+        }
+        assert!(quarantined(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn an_old_rename_cut_midway_keeps_the_newer_draft_under_the_canonical_path() {
+        let dir = TempDir::new().unwrap();
+        let plain = "cloudreve://my/sync/q3 final.xlsx";
+        old_draft(dir.path(), plain, "", "older save");
+        old_draft(dir.path(), SAVED, "", "newer save");
+        edit_meta(&dir.path().join(hash16(SAVED)), |m| m["remote_path"] = plain.into());
+        for launch in 1..=2 {
+            let mut s = DraftStore::open(dir.path()).unwrap();
+            assert_eq!(s.len(), 1, "launch {launch}");
+            assert_eq!(content(&mut s, "cloudreve://my/sync/q3%20final.xlsx"), b"newer save");
+        }
+        assert_eq!(quarantined(dir.path()), vec![b"older save".to_vec()]);
+    }
+
+    #[test]
+    fn a_conversion_cut_by_a_crash_ends_at_the_next_launch() {
+        let dir = TempDir::new().unwrap();
+        let (plain, canonical) = ("cloudreve://my/sync/a b.txt", "cloudreve://my/sync/a%20b.txt");
+        old_draft(dir.path(), plain, "", "x");
+        // The directory moved, its `draft.json` was not rewritten.
+        fs::rename(dir.path().join(hash16(plain)), dir.path().join(hash16(canonical))).unwrap();
+        let mut s = DraftStore::open(dir.path()).unwrap();
+        assert_eq!(s.pending(), vec![canonical.to_string()]);
+        assert_eq!(content(&mut s, canonical), b"x");
+    }
+
+    #[test]
+    fn a_conflict_copy_is_named_after_the_plain_name() {
+        let copy = conflict_copy_path("cloudreve://my/sync/100%25%20d%C3%A9j%C3%A0.v2.txt");
+        let name = uri_name(&copy);
+        assert!(name.starts_with("100% d\u{e9}j\u{e0}.v2 (conflict 2") && name.ends_with(").txt"), "{name}");
+        assert_eq!(uri_name(&append_uniqueness_suffix(&copy, 2)), name.replace(").txt", ") 2.txt"));
+        assert!(copy.starts_with("cloudreve://my/sync/100%25%20d%C3%A9j%C3%A0"), "{copy}");
     }
 
     #[test]

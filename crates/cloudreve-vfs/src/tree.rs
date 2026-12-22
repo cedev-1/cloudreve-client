@@ -20,6 +20,7 @@ use anyhow::{Context, Result};
 use cloudreve_api::api::explorer::{ExplorerApi, ExplorerApiExt};
 use cloudreve_api::models::common::ListAllRes;
 use cloudreve_api::models::explorer::{file_type, FileResponse, GetFileInfoService, ListResponse};
+use cloudreve_api::models::uri::{canonical_uri, child_uri, names_under, uri_name};
 use tokio::sync::{watch, RwLock};
 
 /// How long a directory listing is trusted before `readdir` will hit the
@@ -52,8 +53,9 @@ const ROOT: NodeId = NodeId(1);
 #[derive(Debug, Clone)]
 pub struct NodeAttr {
     pub name: String,
-    /// Full `cloudreve://…` uri, exactly as returned by the server's `path`
-    /// field (or, for the root, the tree's configured remote base).
+    /// Full `cloudreve://…` uri, names encoded, in its canonical spelling
+    /// (`canonical_uri`): drafts, cache entries, locks and server events all
+    /// find the file by comparing this string.
     pub remote_path: String,
     pub size: u64,
     pub mtime_secs: i64,
@@ -241,7 +243,7 @@ impl VfsTree {
             ROOT,
             NodeAttr {
                 name: String::new(),
-                remote_path: remote_base,
+                remote_path: canonical_uri(&remote_base),
                 size: 0,
                 mtime_secs: 0,
                 mtime_nsecs: 0,
@@ -544,7 +546,7 @@ impl VfsTree {
             };
             let mut attr = NodeAttr {
                 name: f.name,
-                remote_path: f.path,
+                remote_path: canonical_uri(&f.path),
                 size: f.size.max(0) as u64,
                 mtime_secs: parse_rfc3339(&f.updated_at),
                 mtime_nsecs: 0,
@@ -670,6 +672,8 @@ impl VfsTree {
     }
 
     async fn invalidate(&self, remote_path: &str, changed_here: bool) {
+        let remote_path = canonical_uri(remote_path);
+        let remote_path = remote_path.as_str();
         let mut inner = self.inner.write().await;
 
         // The directory named by `remote_path` itself, if any is known:
@@ -721,7 +725,7 @@ impl VfsTree {
             }
             if let Some(flight) = inner.flights.get_mut(&dir_id) {
                 flight.dirty = true;
-                flight.invalidated.insert(to_nfc(name));
+                flight.invalidated.insert(to_nfc(&uri_name(name)));
             }
         }
 
@@ -782,12 +786,7 @@ impl VfsTree {
             .children
             .keys()
             .filter_map(|dir| inner.attrs.get(dir))
-            .filter_map(|attr| {
-                if attr.remote_path == base {
-                    return Some(String::new());
-                }
-                attr.remote_path.strip_prefix(base.as_str())?.strip_prefix('/').map(str::to_string)
-            })
+            .filter_map(|attr| local_path(&base, &attr.remote_path))
             .collect()
     }
 
@@ -798,8 +797,9 @@ impl VfsTree {
     pub async fn listed_folder_of(&self, remote_path: &str) -> Option<String> {
         let inner = self.inner.read().await;
         let base = &inner.attrs.get(&ROOT)?.remote_path;
-        let folder = if remote_path == base {
-            remote_path
+        let remote_path = canonical_uri(remote_path);
+        let folder = if remote_path == *base {
+            remote_path.as_str()
         } else {
             remote_path.rsplit_once('/')?.0
         };
@@ -810,10 +810,7 @@ impl VfsTree {
         if !listed {
             return None;
         }
-        if folder == base {
-            return Some(String::new());
-        }
-        folder.strip_prefix(base.as_str())?.strip_prefix('/').map(str::to_string)
+        local_path(base, folder)
     }
 
     /// Inserts a local-only entry (created via `Vfs::create`, not yet
@@ -853,7 +850,7 @@ impl VfsTree {
             id,
             NodeAttr {
                 name: name.to_string(),
-                remote_path: format!("{parent_path}/{name}"),
+                remote_path: child_uri(&parent_path, name),
                 size: 0,
                 // The facade overlays the draft's real mtime (D3); this is
                 // just the placeholder for an entry with no draft yet.
@@ -922,7 +919,7 @@ impl VfsTree {
             *parent = new_parent;
         }
 
-        let new_path = format!("{new_parent_path}/{new_name}");
+        let new_path = child_uri(&new_parent_path, new_name);
         let Some(attr) = inner.attrs.get_mut(&id) else { return };
         let old_path = std::mem::replace(&mut attr.remote_path, new_path.clone());
         attr.name = new_name.to_string();
@@ -1010,9 +1007,11 @@ impl VfsTree {
     }
 
     async fn fetch_attrs(&self, remote_path: &str, keep_known_size: bool) -> Result<Option<NodeAttr>> {
-        let Some((parent_path, name)) = remote_path.rsplit_once('/') else {
+        let remote_path = canonical_uri(remote_path);
+        let Some((parent_path, _)) = remote_path.rsplit_once('/') else {
             return Ok(None);
         };
+        let name = &uri_name(&remote_path);
         let parent_known = self
             .inner
             .read()
@@ -1024,7 +1023,7 @@ impl VfsTree {
             return Ok(None);
         }
         let request = GetFileInfoService {
-            uri: Some(remote_path.to_string()),
+            uri: Some(remote_path.clone()),
             id: None,
             extended: None,
             folder_summary: None,
@@ -1038,7 +1037,7 @@ impl VfsTree {
         };
         let mut attr = NodeAttr {
             name: f.name,
-            remote_path: f.path,
+            remote_path: canonical_uri(&f.path),
             size: f.size.max(0) as u64,
             mtime_secs: parse_rfc3339(&f.updated_at),
             mtime_nsecs: 0,
@@ -1080,6 +1079,7 @@ impl VfsTree {
     /// as long as the listing reports that same etag. The mtime never moves
     /// backwards from what the tree already had.
     pub async fn record_upload(&self, remote_path: &str, size: u64, mtime_secs: i64, etag: &str) {
+        let remote_path = canonical_uri(remote_path);
         let mut inner = self.inner.write().await;
         let Some(id) = inner
             .attrs
@@ -1097,9 +1097,9 @@ impl VfsTree {
             }
         }
         *inner.uploads.entry(id).or_default() += 1;
-        if let Some((parent_path, name)) = remote_path.rsplit_once('/') {
+        if let Some((parent_path, _)) = remote_path.rsplit_once('/') {
             if let Some(parent) = inner.dir_at(parent_path) {
-                inner.settle(parent, name);
+                inner.settle(parent, &uri_name(&remote_path));
             }
         }
     }
@@ -1131,6 +1131,15 @@ impl VfsTree {
             *listed_at = Instant::now() - LISTING_TTL - Duration::from_secs(1);
         }
     }
+}
+
+/// Where the entry at `uri` is under the mount point, for the folder at
+/// `base` mounted there. `None` too for a name that is not one on disk: it
+/// would lead elsewhere.
+fn local_path(base: &str, uri: &str) -> Option<String> {
+    let names = names_under(base, uri)?;
+    let plain = |name: &String| !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0']);
+    names.iter().all(plain).then(|| names.join("/"))
 }
 
 /// Every entry of `remote_path` on the server, all pages of it.

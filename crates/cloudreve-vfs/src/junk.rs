@@ -125,8 +125,7 @@ pub fn classify(name: &str) -> Option<JunkKind> {
 /// component matters: the overlay never holds folders, so nothing local-
 /// only can sit under a junk name.
 pub fn is_local_only_path(remote_path: &str) -> bool {
-    let name = remote_path.rsplit('/').next().unwrap_or(remote_path);
-    classify(name) == Some(JunkKind::LocalOnly)
+    classify(&cloudreve_api::models::uri::uri_name(remote_path)) == Some(JunkKind::LocalOnly)
 }
 
 #[cfg(test)]
@@ -207,5 +206,9 @@ mod tests {
     fn only_the_last_path_component_decides() {
         assert!(is_local_only_path("cloudreve://my/sync/docs/._report.pdf"));
         assert!(!is_local_only_path("cloudreve://my/sync/._dir/report.pdf"));
+        // Names whose own characters are encoded in the path.
+        assert!(is_local_only_path("cloudreve://my/sync/Icon%0D"));
+        assert!(is_local_only_path("cloudreve://my/sync/.~lock.Budget%202026.ods%23"));
+        assert!(is_local_only_path("cloudreve://my/sync/~%24report.docx"));
     }
 }
