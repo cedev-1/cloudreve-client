@@ -850,3 +850,25 @@ async fn a_synced_folder_replaced_by_a_link_keeps_its_cloud_copy() {
     assert_eq!(std::fs::read(moved.join("c.txt")).unwrap(), b"docs/c.txt");
     assert!(!moved.join("d.txt").exists());
 }
+
+// ------------------------------------------- the app's own folder
+
+/// The home folder holds `~/.cloudreve`: syncing it would send the sign-in
+/// tokens to the server. Same for that folder itself, and one inside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_cannot_hold_the_apps_own_data() {
+    let app = App::new().await;
+    let data = crate::utils::app_dir::app_data_root().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let link = app.root.path().join("Shortcut");
+    std::os::unix::fs::symlink(&data, &link).unwrap();
+
+    for folder in [data.parent().unwrap().to_path_buf(), data.clone(), data.join("logs"), link] {
+        for mode in [DriveMode::FullMirror, DriveMode::OnDemand] {
+            let config = drive("Home", &app.cloud.uri(), folder.clone(), mode);
+            let err = app.manager.add_drive(config).await.expect_err(&folder.display().to_string());
+            assert!(err.to_string().contains("sign-in"), "{}: {err}", folder.display());
+        }
+    }
+    assert!(app.manager.get_drives_info().await.unwrap().is_empty());
+}

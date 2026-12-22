@@ -295,6 +295,7 @@ impl DriveManager {
     /// folder cannot be mounted, nothing is added and the error is the
     /// plain-language explanation for the user.
     pub async fn add_drive(&self, config: DriveConfig) -> Result<String> {
+        refuse_app_data(&config.sync_path)?;
         self.refuse_overlapping_sync_path(&config).await?;
         self.add_drive_inner(config, false).await
     }
@@ -1169,6 +1170,26 @@ impl DriveManager {
         }
         tracing::info!(target: "drive", "All drives shutdown");
     }
+}
+
+/// The app's own folder (tokens, inventory, caches, logs) must never be
+/// synced: a drive on it, inside it, or on a folder holding it (the home
+/// folder) would send the tokens to the server, and sync its own database
+/// while writing to it.
+fn refuse_app_data(folder: &std::path::Path) -> Result<()> {
+    let data = crate::utils::app_dir::app_data_root()?;
+    let (new, own) = (comparable_path(folder), comparable_path(&data));
+    if new.starts_with(&own) || own.starts_with(&new) {
+        anyhow::bail!(
+            "{}",
+            t!(
+                "syncPathHoldsAppData",
+                folder = folder.display().to_string(),
+                data = data.display().to_string()
+            )
+        );
+    }
+    Ok(())
 }
 
 /// The id of a saved drive entry, `""` when it has none.

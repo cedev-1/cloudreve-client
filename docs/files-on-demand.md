@@ -8,6 +8,8 @@ When you add a drive, you choose how its files are kept on your computer:
 - **Download everything** — every file is copied to your computer and kept in sync. Files open without internet, but use as much disk space as your cloud.
 - **Files on demand** (Beta) — all your files and folders show up in the drive folder right away, but they use no disk space until you open them. Opening a file downloads it; files you opened recently stay on your computer, so they open instantly next time.
 
+The drive's folder cannot be your home folder itself, nor any folder that holds the app's own data (`~/.cloudreve`), which includes your sign-in: pick or create a folder inside your home folder.
+
 The choice is made when you add the drive and cannot be changed afterwards. To switch, remove the drive and add it again (your files stay in the cloud).
 
 ## What to expect
