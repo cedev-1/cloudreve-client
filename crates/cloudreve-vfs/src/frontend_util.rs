@@ -9,8 +9,8 @@
 
 use crate::tree::NodeAttr;
 use crate::vfs::{
-    CrossOverlayRenameError, DirNotEmptyError, JunkNameError, JunkTooBigError, RenameBusyError, RenameOntoDirectoryError,
-    StaleHandleError, UnlinkBusyError,
+    CrossOverlayRenameError, DirNotEmptyError, InvalidNameError, JunkNameError, JunkTooBigError, RenameBusyError,
+    RenameOntoDirectoryError, StaleHandleError, UnlinkBusyError,
 };
 
 /// Portable classification of a facade error/outcome, independent of any
@@ -56,6 +56,8 @@ pub enum FrontendErrno {
     /// A name reserved for local macOS metadata (`crate::junk`):
     /// [`JunkNameError`].
     Access,
+    /// A new name the server never accepts: [`InvalidNameError`].
+    InvalidName,
     /// A local-only junk file renamed onto a real name:
     /// [`CrossOverlayRenameError`]. EXDEV makes `mv`/Finder copy instead.
     CrossDevice,
@@ -95,6 +97,9 @@ pub fn classify_error(err: &anyhow::Error) -> FrontendErrno {
     }
     if err.downcast_ref::<JunkNameError>().is_some() {
         return FrontendErrno::Access;
+    }
+    if err.downcast_ref::<InvalidNameError>().is_some() {
+        return FrontendErrno::InvalidName;
     }
     if err.downcast_ref::<CrossOverlayRenameError>().is_some() {
         return FrontendErrno::CrossDevice;
@@ -258,6 +263,12 @@ mod tests {
     fn a_junk_name_error_classifies_as_access() {
         let err = anyhow::Error::new(JunkNameError { name: ".Trashes".into() });
         assert_eq!(classify_error(&err), FrontendErrno::Access);
+    }
+
+    #[test]
+    fn a_name_the_server_never_accepts_classifies_as_invalid() {
+        let err = anyhow::Error::new(InvalidNameError { name: "a:b".into() });
+        assert_eq!(classify_error(&err), FrontendErrno::InvalidName);
     }
 
     #[test]

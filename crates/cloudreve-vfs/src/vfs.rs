@@ -437,6 +437,34 @@ impl std::fmt::Display for JunkNameError {
 
 impl std::error::Error for JunkNameError {}
 
+/// Returned by [`Vfs::create`], [`Vfs::mkdir`] and [`Vfs::rename`] for a new
+/// name the server never accepts: frontends answer EINVAL at once, instead
+/// of keeping a file whose upload fails forever. Detectable via
+/// `anyhow::Error::downcast_ref::<InvalidNameError>()`.
+#[derive(Debug, Clone)]
+pub struct InvalidNameError {
+    pub name: String,
+}
+
+impl std::fmt::Display for InvalidNameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?} is not a name the server accepts: \\ / : * ? \" < > | are not allowed", self.name)
+    }
+}
+
+impl std::error::Error for InvalidNameError {}
+
+/// Refuses what Cloudreve refuses whatever its settings (`validateFileName`,
+/// `pkg/filemanager/fs/dbfs/validator.go`). What a storage policy forbids on
+/// top of it (extensions, a name pattern) is for the server to say. A `/`
+/// typed in Finder arrives here as `:`.
+fn check_new_name(name: &str) -> Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+        return Err(anyhow::Error::new(InvalidNameError { name: name.to_string() }));
+    }
+    Ok(())
+}
+
 /// Returned by [`Vfs::rename`] for a local-only junk file (see
 /// `crate::junk`) renamed onto a real name. The overlay and the synced
 /// tree behave like two filesystems, so frontends answer EXDEV, exactly
@@ -832,6 +860,7 @@ impl Vfs {
         cache_dir: &Path,
         cache_max_bytes: u64,
     ) -> Result<(Self, mpsc::UnboundedReceiver<VfsEvent>)> {
+        let remote_base = canonical_uri(&remote_base);
         let remote_base_label = remote_base.clone();
         let tree = Arc::new(VfsTree::new(client.clone(), remote_base));
         // D1 TRAP: `BlockCache::open` deletes any directory under its root
@@ -860,7 +889,6 @@ impl Vfs {
         // make `tmp_dir.exists()` a surprising false right after `Vfs::new`
         // for any caller inspecting the cache layout. Best-effort: a failure
         // to remove one stray entry only leaves that entry behind — it must
-        let remote_base = canonical_uri(&remote_base);
         // never fail the whole constructor over a leftover file this crate
         // was already free to ignore.
         if let Ok(entries) = std::fs::read_dir(cache_dir.join("tmp")) {
@@ -1677,6 +1705,9 @@ impl Vfs {
         if junk_kind == Some(JunkKind::Reserved) {
             return Err(anyhow::Error::new(JunkNameError { name: name.to_string() }));
         }
+        if junk_kind.is_none() {
+            check_new_name(name)?;
+        }
 
         let open_lock = self.open_lock_for(&remote_path);
         let _open_guard = open_lock.lock().await;
@@ -1781,6 +1812,7 @@ impl Vfs {
         if junk::classify(name).is_some() {
             return Err(anyhow::Error::new(JunkNameError { name: name.to_string() }));
         }
+        check_new_name(name)?;
         let parent_attr = self
             .tree
             .getattr(parent)
@@ -2116,7 +2148,8 @@ impl Vfs {
             None if source_is_junk => {
                 return Err(anyhow::Error::new(CrossOverlayRenameError { remote_path: old_path }));
             }
-            _ => {}
+            None => check_new_name(new_name)?,
+            Some(JunkKind::LocalOnly) => {}
         }
 
         // D10 (phase 4, outermost lock — see `namespace_lock`'s and this

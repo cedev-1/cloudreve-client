@@ -468,6 +468,27 @@ async fn junk_names_map_to_acces_and_a_sidecar_renamed_onto_a_real_name_to_xdev(
     assert_eq!(env.upload_session_count() + env.create_file_call_count(), 0);
 }
 
+/// A name the server never accepts is an invalid argument at once. A `/`
+/// typed in Finder is a `:` here.
+#[tokio::test]
+async fn a_name_the_server_never_accepts_is_an_invalid_argument() {
+    let env = VfsTestEnv::new().await;
+    env.set_remote_files(vec![remote_file("notes.txt", 3, "e1")]).await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    let (vfs, _rx) =
+        Vfs::new(env.client(), common::REMOTE_BASE.into(), env.cache_dir(), DEFAULT_CACHE_MAX_BYTES)
+            .unwrap();
+    let fs = VfsNfs::new(Arc::new(vfs));
+    let root = fs.root_dir();
+
+    let name = fname("12:30 / notes?.txt");
+    assert_eq!(fs.create(&root, &name, sattr3::default()).await.unwrap_err(), nfsstat3::NFS3ERR_INVAL);
+    assert_eq!(fs.mkdir(&root, &name).await.unwrap_err(), nfsstat3::NFS3ERR_INVAL);
+    assert_eq!(fs.rename(&root, &fname("notes.txt"), &root, &name).await.unwrap_err(), nfsstat3::NFS3ERR_INVAL);
+    assert_eq!(env.upload_session_count() + env.create_file_call_count() + env.rename_call_count(), 0);
+}
+
 /// The client reads and writes in chunks of at most the server's FSINFO
 /// `rtmax`/`wtmax`, whatever `rsize`/`wsize` the mount asked for. 1 MiB is
 /// the macOS kext's own ceiling and one block of the vfs cache.

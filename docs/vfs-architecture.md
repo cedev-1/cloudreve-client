@@ -280,6 +280,9 @@ docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor:u
 - Extended attributes and Finder tags are kept in memory only (forgotten at
   quit); permissions, owners and times set by programs are not stored.
 - No symlinks, hard links or special files on the drive.
+- Names Cloudreve refuses whatever its settings (`\ / : * ? " < > |`) are refused
+  with EINVAL. What a storage policy forbids on top is only known when the
+  upload fails.
 - The quota shown by the OS is a fixed 1 TiB, not the cloud's real quota.
 - Renaming a folder that contains unsaved changes is refused (busy) until they
   are uploaded.
