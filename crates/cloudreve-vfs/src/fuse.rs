@@ -111,10 +111,12 @@
 //!   D7 fixes every entry's reported mode/owner/times regardless, so
 //!   honoring a client-requested change here would be a lie the very next
 //!   `getattr` contradicts.
-//! - `rename` refuses `RENAME_EXCHANGE` and `RENAME_WHITEOUT` with EINVAL
-//!   (`renameat2(2)`: "the filesystem does not support one of the flags"):
-//!   the facade cannot swap two files, and a plain rename instead would
-//!   destroy one of them.
+//! - `renameat2(2)`'s flags never get here: this crate enables none of
+//!   fuser's `abi-7-*` features, and below protocol 7.23 the kernel answers
+//!   EINVAL to any of them itself. `mv` then falls back to a plain rename it
+//!   checked. `rename` still refuses `RENAME_EXCHANGE` and `RENAME_WHITEOUT`,
+//!   for the day such a feature is enabled: the facade cannot swap two files,
+//!   and a plain rename instead would destroy one of them.
 //! - `flush` (sent at every `close(2)`) is a no-op success: every write is
 //!   already in the draft's file before `write` returns, which survives a
 //!   crash of the app. Surviving a power cut is what `fsync` asks for.
@@ -598,9 +600,9 @@ impl VfsFuse {
     }
 }
 
-/// Whether `rename` can honour `renameat2(2)`'s `flags`. `RENAME_NOREPLACE`
-/// (1) needs nothing here: the kernel itself refuses an existing target,
-/// under the folder's lock, before asking. See the module doc for the rest.
+/// Whether `rename` can honour `renameat2(2)`'s `flags` — always 0 today, see
+/// the module doc. `RENAME_NOREPLACE` (1) would need nothing here: the kernel
+/// itself refuses an existing target, under the folder's lock, before asking.
 fn rename_flags_supported(flags: u32) -> bool {
     const RENAME_NOREPLACE: u32 = 1;
     flags & !RENAME_NOREPLACE == 0
@@ -692,6 +694,9 @@ mod tests {
         assert_eq!(to_errno(FrontendErrno::NotFound), libc::ENOENT);
     }
 
+    /// Only this function: no such flag reaches it with the fuser features
+    /// enabled today. What an app gets is pinned on a real mount, by
+    /// `rename_exchange_is_refused_and_touches_neither_file`.
     #[test]
     fn swapping_two_files_is_refused_not_turned_into_a_plain_rename() {
         assert!(rename_flags_supported(0));

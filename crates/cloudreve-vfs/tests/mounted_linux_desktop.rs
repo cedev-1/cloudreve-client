@@ -495,7 +495,9 @@ async fn a_dead_mount_without_any_record_is_still_recovered() {
 }
 
 /// `renameat2(RENAME_EXCHANGE)` swaps two files. The facade cannot, and
-/// doing a plain rename instead would destroy the second one.
+/// doing a plain rename instead would destroy the second one. Today it is the
+/// kernel that refuses, for this FUSE protocol level; `VfsFuse::rename` does
+/// should a protocol bump ever let the flag through.
 #[tokio::test(flavor = "multi_thread")]
 async fn rename_exchange_is_refused_and_touches_neither_file() {
     let env = VfsTestEnv::new().await;
