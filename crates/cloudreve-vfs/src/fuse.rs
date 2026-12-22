@@ -39,14 +39,19 @@
 //! read-dispatch loop is "non-concurrent... but the filesystem methods may
 //! run concurrent by spawning threads". Requests that can wait on the
 //! network or on another request — `lookup`, `getattr`, `readdir`, `open`,
-//! `read`, `unlink`/`rmdir`, `rename` — run as tasks on the runtime
+//! `read`, `create`, `mkdir`, `unlink`/`rmdir`, `rename` — run as tasks on the runtime
 //! ([`VfsFuse::spawn`]) and reply when done, so one slow download never
 //! freezes the mount, and an `unlink`/`rename` waiting out
 //! [`crate::vfs::BUSY_GRACE`] for a late `release` (the kernel sends it
 //! asynchronously, possibly after the app's next request) leaves the
 //! dispatch thread free to deliver that `release`. `write` and `setattr`
 //! too (the first write or resize of a file not yet drafted downloads it
-//! whole). `create`, `flush`, `release` and `mkdir` stay inline. A handle opened
+//! whole), and `fsync`, which waits for the disk. `flush` and `release` stay
+//! inline: they never use the network, and a `release` handled before the
+//! next request is one less spurious "busy". What must stay in order does:
+//! the kernel sends nothing that depends on a request (a write to a file
+//! being created, a lookup in a folder being made, a second change of the
+//! same folder) before that request is answered. A handle opened
 //! by one `open()` call persists in `Vfs::open_files` until its `release`,
 //! exactly like a real file descriptor, so `rename`/`unlink` of a file
 //! some app still holds open answers EBUSY once the grace runs out. See
@@ -106,15 +111,13 @@
 //!   D7 fixes every entry's reported mode/owner/times regardless, so
 //!   honoring a client-requested change here would be a lie the very next
 //!   `getattr` contradicts.
-//! - `rename`'s `flags` (Linux's `RENAME_NOREPLACE`/`RENAME_EXCHANGE` via
-//!   `renameat2`) are accepted and ignored — the facade has no equivalent
-//!   primitive, same category of simplification as `nfs.rs`'s
-//!   `create_exclusive` accepting-and-ignoring its verifier. `std::fs::rename`
-//!   (what every test in this crate uses) never sets them.
-//! - `flush` is a no-op success, matching `nfs.rs`'s `commit`: every write
-//!   already lands synchronously in the draft store before `write` returns
-//!   (see `Vfs::write`'s own doc), so there is nothing left to flush by the
-//!   time either method is called.
+//! - `rename` refuses `RENAME_EXCHANGE` and `RENAME_WHITEOUT` with EINVAL
+//!   (`renameat2(2)`: "the filesystem does not support one of the flags"):
+//!   the facade cannot swap two files, and a plain rename instead would
+//!   destroy one of them.
+//! - `flush` (sent at every `close(2)`) is a no-op success: every write is
+//!   already in the draft's file before `write` returns, which survives a
+//!   crash of the app. Surviving a power cut is what `fsync` asks for.
 //! - `.`/`..` are NOT synthesized in `readdir`, matching `nfs.rs`'s
 //!   `readdirplus` (`VfsReadDirIter` iterates the facade's listing only).
 //!   The facade tracks no "parent NodeId" for an arbitrary directory (only
@@ -323,10 +326,21 @@ impl Filesystem for VfsFuse {
     }
 
     fn flush(&mut self, _req: &Request<'_>, _ino: u64, _fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
-        // See the module doc's disclosed-simplifications list: every write
-        // already landed synchronously in the draft store, mirroring
-        // `nfs.rs`'s `commit`.
+        // See the module doc's disclosed-simplifications list.
         reply.ok();
+    }
+
+    /// Without this the kernel gets ENOSYS and from then on tells every
+    /// app its `fsync` worked, while the draft — possibly the only copy —
+    /// may still sit in the page cache.
+    fn fsync(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, _datasync: bool, reply: ReplyEmpty) {
+        let vfs = self.vfs.clone();
+        self.spawn(async move {
+            match vfs.sync(FileHandle(fh)).await {
+                Ok(()) => reply.ok(),
+                Err(err) => reply.error(errno_for(&err)),
+            }
+        });
     }
 
     fn release(
@@ -361,24 +375,31 @@ impl Filesystem for VfsFuse {
             return;
         };
         let vfs = self.vfs.clone();
-        let (node, handle) = match self.block_on(vfs.create(NodeId(parent), name)) {
-            Ok(created) => created,
-            Err(err) => {
-                reply.error(errno_for(&err));
-                return;
-            }
-        };
-        match self.block_on(vfs.getattr(node)) {
-            Ok(Some(attr)) => {
-                reply.created(&ATTR_TTL, &to_file_attr(&to_frontend_attr(node.0, &attr)), 0, handle.0, 0)
-            }
-            // The just-created node vanishing before this getattr would be
-            // a genuine bug elsewhere in the facade — reported as ENOENT
-            // rather than panicking, same defensive posture as `nfs.rs`'s
-            // equivalent `.context(...)` sites.
-            Ok(None) => reply.error(libc::ENOENT),
-            Err(err) => reply.error(errno_for(&err)),
-        }
+        let name = name.to_string();
+        self.spawn(async move {
+            let (node, handle) = match vfs.create(NodeId(parent), &name).await {
+                Ok(created) => created,
+                Err(err) => {
+                    reply.error(errno_for(&err));
+                    return;
+                }
+            };
+            let errno = match vfs.getattr(node).await {
+                Ok(Some(attr)) => {
+                    reply.created(&ATTR_TTL, &to_file_attr(&to_frontend_attr(node.0, &attr)), 0, handle.0, 0);
+                    return;
+                }
+                // The just-created node vanishing before this getattr would be
+                // a genuine bug elsewhere in the facade — reported as ENOENT
+                // rather than panicking, same defensive posture as `nfs.rs`'s
+                // equivalent `.context(...)` sites.
+                Ok(None) => libc::ENOENT,
+                Err(err) => errno_for(&err),
+            };
+            // The kernel never learned of this handle: it will not release it.
+            crate::frontend_util::close_logged(&vfs, handle).await;
+            reply.error(errno);
+        });
     }
 
     fn mkdir(
@@ -395,18 +416,21 @@ impl Filesystem for VfsFuse {
             return;
         };
         let vfs = self.vfs.clone();
-        let node = match self.block_on(vfs.mkdir(NodeId(parent), name)) {
-            Ok(node) => node,
-            Err(err) => {
-                reply.error(errno_for(&err));
-                return;
+        let name = name.to_string();
+        self.spawn(async move {
+            let node = match vfs.mkdir(NodeId(parent), &name).await {
+                Ok(node) => node,
+                Err(err) => {
+                    reply.error(errno_for(&err));
+                    return;
+                }
+            };
+            match vfs.getattr(node).await {
+                Ok(Some(attr)) => reply.entry(&ATTR_TTL, &to_file_attr(&to_frontend_attr(node.0, &attr)), 0),
+                Ok(None) => reply.error(libc::ENOENT),
+                Err(err) => reply.error(errno_for(&err)),
             }
-        };
-        match self.block_on(vfs.getattr(node)) {
-            Ok(Some(attr)) => reply.entry(&ATTR_TTL, &to_file_attr(&to_frontend_attr(node.0, &attr)), 0),
-            Ok(None) => reply.error(libc::ENOENT),
-            Err(err) => reply.error(errno_for(&err)),
-        }
+        });
     }
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
@@ -427,9 +451,13 @@ impl Filesystem for VfsFuse {
         name: &OsStr,
         newparent: u64,
         newname: &OsStr,
-        _flags: u32,
+        flags: u32,
         reply: ReplyEmpty,
     ) {
+        if !rename_flags_supported(flags) {
+            reply.error(libc::EINVAL);
+            return;
+        }
         let (Some(name), Some(newname)) = (name.to_str(), newname.to_str()) else {
             reply.error(libc::EINVAL);
             return;
@@ -517,28 +545,24 @@ async fn setattr_reply(vfs: Arc<Vfs>, ino: u64, size: Option<u64>, fh: Option<u6
 
 /// `readdir`'s body, run on the runtime (see `VfsFuse::spawn`).
 async fn readdir_reply(vfs: Arc<Vfs>, ino: u64, offset: i64, mut reply: ReplyDirectory) {
-    let listing = match vfs.readdir(NodeId(ino)).await {
+    let mut listing = match vfs.readdir(NodeId(ino)).await {
         Ok(listing) => listing,
         Err(err) => {
             reply.error(errno_for(&err));
             return;
         }
     };
-    // Same cookie scheme as `nfs.rs`'s `VfsReadDirIter`: the offset
-    // handed back with each entry is `1 + <its index in this
-    // snapshot>`, so resuming at that offset starts right after it. A
-    // client-supplied `offset` past the end of a fresh snapshot (the
-    // directory shrank between two paged calls) just yields an empty
-    // `.skip()` — an empty reply is FUSE's own end-of-stream signal
-    // (`lib.rs`'s `readdir` doc: "Send an empty buffer on end of
-    // stream"), unlike NFSv3's explicit `BAD_COOKIE` error code.
-    // Clamped the same way `read`/`write` clamp their own `offset`:
-    // the kernel never sends a negative one in practice, but a bare
-    // `as usize` cast on one would wrap to a huge value instead of the
-    // intended "start from 0".
-    for (index, (id, attr)) in listing.iter().enumerate().skip(offset.max(0) as usize) {
+    // Same cookie scheme as `nfs.rs` (see its module doc): entries go out
+    // in `NodeId` order and an entry's offset is its id, so resuming after
+    // it skips nothing when others were deleted meanwhile (`rm -r`). An
+    // empty reply is FUSE's end-of-stream signal. Clamped the same way
+    // `read`/`write` clamp their own `offset`: the kernel never sends a
+    // negative one in practice.
+    listing.sort_unstable_by_key(|(id, _)| id.0);
+    let start = listing.partition_point(|(id, _)| id.0 <= offset.max(0) as u64);
+    for (id, attr) in &listing[start..] {
         let kind = if attr.is_dir { FileType::Directory } else { FileType::RegularFile };
-        let buffer_full = reply.add(id.0, (index + 1) as i64, kind, &attr.name);
+        let buffer_full = reply.add(id.0, id.0 as i64, kind, &attr.name);
         if buffer_full {
             break;
         }
@@ -567,6 +591,14 @@ impl VfsFuse {
             }
         });
     }
+}
+
+/// Whether `rename` can honour `renameat2(2)`'s `flags`. `RENAME_NOREPLACE`
+/// (1) needs nothing here: the kernel itself refuses an existing target,
+/// under the folder's lock, before asking. See the module doc for the rest.
+fn rename_flags_supported(flags: u32) -> bool {
+    const RENAME_NOREPLACE: u32 = 1;
+    flags & !RENAME_NOREPLACE == 0
 }
 
 /// D2's mapping, this frontend's own final step (see the module doc): turns
@@ -652,6 +684,14 @@ mod tests {
     #[test]
     fn not_found_maps_to_enoent() {
         assert_eq!(to_errno(FrontendErrno::NotFound), libc::ENOENT);
+    }
+
+    #[test]
+    fn swapping_two_files_is_refused_not_turned_into_a_plain_rename() {
+        assert!(rename_flags_supported(0));
+        assert!(rename_flags_supported(1), "RENAME_NOREPLACE");
+        assert!(!rename_flags_supported(2), "RENAME_EXCHANGE");
+        assert!(!rename_flags_supported(1 | 4), "RENAME_WHITEOUT");
     }
 
     #[test]

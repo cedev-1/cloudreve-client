@@ -27,7 +27,7 @@ use crate::cache::{BlockCache, FileKey, BLOCK_SIZE};
 use crate::junk::{self, JunkKind};
 use crate::nudge::{Nudger, Perform, NUDGE_DEBOUNCE};
 use crate::tree::{NodeAttr, NodeId, VfsTree};
-use crate::writeback::{DraftInit, DraftState, DraftStore, WriteBackQueue};
+use crate::writeback::{DraftInit, DraftState, DraftStore, Durable, WriteBackQueue};
 
 /// How many blocks past the end of a satisfied read are proactively
 /// fetched in the background. Sized for smooth sequential access (video
@@ -2439,6 +2439,20 @@ impl Vfs {
         Ok(())
     }
 
+    /// `fsync(2)`: what was written through `h` survives a power cut once
+    /// this returns. A file without local changes has nothing to flush.
+    pub async fn sync(&self, h: FileHandle) -> Result<()> {
+        let of = self.open_file(h).await?;
+        let Some(data) = self.drafts.lock().await.data_path(&of.key.remote_path) else { return Ok(()) };
+        tokio::task::spawn_blocking(move || sync_draft(&data)).await.context("fsync task panicked")?
+    }
+
+    /// Whether `node` has local changes not uploaded yet.
+    pub(crate) async fn has_draft_of(&self, node: NodeId) -> bool {
+        let Ok(Some(attr)) = self.tree.getattr(node).await else { return false };
+        self.drafts.lock().await.state(&attr.remote_path).is_some()
+    }
+
     /// Lists a directory the way frontends must from phase 3 on: the real
     /// server-backed listing (`VfsTree::readdir`), overlaid with (a) any
     /// locally-created entries not yet confirmed by the server
@@ -3129,6 +3143,25 @@ fn prune_unheld(locks: &mut HashMap<String, Arc<Mutex<()>>>) {
     if locks.len() >= LOCK_MAP_PRUNE_AT {
         locks.retain(|_, lock| Arc::strong_count(lock) > 1);
     }
+}
+
+/// Flushes the draft whose content is at `data`, with the `draft.json` that
+/// makes it recoverable. Outside the drafts lock (a big file takes a
+/// while), so the draft may be uploaded and removed, or renamed, meanwhile:
+/// then the server has it, or its own transition flushed it.
+fn sync_draft(data: &Path) -> Result<()> {
+    let sync = crate::writeback::fsync_syncer();
+    let mut targets = vec![Durable::File(data.to_path_buf()), Durable::File(data.with_file_name("draft.json"))];
+    targets.extend(data.parent().map(|dir| Durable::Dir(dir.to_path_buf())));
+    for target in targets {
+        match sync(&target) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                return Err(err).with_context(|| format!("failed to flush {target:?}"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Wall-clock seconds since the epoch, for a local-only junk file's mtime.

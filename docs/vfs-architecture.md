@@ -14,7 +14,7 @@ There is no macFUSE and no File Provider extension (the app is not signed):
 
 | OS | How the folder is mounted |
 |---|---|
-| macOS | An NFSv3 server inside the app, on `127.0.0.1` (`nfs3_server` crate), mounted with the system's `/sbin/mount_nfs`. |
+| macOS | An NFSv3 server inside the app (`nfs3_server` crate), on a Unix socket in a folder only the user can enter, mounted with the system's `/sbin/mount_nfs`. |
 | Linux | FUSE through the `fuser` crate (pure Rust, no libfuse link); mounting goes through the system's setuid `fusermount3`. |
 
 "One brain, two plugs": all behavior lives in one facade (`Vfs`); the NFS and
@@ -32,6 +32,8 @@ crates/cloudreve-vfs/        the virtual filesystem (no app knowledge)
   writeback.rs     DraftStore (on-disk drafts) + WriteBackQueue (debounced,
                    one-at-a-time uploads, retries, conflict copies)
   junk.rs          OS/app metadata names: local-only or refused
+  pending.rs       slow NFS requests answered at the kernel's retry
+  deleted_open.rs  macOS: files deleted while an app has them open
   nfs.rs           macOS adapter (NFSv3 procedures -> Vfs)
   fuse.rs          Linux adapter (fuser::Filesystem -> Vfs), cfg(linux)
   frontend_util.rs shared attributes and errno classification
@@ -75,9 +77,12 @@ crates/cloudreve-sync/       the app side
    bytes. The cache is capped (10 GiB, clamped down on a nearly full disk,
    512 MiB floor); open files are pinned; drafts are never evicted.
 
-On macOS a read slower than the NFS soft timeout answers `NFS3ERR_JUKEBOX`
-so the kernel retries instead of failing (`nfs.rs`). On Linux, read-side
-requests run as tasks, so one slow download never blocks the mount.
+On macOS a request slower than the NFS soft timeout (a read, a listing, the
+first write to a big file) answers `NFS3ERR_JUKEBOX` so the kernel retries
+instead of failing; the work goes on in `pending.rs`, which gives its result to
+the retry, and never to a different or newer request. On Linux, every request
+that may use the network runs as a task, so one slow download never blocks the
+mount.
 
 NFS has no open files, so each READ would otherwise open the current version:
 `Vfs::read_version` keeps a reader on the version (and download URL) it
@@ -126,6 +131,12 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
   `.Trash`/`.Trash-<uid>`, `__MACOSX`. Refusing the trash folders makes Finder
   and Nautilus offer to delete immediately instead of moving files into a
   hidden folder of the cloud.
+- A file deleted while open: the macOS NFS client renames it to `.nfs.<id>`
+  until the last close. `deleted_open.rs` hides it, never uploads it, and
+  records it in `<cache>/deleted-open.json`, so that what a crash leaves on the
+  server is deleted at the next mount. (While it is open, a file the server
+  already had is there under that name.) On Linux deleting an open file answers
+  busy.
 - Temp files editors rename onto the real name (`.goutputstream-*`,
   `~WRL*.tmp`, `lu*.tmp`) are ordinary files: junk can never be renamed onto
   a real name.
@@ -134,10 +145,19 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
 
 ## Mount lifecycle
 
-- `vfs_mode::attach`: clean a stale mount first, then require an empty folder,
+- `vfs_mode::attach`: clean a stale mount first, then require an empty folder
+  (`.DS_Store` and the like aside: they stay, hidden under the mount),
   then (Linux) check `/dev/fuse` and `fusermount3`, then mount.
-- A marker `<cache>/mount.port` records the owner (macOS: the NFS port;
-  Linux: the pid). `cleanup_stale_mount` only force-unmounts a mount whose
+- macOS: the server listens on `<cache>/nfs/cloudreve-<random>.sock` (folder
+  mode 0700; under the user's temp folder when that path is too long). An NFS
+  caller's uid is only a claim and `nfsstat -m -v` shows anyone the root
+  handle, so a loopback port would let another account use the drive. If
+  `mount_nfs` refuses the socket, the app falls back to `127.0.0.1` and logs a
+  warning.
+- A marker `<cache>/mount.port` records the owner (macOS: the socket path, or
+  the port after a fallback or an older version; Linux: the pid). On macOS a
+  dead mount is also recognized without it: by the socket's name, or by the
+  port `nfsstat` gives. `cleanup_stale_mount` only force-unmounts a mount whose
   owner is gone — never another running instance's. On Linux a mount that
   answers ENOTCONN is stale even without a marker; `/proc/mounts` escapes
   (`\040` for a space) are decoded; the unmount ladder ends with
@@ -145,7 +165,10 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
 - macOS mount options: `nobrowse` (no Desktop icon), `locallocks`,
   `actimeo=1`, `nonegnamecache`, soft mount with short timeouts; Spotlight is
   kept off with `.metadata_never_index`.
-- Pause and quit unmount; remove also deletes the cache (after giving running
+- macOS: a drive still busy is flushed and retried for about 1.5 s before the
+  unmount is forced (`umount -f` drops what the kernel has not written yet).
+- A drive folder that is a symlink is mounted and recognized at its target.
+- Pause and quit (from the menu, or by SIGTERM/SIGINT) unmount; remove also deletes the cache (after giving running
   uploads up to 20 s). The Linux FUSE session unmounts on drop.
 
 ### When mounting fails
@@ -233,6 +256,7 @@ docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor:u
 - The quota shown by the OS is a fixed 1 TiB, not the cloud's real quota.
 - Renaming a folder that contains unsaved changes is refused (busy) until they
   are uploaded.
+- Linux: swapping two files (`renameat2` with `RENAME_EXCHANGE`) is refused.
 - An open file deleted on the server keeps its old content for that handle.
 - Changing the mode of an existing drive is not supported (remove and add it
   again).

@@ -74,10 +74,8 @@ pub async fn is_dir_empty(path: String) -> CommandResult<bool> {
     if !p.exists() || !p.is_dir() {
         return Ok(true);
     }
-    match std::fs::read_dir(p) {
-        Ok(mut entries) => Ok(entries.next().is_none()),
-        Err(_) => Ok(true),
-    }
+    // The same rule as mounting an on-demand drive there.
+    Ok(cloudreve_sync::drive::vfs_mode::is_empty_but_for_os_junk(p).unwrap_or(true))
 }
 
 #[derive(serde::Deserialize)]

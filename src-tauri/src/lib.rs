@@ -16,6 +16,8 @@ use crate::commands::{show_add_drive_window_impl, show_main_window, show_setting
 mod commands;
 mod event_handler;
 mod packaging;
+#[cfg(unix)]
+mod termination;
 
 #[macro_use]
 extern crate rust_i18n;
@@ -339,6 +341,13 @@ pub fn run() {
                     }
                 }
             });
+
+            // `exit` goes through `RunEvent::Exit`, hence `shutdown`.
+            #[cfg(unix)]
+            {
+                let app_handle = app.handle().clone();
+                spawn(termination::quit_on_termination(move || app_handle.exit(0)));
+            }
 
             let app_handle = app.handle().clone();
             spawn(async move {

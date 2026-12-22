@@ -7,9 +7,9 @@ BSD-3-Clause — see `LICENSE`. Imported unchanged in the commit
 every change since. Wired in through `[patch.crates-io]` in the workspace
 `Cargo.toml`. Every changed spot is marked `Cloudreve fork`.
 
-Why: the client serves each on-demand drive over NFSv3 on `127.0.0.1` and
-mounts it with `mount_nfs`. Loopback keeps the network out, not other local
-processes (another account, a sandboxed app with `network.client`).
+Why: the client serves each on-demand drive over NFSv3 on a private Unix
+socket (`127.0.0.1` as a fallback) and mounts it with `mount_nfs`. Loopback
+keeps the network out, not other local processes (another account, a sandboxed app with `network.client`).
 
 | Change | Where |
 |---|---|
@@ -18,5 +18,7 @@ processes (another account, a sandboxed app with `network.client`).
 | Accept loop survives accept errors (EMFILE, ECONNABORTED) with a backoff instead of returning; no panic when the peer is gone before `peer_addr` | `src/tcp.rs` |
 | Connections stop when their listener is dropped (its task aborted) instead of serving forever from detached tasks | `src/tcp.rs` |
 | `Invalid Mount Version` logged at debug (mount_nfs probes MOUNT v1 on every mount); `Accepting connection` at debug | `src/mount_handlers.rs`, `src/tcp.rs` |
+| Unix socket listener (`NFSTcpListener::bind_unix`), so the mount is not reachable from other accounts; each connection gets its own name for retransmission tracking | `src/tcp.rs` |
+| A message is at most 2 MiB (upstream allocated up to 2 GiB from an unauthenticated header) and at most 64 connections are served at once; beyond either, the connection closes | `src/rpcwire/messages.rs`, `src/tcp.rs` |
 
 The random handle generation uses upstream's own `bind_with_generation`.

@@ -51,7 +51,8 @@
 //!   of this app, or a relaunch that reused the same mountpoint before the
 //!   old one fully exited) still correctly serving it". [`mount`] now
 //!   records an identity marker at `<cache_dir>/mount.port` on every
-//!   successful bind (macOS: the ephemeral TCP port `nfs3_server` bound;
+//!   successful bind (macOS: the server's Unix socket path, or its port when
+//!   it had to fall back to loopback — always a port before the socket;
 //!   Linux: this process's pid — there is no port at all for a FUSE mount,
 //!   see `linux_impl`'s doc for why a pid is the closest analogous
 //!   identity signal), and [`cleanup_stale_mount`] only ever force-unmounts
@@ -143,7 +144,9 @@ async fn run_ok_bounded(cmd: &'static str, args: Vec<OsString>, budget: Duration
     .unwrap_or(false)
 }
 
-/// Resolves `mountpoint`'s ancestor symlinks WITHOUT ever stat-ing
+/// Resolves `mountpoint`'s ancestor symlinks, and `mountpoint` itself when
+/// it is a symlink (a drive folder moved to another disk and linked back:
+/// the OS mounts on, and lists, what the link points at), WITHOUT ever stat-ing
 /// `mountpoint` itself — that stat is exactly the operation that can stall
 /// (macOS: for a soft-mount's whole timeout against a dead NFS server;
 /// Linux: against a FUSE mount whose reader thread is gone, the kernel
@@ -156,6 +159,9 @@ async fn run_ok_bounded(cmd: &'static str, args: Vec<OsString>, budget: Duration
 /// fully-resolved paths (e.g. macOS's `/tmp` -> `/private/tmp`), so this is
 /// what makes each platform's string comparison line up.
 ///
+/// Whether it is a symlink is asked with `readlink(2)`, which answers
+/// EINVAL for a mounted directory from its type alone.
+///
 /// Falls back to the raw, un-resolved path when there's no parent to
 /// canonicalize (`mountpoint` has no parent component, e.g. `/`) or the
 /// parent lookup itself fails for some other reason.
@@ -163,9 +169,22 @@ fn resolve_mountpoint_for_comparison(mountpoint: &Path) -> PathBuf {
     let (Some(parent), Some(file_name)) = (mountpoint.parent(), mountpoint.file_name()) else {
         return mountpoint.to_path_buf();
     };
-    std::fs::canonicalize(parent)
-        .map(|canonical_parent| canonical_parent.join(file_name))
-        .unwrap_or_else(|_| mountpoint.to_path_buf())
+    let Ok(parent) = std::fs::canonicalize(parent) else {
+        return mountpoint.to_path_buf();
+    };
+    let mut resolved = parent.join(file_name);
+    // Bounded, for a link that points at itself.
+    for _ in 0..16 {
+        let Ok(target) = std::fs::read_link(&resolved) else { return resolved };
+        // An absolute target replaces the whole path.
+        let target = resolved.parent().unwrap_or(Path::new("/")).join(target);
+        let (Some(parent), Some(file_name)) = (target.parent(), target.file_name()) else {
+            return target;
+        };
+        let Ok(parent) = std::fs::canonicalize(parent) else { return target };
+        resolved = parent.join(file_name);
+    }
+    mountpoint.to_path_buf()
 }
 
 /// Where [`mount`] records its identity marker (this task's two-instance
@@ -269,8 +288,10 @@ mod macos_impl {
     //! shells out to the OS's built-in `/sbin/mount_nfs` to attach
     //! [`VfsNfs`]'s in-process `nfs3_server` listener — rclone's own
     //! `nfsmount` pattern, verified live against this crate's
-    //! `nfs3_server`. See [`MOUNT_OPTS`]'s doc for exactly what the OS
-    //! accepted.
+    //! `nfs3_server`, except that it listens on a Unix socket in a folder
+    //! only this user can enter (see `nfs::start_server_on_socket`), and on
+    //! a loopback port only where macOS refuses one. See [`MOUNT_OPTS`]'s
+    //! doc for exactly what the OS accepted.
     //!
     //! ## Lifecycle
     //!
@@ -290,20 +311,20 @@ mod macos_impl {
     //!
     //! [`cleanup_stale_mount`] is the D5 crash-recovery path: this
     //! in-process server cannot outlive the process that spawned it, so ANY
-    //! mountpoint the OS still lists as an NFS mount sourced from
-    //! `127.0.0.1` is EITHER left over from an earlier, uncleanly-
+    //! mountpoint the OS still lists as an NFS mount sourced from one of
+    //! our sockets or `127.0.0.1` is EITHER left over from an earlier, uncleanly-
     //! terminated run of this app, OR (this task's fix) a currently-alive
     //! sibling instance's legitimate mount — see the module doc's
     //! "Two-instance false positive" section and [`is_our_nfs_mount`] for
     //! how the two are told apart. Detection never probes the mountpoint
     //! itself (no `read_dir`/`statfs`, which would risk hanging on exactly
     //! the dead mount it's trying to diagnose) — only `/sbin/mount`'s own
-    //! listing and, for the port-liveness check, a bare loopback TCP
-    //! connect (never to the mountpoint, always to `127.0.0.1:<port>`
-    //! directly).
+    //! listing and, for the liveness check, a bare connect to the socket or
+    //! the port (never to the mountpoint).
 
     use std::ffi::{OsStr, OsString};
     use std::net::TcpStream;
+    use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::Arc;
@@ -315,12 +336,22 @@ mod macos_impl {
         blocking_bounded, read_mount_marker, remove_mount_marker, resolve_mountpoint_for_comparison,
         run_ok, run_ok_bounded, write_mount_marker, DETECT_BUDGET, MOUNT_BUDGET, UMOUNT_STEP_BUDGET,
     };
-    use crate::nfs::{start_server, NfsServer, VfsNfs};
+    use crate::deleted_open::DeletedOpenFiles;
+    use crate::nfs::{start_server, start_server_on_socket, NfsServer, VfsNfs};
     use crate::vfs::Vfs;
 
-    /// mount_nfs option string, minus the `port=`/`mountport=` pair this
-    /// function fills in per-mount (the server binds an ephemeral port, so
-    /// there is no fixed value to hardcode here). Verified live on this
+    /// How long an unmount may spend deleting, on the server, the files that
+    /// were deleted while open.
+    const LEFTOVERS_BUDGET: Duration = Duration::from_secs(5);
+
+    /// How often, and how far apart, an unmount refused as busy is retried
+    /// before it is forced: an app closing its files, or Spotlight and
+    /// Finder looking at one, take a moment.
+    const BUSY_RETRIES: u32 = 3;
+    const BUSY_PAUSE: Duration = Duration::from_millis(500);
+
+    /// mount_nfs option string, minus the transport and its
+    /// `port=`/`mountport=` pair, filled in per mount (see [`Address`]). Verified live on this
     /// machine (macOS 26 / Darwin 25.6.0) against `mount_nfs`'s BSD/Apple
     /// implementation:
     ///   - `vers=3` is REQUIRED — omitting it let the client negotiate a
@@ -409,7 +440,7 @@ mod macos_impl {
     /// The "0 RPC" rows are the staleness this fixes: the kernel answered
     /// from a cache it would have trusted for up to 60 s. HTTP stays one
     /// listing per folder per `LISTING_TTL`, however often the kernel asks.
-    const MOUNT_OPTS: &str = "locallocks,mutejukebox,vers=3,tcp,soft,dumbtimer,timeo=30,retrans=2,\
+    const MOUNT_OPTS: &str = "locallocks,mutejukebox,vers=3,soft,dumbtimer,timeo=30,retrans=2,\
                               nobrowse,rsize=1048576,wsize=1048576,readahead=4,actimeo=1,nonegnamecache";
 
     /// Mounts `vfs` as a real NFS drive at `mountpoint` (D1). `mountpoint`
@@ -492,6 +523,17 @@ mod macos_impl {
         mount_with(VfsNfs::new(vfs).with_rpc_counts(counts), mountpoint, cache_dir, mount_opts).await
     }
 
+    /// Test-only: [`mount`] on a loopback port, as versions before the Unix
+    /// socket did (and as the fallback still does).
+    #[doc(hidden)]
+    pub async fn mount_over_loopback_for_tests(
+        vfs: Arc<Vfs>,
+        mountpoint: &Path,
+        cache_dir: &Path,
+    ) -> Result<MountedVfs> {
+        mount_on(VfsNfs::new(vfs), mountpoint, cache_dir, MOUNT_OPTS, None).await
+    }
+
     /// Test-only: the option string [`mount`] passes to `mount_nfs`.
     #[doc(hidden)]
     pub fn production_mount_opts_for_tests() -> &'static str {
@@ -499,7 +541,22 @@ mod macos_impl {
     }
 
     async fn mount_with(fs: VfsNfs, mountpoint: &Path, cache_dir: &Path, mount_opts: &str) -> Result<MountedVfs> {
+        mount_on(fs, mountpoint, cache_dir, mount_opts, socket_path(cache_dir)).await
+    }
+
+    /// Mounts through `socket`, or through a loopback port when there is
+    /// none or this macOS refuses it.
+    async fn mount_on(
+        fs: VfsNfs,
+        mountpoint: &Path,
+        cache_dir: &Path,
+        mount_opts: &str,
+        socket: Option<PathBuf>,
+    ) -> Result<MountedVfs> {
+        let fs = fs.with_deleted_open_journal(cache_dir.join("deleted-open.json"));
+        let deleted_open = fs.deleted_open();
         let vfs = fs.vfs();
+        let mountpoint = &resolve_mountpoint_for_comparison(mountpoint);
         if let Err(err) = cleanup_stale_mount(mountpoint, cache_dir).await {
             tracing::warn!(
                 mountpoint = %mountpoint.display(),
@@ -513,24 +570,26 @@ mod macos_impl {
         raise_open_file_limit();
 
         let drive = vfs.drive_label();
-        let server = start_server(fs, drive.clone()).await?;
-        let port = server.port;
+        let attached = match socket {
+            Some(socket) => attach_on_socket(fs.fresh(), &drive, socket, mountpoint, mount_opts).await,
+            None => Err(anyhow::anyhow!("no short enough private path for a unix socket")),
+        };
+        let (server, address) = match attached {
+            Ok(attached) => attached,
+            Err(err) => {
+                tracing::warn!(
+                    %drive,
+                    err = %format!("{err:#}"),
+                    "vfs mount: mounting over a unix socket failed, falling back to a loopback port"
+                );
+                let server = start_server(fs, drive.clone()).await?;
+                let address = Address::Loopback(server.port);
+                attach(server, address, mountpoint, mount_opts).await?
+            }
+        };
+        tracing::info!(%drive, mountpoint = %mountpoint.display(), %address, "vfs: mounted");
 
-        let mountpoint_owned = mountpoint.to_path_buf();
-        let opts_owned = mount_opts.to_string();
-        let mount_result =
-            blocking_bounded(MOUNT_BUDGET, move || run_mount_nfs(&mountpoint_owned, &opts_owned, port))
-                .await
-                .and_then(std::convert::identity);
-        if let Err(err) = mount_result {
-            // The OS never attached, so there is nothing mounted to clean up
-            // — just stop the now-useless server task.
-            server.abort();
-            return Err(err);
-        }
-        tracing::info!(%drive, mountpoint = %mountpoint.display(), port, "vfs: mounted");
-
-        if let Err(err) = write_mount_marker(cache_dir, &port.to_string()) {
+        if let Err(err) = write_mount_marker(cache_dir, &address.to_string()) {
             tracing::warn!(
                 ?err,
                 "vfs mount: failed to persist the mount.port marker — a future crash at this \
@@ -542,11 +601,15 @@ mod macos_impl {
         // Finder window shows (`crate::nudge`).
         vfs.start_nudging(crate::nudge::touch_through(mountpoint.to_path_buf()));
 
+        let leftovers = deleted_open.clone();
+        tokio::spawn(async move { leftovers.remove_leftovers().await });
+
         Ok(MountedVfs {
             mountpoint: mountpoint.to_path_buf(),
             cache_dir: cache_dir.to_path_buf(),
             stopped: server.stopped(),
             server_task: Some(server),
+            deleted_open,
             vfs,
         })
     }
@@ -580,15 +643,126 @@ mod macos_impl {
         }
     }
 
+    /// Where the in-process server listens: what `mount_nfs` is pointed at,
+    /// what `/sbin/mount` shows as the source, and (its `Display`) what the
+    /// `mount.port` marker holds — a bare port number, like every version
+    /// before the socket wrote, or the socket's absolute path.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Address {
+        Loopback(u16),
+        Socket(PathBuf),
+    }
+
+    impl std::fmt::Display for Address {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Address::Loopback(port) => write!(f, "{port}"),
+                Address::Socket(path) => write!(f, "{}", path.display()),
+            }
+        }
+    }
+
+    /// Longest path `sockaddr_un` holds on macOS (`sun_path[104]`, NUL
+    /// included).
+    const SOCKET_PATH_MAX: usize = 103;
+
+    /// Our sockets' names, `cloudreve-<random>.sock`: recognizes a mount as
+    /// one of ours from the mount table alone (see [`mount_owner_alive`]).
+    fn is_our_socket(path: &Path) -> bool {
+        path.file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.starts_with("cloudreve-") && name.ends_with(".sock"))
+    }
+
+    /// A free path for this mount's socket, in a directory only this user can
+    /// enter: `<cache_dir>/nfs/`, or a folder of the per-user temp directory
+    /// when that is too long or holds a character `mount_nfs` would read as
+    /// syntax. `None` when neither works. A new name per mount, so a running
+    /// instance's socket is never replaced; dead ones are removed.
+    fn socket_path(cache_dir: &Path) -> Option<PathBuf> {
+        [cache_dir.join("nfs"), std::env::temp_dir().join("cloudreve-nfs")].into_iter().find_map(|dir| {
+            let mut random = [0u8; 6];
+            std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom").ok()?, &mut random).ok()?;
+            let id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+            let path = dir.join(format!("cloudreve-{id}.sock"));
+            let text = path.to_str()?;
+            if text.len() > SOCKET_PATH_MAX || text.contains([',', ':', '<', '>']) {
+                return None;
+            }
+            if let Err(err) = prepare_socket_dir(&dir) {
+                tracing::warn!(dir = %dir.display(), %err, "vfs mount: cannot use this directory for the nfs socket");
+                return None;
+            }
+            Some(path)
+        })
+    }
+
+    /// Makes `dir` a real directory of this user's with mode 0700, and drops
+    /// the sockets of crashed runs from it.
+    fn prepare_socket_dir(dir: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || meta.uid() != crate::frontend_util::process_uid() {
+            return Err(std::io::Error::other("not a directory owned by this user"));
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        for entry in std::fs::read_dir(dir)?.flatten() {
+            if is_our_socket(&entry.path()) && !is_socket_alive(&entry.path()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
+    }
+
+    async fn attach_on_socket(
+        fs: VfsNfs,
+        drive: &str,
+        socket: PathBuf,
+        mountpoint: &Path,
+        mount_opts: &str,
+    ) -> Result<(NfsServer, Address)> {
+        let server = start_server_on_socket(fs, drive.to_string(), &socket).await?;
+        attach(server, Address::Socket(socket), mountpoint, mount_opts).await
+    }
+
+    /// Mounts `server` at `mountpoint`, or stops it: the OS never attached,
+    /// so there is nothing else to clean up.
+    async fn attach(
+        server: NfsServer,
+        address: Address,
+        mountpoint: &Path,
+        mount_opts: &str,
+    ) -> Result<(NfsServer, Address)> {
+        let (mountpoint, opts, target) = (mountpoint.to_path_buf(), mount_opts.to_string(), address.clone());
+        let mounted = blocking_bounded(MOUNT_BUDGET, move || run_mount_nfs(&mountpoint, &opts, &target))
+            .await
+            .and_then(std::convert::identity);
+        match mounted {
+            Ok(()) => Ok((server, address)),
+            Err(err) => {
+                server.abort();
+                Err(err)
+            }
+        }
+    }
+
     /// Runs `/sbin/mount_nfs` against the in-process server listening on
-    /// `127.0.0.1:<port>`, attaching it at `mountpoint`. See [`MOUNT_OPTS`]'s
+    /// `address`, attaching it at `mountpoint`. A Unix socket is written
+    /// `<path>` as the host, over the `ticotsord` transport (Apple's name for
+    /// a local stream socket), its path standing in for both ports. See [`MOUNT_OPTS`]'s
     /// doc for why each flag is there. Synchronous: always reached through
     /// [`blocking_bounded`] (see `mount`'s body), never called directly.
-    fn run_mount_nfs(mountpoint: &Path, mount_opts: &str, port: u16) -> Result<()> {
+    fn run_mount_nfs(mountpoint: &Path, mount_opts: &str, address: &Address) -> Result<()> {
         let mp = mountpoint.to_str().context("mountpoint path must be valid utf-8")?;
-        let opts = format!("{mount_opts},port={port},mountport={port}");
+        let (transport, source) = match address {
+            Address::Loopback(_) => ("tcp", "127.0.0.1:/".to_string()),
+            Address::Socket(path) => ("proto=ticotsord", format!("<{}>:/", path.display())),
+        };
+        let opts = format!("{mount_opts},{transport},port={address},mountport={address}");
         let output = Command::new("/sbin/mount_nfs")
-            .args(["-o", &opts, "127.0.0.1:/", mp])
+            .args(["-o", &opts, &source, mp])
             .output()
             .context("spawning /sbin/mount_nfs")?;
         if !output.status.success() {
@@ -610,6 +784,8 @@ mod macos_impl {
         cache_dir: PathBuf,
         server_task: Option<NfsServer>,
         stopped: tokio::sync::watch::Receiver<Option<String>>,
+        /// Files deleted while open, to remove once unmounted.
+        deleted_open: Arc<DeletedOpenFiles>,
         /// Held to stop its folder refreshes (`crate::nudge`) before the
         /// mount goes away.
         vfs: Arc<Vfs>,
@@ -639,6 +815,9 @@ mod macos_impl {
             remove_mount_marker(&self.cache_dir);
             if let Some(task) = self.server_task.take() {
                 task.abort();
+            }
+            if tokio::time::timeout(LEFTOVERS_BUDGET, self.deleted_open.remove_all()).await.is_err() {
+                tracing::warn!(drive = %self.vfs.drive_label(), "vfs: deleted files are still on the server, the next mount removes them");
             }
             tracing::info!(drive = %self.vfs.drive_label(), mountpoint = %self.mountpoint.display(), "vfs: unmounted");
             Ok(())
@@ -706,6 +885,7 @@ mod macos_impl {
     /// apart via the `cache_dir`-scoped port marker before this
     /// force-unmounts anything. Returns whether anything was cleaned.
     pub async fn cleanup_stale_mount(mountpoint: &Path, cache_dir: &Path) -> Result<bool> {
+        let mountpoint = &resolve_mountpoint_for_comparison(mountpoint);
         if !is_our_nfs_mount(mountpoint, cache_dir).await? {
             return Ok(false);
         }
@@ -714,65 +894,108 @@ mod macos_impl {
         Ok(true)
     }
 
-    /// Parses `/sbin/mount`'s own listing (no arguments — every current
-    /// mount) looking for an entry whose local path is `mountpoint` and
-    /// whose source is an NFS mount from `127.0.0.1`; if one is found,
-    /// consults `cache_dir`'s recorded port marker and probes whether that
-    /// SPECIFIC port is still alive (a bare loopback TCP connect — see
-    /// [`is_port_alive`]) before concluding this match is actually stale.
-    /// `mountpoint` is resolved through its ancestor symlinks (macOS's temp
-    /// directories commonly go through one, e.g. `/tmp` -> `/private/tmp`)
-    /// via [`resolve_mountpoint_for_comparison`] before comparing — see
-    /// that function's doc for why the mountpoint itself is never touched
-    /// here. The actual stale/not-stale decision is [`super::is_stale`],
-    /// pure and unit-tested independent of both OS calls this function
-    /// makes.
+    /// Looks `mountpoint` up in the mount table and decides, from the
+    /// server's address found there, whether the mount is one of ours whose
+    /// server is gone. `mountpoint` is resolved through its symlinks first
+    /// (see [`resolve_mountpoint_for_comparison`]) and never touched. The
+    /// stale/not-stale decision itself is [`super::is_stale`].
     async fn is_our_nfs_mount(mountpoint: &Path, cache_dir: &Path) -> Result<bool> {
         let canonical = resolve_mountpoint_for_comparison(mountpoint).to_string_lossy().into_owned();
 
-        let mount_table_match: bool = blocking_bounded(DETECT_BUDGET, move || -> Result<bool> {
+        let marker = read_mount_marker(cache_dir);
+        blocking_bounded(DETECT_BUDGET, move || -> Result<bool> {
             let output = Command::new("/sbin/mount").output().context("running /sbin/mount")?;
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                // Line shape: "<source> on <path> (<options>)".
-                let Some((source, rest)) = line.split_once(" on ") else { continue };
-                let Some((path_str, opts)) = rest.rsplit_once(" (") else { continue };
-                if path_str == canonical && source.starts_with("127.0.0.1:") && opts.contains("nfs") {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+            let listing = String::from_utf8_lossy(&output.stdout);
+            let Some(source) = nfs_source_of(&listing, &canonical) else { return Ok(false) };
+            Ok(super::is_stale(true, mount_owner_alive(&source, &canonical, marker.as_deref())))
         })
         .await
-        .and_then(std::convert::identity)?;
-
-        if !mount_table_match {
-            return Ok(false);
-        }
-
-        let marker_owner_alive = match read_mount_marker(cache_dir).and_then(|m| m.parse::<u16>().ok())
-        {
-            Some(port) => Some(is_port_alive(port).await),
-            None => None,
-        };
-
-        Ok(super::is_stale(mount_table_match, marker_owner_alive))
+        .and_then(std::convert::identity)
     }
 
-    /// Whether something is currently listening (and accepting a raw TCP
-    /// connect) on `127.0.0.1:<port>` — the two-instance liveness probe.
-    /// Deliberately just a bare connect, no NFS-level RPC: a TCP handshake
-    /// already answers "is the process that bound this port still alive
-    /// and accepting connections", and doing nothing more here means
-    /// nothing more that can itself hang. Never touches the mountpoint.
-    async fn is_port_alive(port: u16) -> bool {
-        blocking_bounded(DETECT_BUDGET, move || TcpStream::connect(("127.0.0.1", port)).is_ok())
-            .await
-            .unwrap_or(false)
+    /// The source of the NFS mount at `mountpoint` in `/sbin/mount`'s
+    /// output, one "<source> on <path> (<options>)" per line. The last match
+    /// wins: of stacked mounts, the top one.
+    fn nfs_source_of(listing: &str, mountpoint: &str) -> Option<String> {
+        let on = format!(" on {mountpoint}");
+        listing
+            .lines()
+            .filter_map(|line| {
+                let (rest, opts) = line.rsplit_once(" (")?;
+                let source = rest.strip_suffix(&on)?;
+                opts.starts_with("nfs").then(|| source.to_string())
+            })
+            .last()
+    }
+
+    /// Whether the server behind an NFS mount found at our mountpoint still
+    /// runs; `None` when the mount cannot be shown to be ours.
+    ///
+    /// - A Unix socket: ours by its name (see [`is_our_socket`]), marker or
+    ///   not, dead once nothing accepts connections on it.
+    /// - `127.0.0.1` (older versions, and the fallback): the port is in the
+    ///   marker, or else asked from `nfsstat`. Nothing listening on it means
+    ///   nobody can serve this mount any more.
+    fn mount_owner_alive(source: &str, mountpoint: &str, marker: Option<&str>) -> Option<bool> {
+        if let Some(socket) = source.strip_prefix('<').and_then(|s| s.strip_suffix(">:/")) {
+            let socket = Path::new(socket);
+            return is_our_socket(socket).then(|| is_socket_alive(socket));
+        }
+        if !source.starts_with("127.0.0.1:") {
+            return None;
+        }
+        let port = marker.and_then(|m| m.parse::<u16>().ok()).or_else(|| mounted_port(mountpoint))?;
+        Some(is_port_alive(port))
+    }
+
+    /// The port of the NFS mount at `mountpoint`, from the kernel's own
+    /// parameters for it (`nfsstat -m -v`, no RPC).
+    fn mounted_port(mountpoint: &str) -> Option<u16> {
+        let output = Command::new("/usr/bin/nfsstat").args(["-m", "-v", mountpoint]).output().ok()?;
+        port_in_nfsstat(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    fn port_in_nfsstat(text: &str) -> Option<u16> {
+        text.split([',', ' ', '\n']).find_map(|option| option.strip_prefix("port=")?.parse().ok())
+    }
+
+    /// Whether something accepts connections there. Deliberately just a bare
+    /// connect, no NFS-level RPC: it already answers "is the process that
+    /// bound this still alive", and nothing more here means nothing more
+    /// that can hang. Only a refusal (or no socket file at all) proves a
+    /// server dead; any other error leaves the mount alone.
+    fn is_port_alive(port: u16) -> bool {
+        still_served(TcpStream::connect(("127.0.0.1", port)).map(drop))
+    }
+
+    fn is_socket_alive(path: &Path) -> bool {
+        still_served(UnixStream::connect(path).map(drop))
+    }
+
+    fn still_served(connected: std::io::Result<()>) -> bool {
+        use std::io::ErrorKind::{ConnectionRefused, NotFound};
+        !matches!(connected, Err(err) if matches!(err.kind(), ConnectionRefused | NotFound))
+    }
+
+    /// Writes back to the server what the kernel still holds for the volume
+    /// at `mountpoint`: `umount -f` throws that away, and an app that has a
+    /// file open may not have flushed it yet. Returns whether it worked.
+    fn flush_volume(mountpoint: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+
+        // <unistd.h>; not in the `libc` crate.
+        extern "C" {
+            fn sync_volume_np(path: *const libc::c_char, flags: libc::c_int) -> libc::c_int;
+        }
+        const SYNC_VOLUME_WAIT: libc::c_int = 0x02;
+        let Ok(path) = std::ffi::CString::new(mountpoint.as_os_str().as_bytes()) else { return false };
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        unsafe { sync_volume_np(path.as_ptr(), SYNC_VOLUME_WAIT) == 0 }
     }
 
     /// Escalating unmount for an explicit, live `unmount()` call: plain
-    /// `umount`, then `umount -f`, then `diskutil unmount force` — the
+    /// `umount` (again a few times while it is busy, flushing the volume in
+    /// between), then `umount -f`, then `diskutil unmount force` — the
     /// sequence D4 specifies. A healthy, currently-served mount is expected
     /// to yield to the very first, gentlest rung, so this always starts
     /// there — see [`escalate_unmount_stale`] for the pre-diagnosed-dead
@@ -795,10 +1018,24 @@ mod macos_impl {
 
     async fn escalate_unmount_from(mountpoint: &Path, skip_plain_umount: bool) -> Result<()> {
         let path = mountpoint.as_os_str().to_os_string();
-        if !skip_plain_umount
-            && run_ok_bounded("/sbin/umount", vec![path.clone()], UMOUNT_STEP_BUDGET).await
-        {
-            return Ok(());
+        if !skip_plain_umount {
+            if run_ok_bounded("/sbin/umount", vec![path.clone()], UMOUNT_STEP_BUDGET).await {
+                return Ok(());
+            }
+            for _ in 0..BUSY_RETRIES {
+                let volume = mountpoint.to_path_buf();
+                let flushed = blocking_bounded(UMOUNT_STEP_BUDGET, move || flush_volume(&volume)).await;
+                if !matches!(flushed, Ok(true)) {
+                    break; // nobody answers behind this mount any more
+                }
+                tokio::time::sleep(BUSY_PAUSE).await;
+                if run_ok_bounded("/sbin/umount", vec![path.clone()], UMOUNT_STEP_BUDGET).await {
+                    return Ok(());
+                }
+            }
+            tracing::warn!(mountpoint = %mountpoint.display(), "vfs: the drive is still in use, forcing the unmount");
+            let volume = mountpoint.to_path_buf();
+            let _ = blocking_bounded(UMOUNT_STEP_BUDGET, move || flush_volume(&volume)).await;
         }
         if run_ok_bounded(
             "/sbin/umount",
@@ -826,7 +1063,7 @@ mod macos_impl {
     ///
     /// Synchronous counterpart of [`escalate_unmount`], used ONLY by `Drop`
     /// (which cannot `.await` — there is no async destructor in Rust). Kept
-    /// as a byte-for-byte copy of the pre-this-task escalation: unbounded,
+    /// unbounded,
     /// best-effort, logged rather than propagated. Deliberately NOT
     /// upgraded to reach for `tokio::task::block_in_place` +
     /// `Handle::current().block_on(..)` to get the same bounded behavior
@@ -843,6 +1080,16 @@ mod macos_impl {
         if run_ok("/sbin/umount", &[path]) {
             return Ok(());
         }
+        for _ in 0..BUSY_RETRIES {
+            if !flush_volume(mountpoint) {
+                break;
+            }
+            std::thread::sleep(BUSY_PAUSE);
+            if run_ok("/sbin/umount", &[path]) {
+                return Ok(());
+            }
+        }
+        flush_volume(mountpoint);
         if run_ok("/sbin/umount", &[OsStr::new("-f"), path]) {
             return Ok(());
         }
@@ -851,12 +1098,94 @@ mod macos_impl {
         }
         bail!("failed to unmount {} after exhausting the escalation chain", mountpoint.display());
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const LISTING: &str = "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n\
+            127.0.0.1:/ on /Users/ana/Cloudreve (nfs, nodev, nosuid, nobrowse, mounted by ana)\n\
+            </Users/ana/a on b/nfs/cloudreve-01ab.sock>:/ on /Users/ana/Mon Cloud (nfs, nodev, nosuid, mounted by ana)\n\
+            //ana@nas/share on /Users/ana/Share (smbfs, nodev)\n";
+
+        #[test]
+        fn the_source_of_an_nfs_mount_is_found_for_ports_and_sockets() {
+            assert_eq!(nfs_source_of(LISTING, "/Users/ana/Cloudreve").as_deref(), Some("127.0.0.1:/"));
+            assert_eq!(
+                nfs_source_of(LISTING, "/Users/ana/Mon Cloud").as_deref(),
+                Some("</Users/ana/a on b/nfs/cloudreve-01ab.sock>:/")
+            );
+            assert_eq!(nfs_source_of(LISTING, "/Users/ana/Share"), None, "not nfs");
+            assert_eq!(nfs_source_of(LISTING, "/Users/ana/Cloud"), None, "a prefix is another folder");
+        }
+
+        #[test]
+        fn a_socket_mount_is_stale_only_when_ours_and_unserved() {
+            let dir = tempfile::tempdir().unwrap();
+            let ours = dir.path().join("cloudreve-00ff.sock");
+            let source = format!("<{}>:/", ours.display());
+            assert_eq!(mount_owner_alive(&source, "/m", None), Some(false), "no socket left");
+            let listener = std::os::unix::net::UnixListener::bind(&ours).unwrap();
+            assert_eq!(mount_owner_alive(&source, "/m", None), Some(true), "a running instance's");
+            drop(listener);
+            assert_eq!(mount_owner_alive(&source, "/m", None), Some(false), "a crashed instance's");
+            assert_eq!(mount_owner_alive("</Users/ana/.other/nfs.sock>:/", "/m", None), None, "another app's");
+            assert_eq!(mount_owner_alive("nas.local:/", "/m", Some("1")), None, "a real server's");
+        }
+
+        #[test]
+        fn a_loopback_mount_is_judged_by_the_port_older_versions_recorded() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port().to_string();
+            assert_eq!(mount_owner_alive("127.0.0.1:/", "/m", Some(&port)), Some(true));
+            drop(listener);
+            assert_eq!(mount_owner_alive("127.0.0.1:/", "/m", Some(&port)), Some(false));
+        }
+
+        #[test]
+        fn the_port_is_read_from_nfsstat() {
+            let text = "  -- Original mount options:\n     NFS parameters: vers=3,tcp,port=61234,mountport=61234,soft\n";
+            assert_eq!(port_in_nfsstat(text), Some(61234));
+            assert_eq!(port_in_nfsstat("NFS parameters: ticotsord,port=/a/b.sock,mountport=/a/b.sock\n"), None);
+        }
+
+        /// The socket is what keeps other accounts out: its directory must be
+        /// closed to them, even if it existed with wider permissions.
+        #[test]
+        fn the_socket_directory_is_private_and_cleaned_of_dead_sockets() {
+            use std::os::unix::fs::PermissionsExt;
+            let cache = tempfile::tempdir().unwrap();
+            let dir = cache.path().join("nfs");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            drop(std::os::unix::net::UnixListener::bind(dir.join("cloudreve-dead.sock")).unwrap());
+            let live = std::os::unix::net::UnixListener::bind(dir.join("cloudreve-live.sock")).unwrap();
+
+            let path = socket_path(cache.path()).unwrap();
+            assert_eq!(path.parent(), Some(dir.as_path()));
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+            assert!(!dir.join("cloudreve-dead.sock").exists());
+            assert!(dir.join("cloudreve-live.sock").exists());
+            drop(live);
+        }
+
+        #[test]
+        fn a_long_or_unspeakable_cache_path_moves_the_socket_to_the_temp_directory() {
+            let base = tempfile::tempdir().unwrap();
+            for name in ["x".repeat(90), "a,b".into(), "a:b".into()] {
+                let cache = base.path().join(name);
+                let path = socket_path(&cache).expect("the temp directory is short enough");
+                assert!(!path.starts_with(base.path()), "{}", path.display());
+                assert!(path.as_os_str().len() <= 103);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub use macos_impl::{
     cleanup_stale_mount, mount, mount_with_nfs_tuning_for_tests, mount_with_read_log_for_tests,
-    mount_with_rpc_counts_for_tests, production_mount_opts_for_tests, raise_open_file_limit_for_tests,
+    mount_with_rpc_counts_for_tests, mount_over_loopback_for_tests, production_mount_opts_for_tests, raise_open_file_limit_for_tests,
     MountedVfs,
 };
 
@@ -1022,6 +1351,7 @@ mod linux_impl {
         volume_name: &str,
         cache_dir: &Path,
     ) -> Result<MountedVfs> {
+        let mountpoint = &resolve_mountpoint_for_comparison(mountpoint);
         if let Err(err) = cleanup_stale_mount(mountpoint, cache_dir).await {
             tracing::warn!(
                 mountpoint = %mountpoint.display(),
@@ -1201,6 +1531,7 @@ mod linux_impl {
     /// two-instance fix) — see the module doc's "Stale-mount detection"
     /// section for the detection strategy and its known limitations.
     pub async fn cleanup_stale_mount(mountpoint: &Path, cache_dir: &Path) -> Result<bool> {
+        let mountpoint = &resolve_mountpoint_for_comparison(mountpoint);
         let mount_table_match = is_our_fuse_mount(mountpoint).await?;
         if !mount_table_match {
             return Ok(false);
@@ -1391,6 +1722,31 @@ mod tests {
     fn a_path_with_no_parent_falls_back_to_the_raw_path() {
         let root = Path::new("/");
         assert_eq!(resolve_mountpoint_for_comparison(root), root);
+    }
+
+    /// The drive folder itself is a symlink (moved to another disk): the OS
+    /// lists the mount under what it points at, so that is what must be
+    /// looked for — relative and chained links included.
+    #[test]
+    fn a_mountpoint_that_is_a_symlink_resolves_to_its_target() {
+        let base = tempfile::tempdir().unwrap();
+        let disk = base.path().join("disk");
+        std::fs::create_dir(&disk).unwrap();
+        std::fs::create_dir(disk.join("Cloud")).unwrap();
+        std::os::unix::fs::symlink("disk/Cloud", base.path().join("link")).unwrap();
+        std::os::unix::fs::symlink(base.path().join("link"), base.path().join("chained")).unwrap();
+
+        let expected = std::fs::canonicalize(&disk).unwrap().join("Cloud");
+        assert_eq!(resolve_mountpoint_for_comparison(&base.path().join("link")), expected);
+        assert_eq!(resolve_mountpoint_for_comparison(&base.path().join("chained")), expected);
+    }
+
+    #[test]
+    fn a_mountpoint_symlink_that_loops_does_not_hang() {
+        let base = tempfile::tempdir().unwrap();
+        let looping = base.path().join("loop");
+        std::os::unix::fs::symlink(&looping, &looping).unwrap();
+        assert_eq!(resolve_mountpoint_for_comparison(&looping), looping);
     }
 
     /// An ordinary, non-symlinked, existing path resolves to itself

@@ -717,3 +717,262 @@ async fn a_slow_first_write_answers_jukebox_and_its_resend_completes_it() {
         }
     }
 }
+
+fn new_vfs(env: &VfsTestEnv) -> Arc<Vfs> {
+    let (vfs, _rx) =
+        Vfs::new(env.client(), common::REMOTE_BASE.into(), env.cache_dir(), DEFAULT_CACHE_MAX_BYTES)
+            .unwrap();
+    Arc::new(vfs)
+}
+
+/// `call` again after each JUKEBOX, as the client does (faster).
+macro_rules! resend_until_done {
+    ($call:expr) => {{
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match $call.await {
+                Err(nfsstat3::NFS3ERR_JUKEBOX) => {
+                    assert!(std::time::Instant::now() < deadline, "never completed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                other => break other,
+            }
+        }
+    }};
+}
+
+/// A slow first write (1 s to download the file) with a 200 ms threshold.
+async fn slow_file(env: &VfsTestEnv, body: &[u8]) -> (VfsNfs, FileHandleU64) {
+    env.set_remote_files(vec![remote_file("doc.bin", body.len() as i64, "e1")]).await;
+    env.serve_file_content("doc.bin", body).await;
+    env.slow_down_downloads("doc.bin", Duration::from_secs(1));
+    let vfs = new_vfs(env);
+    vfs.set_debounce_for_tests(Duration::from_secs(3600));
+    let fs = VfsNfs::with_read_jukebox_after(vfs, Duration::from_millis(200));
+    let file = fs.lookup(&fs.root_dir(), &fname("doc.bin")).await.unwrap();
+    (fs, file)
+}
+
+/// The app gave up on a slow save and saved again: same place, same
+/// length, other bytes. The second save was answered with the first one's
+/// "done" and lost.
+#[tokio::test]
+async fn a_write_of_other_bytes_is_applied_after_a_slow_one_at_the_same_place() {
+    let env = VfsTestEnv::new().await;
+    let (fs, file) = slow_file(&env, b"0123456789").await;
+
+    let first = fs.write(&file, 2, b"AAAA", stable_how::UNSTABLE).await;
+    assert_eq!(first.err(), Some(nfsstat3::NFS3ERR_JUKEBOX), "precondition: the first write is slow");
+    resend_until_done!(fs.write(&file, 2, b"BBBB", stable_how::UNSTABLE)).unwrap();
+
+    assert_eq!(fs.read(&file, 0, 10).await.unwrap().0, b"01BBBB6789");
+}
+
+/// Same with the bytes going back to what the slow write had: its old
+/// "done" must not stand for the new request.
+#[tokio::test]
+async fn a_finished_slow_write_never_answers_for_a_newer_identical_one() {
+    let env = VfsTestEnv::new().await;
+    let (fs, file) = slow_file(&env, b"0123456789").await;
+
+    let first = fs.write(&file, 2, b"AAAA", stable_how::UNSTABLE).await;
+    assert_eq!(first.err(), Some(nfsstat3::NFS3ERR_JUKEBOX));
+    tokio::time::sleep(Duration::from_millis(1500)).await; // finished, never collected
+    resend_until_done!(fs.write(&file, 4, b"BBBB", stable_how::UNSTABLE)).unwrap();
+    resend_until_done!(fs.write(&file, 2, b"AAAA", stable_how::UNSTABLE)).unwrap();
+
+    assert_eq!(fs.read(&file, 0, 10).await.unwrap().0, b"01AAAABB89");
+}
+
+#[tokio::test]
+async fn a_finished_slow_resize_never_answers_for_a_newer_one() {
+    let env = VfsTestEnv::new().await;
+    let (fs, file) = slow_file(&env, b"0123456789").await;
+    let resize = sattr3 { size: Nfs3Option::Some(4), ..Default::default() };
+
+    let first = fs.setattr(&file, resize.clone()).await;
+    assert_eq!(first.err(), Some(nfsstat3::NFS3ERR_JUKEBOX));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    resend_until_done!(fs.write(&file, 4, b"grown", stable_how::UNSTABLE)).unwrap();
+    let attr = resend_until_done!(fs.setattr(&file, resize.clone())).unwrap();
+
+    assert_eq!(attr.size, 4);
+    assert_eq!(fs.read(&file, 0, 10).await.unwrap().0, b"0123");
+}
+
+/// A READ the client gave up on must not hand its old bytes to the same
+/// READ made after a write.
+#[tokio::test]
+async fn a_finished_slow_read_never_answers_with_bytes_older_than_a_write() {
+    let env = VfsTestEnv::new().await;
+    let (fs, file) = slow_file(&env, b"0123456789").await;
+
+    assert_eq!(fs.read(&file, 0, 10).await.err(), Some(nfsstat3::NFS3ERR_JUKEBOX));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    resend_until_done!(fs.write(&file, 2, b"NEW", stable_how::UNSTABLE)).unwrap();
+
+    assert_eq!(resend_until_done!(fs.read(&file, 0, 10)).unwrap().0, b"01NEW56789");
+}
+
+/// Same when it is the server's copy that changed.
+#[tokio::test]
+async fn a_finished_slow_read_never_answers_with_bytes_older_than_a_remote_change() {
+    let env = VfsTestEnv::new().await;
+    let (fs, file) = slow_file(&env, b"0123456789").await;
+
+    assert_eq!(fs.read(&file, 0, 10).await.err(), Some(nfsstat3::NFS3ERR_JUKEBOX));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    env.serve_file_content("doc.bin", b"abcdefghij").await;
+    env.set_remote_etag("doc.bin", "e2").await;
+    // Past the time a listing is trusted: the lookup sees the new version.
+    tokio::time::sleep(Duration::from_millis(5200)).await;
+    fs.lookup(&fs.root_dir(), &fname("doc.bin")).await.unwrap();
+
+    assert_eq!(resend_until_done!(fs.read(&file, 0, 10)).unwrap().0, b"abcdefghij");
+}
+
+/// Listing a huge folder takes longer than the client waits for one
+/// answer: LOOKUP and READDIRPLUS must say "later" like READ does, not hold
+/// the call until the app gets an error, and the resend must be answered
+/// from the listing already on its way.
+#[tokio::test]
+async fn a_slowly_listed_folder_answers_jukebox_then_serves_from_one_listing() {
+    let env = VfsTestEnv::new().await;
+    env.set_remote_files(vec![remote_dir("big")]).await;
+    let mut inside = remote_file("x.txt", 11, "e1");
+    inside["path"] = serde_json::json!(format!("{}/big/x.txt", common::REMOTE_BASE));
+    env.set_remote_files_at("big", vec![inside]).await;
+    env.slow_down_listing("big", Duration::from_secs(1));
+    let fs = VfsNfs::with_read_jukebox_after(new_vfs(&env), Duration::from_millis(200));
+    let big = fs.lookup(&fs.root_dir(), &fname("big")).await.unwrap();
+    let before = env.list_request_count();
+
+    let started = std::time::Instant::now();
+    assert_eq!(fs.readdirplus(&big, 0).await.err(), Some(nfsstat3::NFS3ERR_JUKEBOX));
+    assert!(started.elapsed() < Duration::from_millis(700), "held {:?}", started.elapsed());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let first = loop {
+        match fs.readdirplus(&big, 0).await {
+            Ok(mut iter) => break iter.next().await,
+            Err(nfsstat3::NFS3ERR_JUKEBOX) => assert!(std::time::Instant::now() < deadline, "never listed"),
+            Err(other) => panic!("resend failed: {other:?}"),
+        }
+    };
+    let NextResult::Ok(entry) = first else { panic!("the folder lists as empty") };
+    assert_eq!(name_of(&entry.name), "x.txt");
+    assert_eq!(env.list_request_count() - before, 1, "each resend listed the folder again");
+
+    // A LOOKUP in a folder nobody listed yet: same.
+    let fs = VfsNfs::with_read_jukebox_after(new_vfs(&env), Duration::from_millis(200));
+    let big = fs.lookup(&fs.root_dir(), &fname("big")).await.unwrap();
+    assert_eq!(fs.lookup(&big, &fname("x.txt")).await.err(), Some(nfsstat3::NFS3ERR_JUKEBOX));
+    resend_until_done!(fs.lookup(&big, &fname("x.txt"))).expect("the file is there");
+}
+
+/// GETATTR of a folder being re-listed answers what is known of it: Finder
+/// asks for it before anything else in the folder.
+#[tokio::test]
+async fn getattr_of_a_folder_does_not_wait_for_a_slow_refresh() {
+    let env = VfsTestEnv::new().await;
+    env.set_remote_files(vec![remote_dir("big")]).await;
+    env.set_remote_files_at("big", vec![]).await;
+    let vfs = new_vfs(&env);
+    let fs = VfsNfs::with_read_jukebox_after(vfs.clone(), Duration::from_millis(400));
+    let big = fs.lookup(&fs.root_dir(), &fname("big")).await.unwrap();
+    assert!(collect_all(&fs, &big).await.is_empty());
+
+    env.slow_down_listing("big", Duration::from_secs(3));
+    vfs.remote_changed(&format!("{}/big/new.txt", common::REMOTE_BASE)).await;
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        let attr = fs.getattr(&big).await.expect("a known folder always has attributes");
+        assert!(matches!(attr.type_, nfs3_server::nfs3_types::nfs3::ftype3::NF3DIR));
+        assert!(started.elapsed() < Duration::from_millis(400), "held {:?}", started.elapsed());
+    }
+}
+
+/// `rm -r` deletes what one page listed, then asks for the next. With
+/// positions as cookies, the entries that slid into the deleted ones'
+/// places were skipped, and the folder was "not empty" in the end.
+#[tokio::test]
+async fn deleting_listed_entries_does_not_hide_the_rest_from_the_next_page() {
+    let env = VfsTestEnv::new().await;
+    env.expect_namespace_ops().await;
+    let files: Vec<_> = (0..60).map(|i| remote_file(&format!("file-{i:02}"), 1, "e")).collect();
+    env.set_remote_files(files).await;
+    let fs = VfsNfs::new(new_vfs(&env));
+    let root = fs.root_dir();
+
+    let mut seen = HashSet::new();
+    let mut cookie = 0;
+    loop {
+        let (page, next, eof) = collect_page(&fs, &root, cookie, 20).await;
+        for (_, name) in page {
+            fs.remove(&root, &fname(&name)).await.unwrap();
+            assert!(seen.insert(name.clone()), "{name} listed twice");
+        }
+        cookie = next;
+        if eof {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 60, "some files were never listed");
+    assert!(collect_all(&fs, &root).await.is_empty());
+}
+
+/// The macOS client deletes an open file by renaming it to `.nfs.<id>`,
+/// then removes that at the last close. A scratch file must live and die
+/// without the server ever hearing of it, and stay usable while open.
+#[tokio::test]
+async fn a_scratch_file_deleted_while_open_stays_usable_and_never_reaches_the_server() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.set_remote_files(vec![]).await;
+    let vfs = new_vfs(&env);
+    vfs.set_debounce_for_tests(Duration::from_millis(300));
+    let fs = VfsNfs::new(vfs.clone());
+    let root = fs.root_dir();
+    let (file, _) = fs.create(&root, &fname("scratch.tmp"), sattr3::default()).await.unwrap();
+    fs.write(&file, 0, b"first ", stable_how::UNSTABLE).await.unwrap();
+
+    fs.rename(&root, &fname("scratch.tmp"), &root, &fname(".nfs.00000001.0a2f")).await.unwrap();
+    fs.write(&file, 6, b"second", stable_how::UNSTABLE).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(900)).await; // well past the upload delay
+
+    assert_eq!(fs.read(&file, 0, 100).await.unwrap().0, b"first second");
+    assert!(collect_all(&fs, &root).await.is_empty(), "a deleted file is still listed");
+    fs.remove(&root, &fname(".nfs.00000001.0a2f")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), vfs.wait_for_writeback_idle()).await.unwrap();
+    assert_eq!(env.uploaded_names(), Vec::<String>::new());
+}
+
+/// A file the server has: readable until the last close, then deleted
+/// there too. Changes written to it meanwhile are nobody's to keep.
+#[tokio::test]
+async fn a_cloud_file_deleted_while_open_stays_readable_then_leaves_the_server() {
+    const HIDDEN: &str = ".nfs.00000002.0a2f";
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.set_remote_files(vec![remote_file("film.mov", 11, "e1")]).await;
+    env.serve_file_content("film.mov", b"hello world").await;
+    env.serve_file_content(HIDDEN, b"hello world").await; // the same file, renamed
+    let vfs = new_vfs(&env);
+    vfs.set_debounce_for_tests(Duration::from_millis(100));
+    let fs = VfsNfs::new(vfs.clone());
+    let root = fs.root_dir();
+    let file = fs.lookup(&root, &fname("film.mov")).await.unwrap();
+
+    fs.rename(&root, &fname("film.mov"), &root, &fname(HIDDEN)).await.unwrap();
+    assert_eq!(fs.read(&file, 0, 100).await.unwrap().0, b"hello world");
+    fs.write(&file, 0, b"HELLO", stable_how::UNSTABLE).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fs.read(&file, 0, 100).await.unwrap().0, b"HELLO world");
+    assert!(collect_all(&fs, &root).await.is_empty(), "a deleted file is still listed");
+
+    fs.remove(&root, &fname(HIDDEN)).await.unwrap();
+    assert_eq!(env.last_deleted_uris(), vec![format!("{}/{HIDDEN}", common::REMOTE_BASE)]);
+    assert_eq!(env.uploaded_names(), Vec::<String>::new());
+}
