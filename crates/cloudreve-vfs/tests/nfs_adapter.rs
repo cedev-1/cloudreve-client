@@ -913,6 +913,34 @@ async fn getattr_of_a_folder_does_not_wait_for_a_slow_refresh() {
     }
 }
 
+/// Someone opens a huge folder while a copy goes on elsewhere: the files made
+/// there must not make its listing start over.
+#[tokio::test]
+async fn changes_in_one_folder_keep_the_slow_answers_about_another() {
+    let env = VfsTestEnv::new().await;
+    env.expect_namespace_ops().await;
+    env.set_remote_files(vec![remote_dir("big"), remote_dir("inbox")]).await;
+    let mut inside = remote_file("x.txt", 11, "e1");
+    inside["path"] = serde_json::json!(format!("{}/big/x.txt", common::REMOTE_BASE));
+    env.set_remote_files_at("big", vec![inside]).await;
+    env.set_remote_files_at("inbox", vec![]).await;
+    env.slow_down_listing("big", Duration::from_secs(7));
+    let vfs = new_vfs(&env);
+    let fs = VfsNfs::with_read_jukebox_after(vfs, Duration::from_millis(200));
+    let big = fs.lookup(&fs.root_dir(), &fname("big")).await.unwrap();
+    let inbox = fs.lookup(&fs.root_dir(), &fname("inbox")).await.unwrap();
+
+    assert_eq!(fs.readdirplus(&big, 0).await.err(), Some(nfsstat3::NFS3ERR_JUKEBOX));
+    tokio::time::sleep(Duration::from_millis(7500)).await; // listed, not collected
+    fs.create(&inbox, &fname("copied.jpg"), sattr3::default()).await.unwrap();
+    // The client is back after its pause; the listing has expired meanwhile.
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    env.slow_down_listing("big", Duration::from_secs(60));
+    let mut iter = fs.readdirplus(&big, 0).await.expect("the first answer was dropped");
+    let NextResult::Ok(entry) = iter.next().await else { panic!("the folder lists as empty") };
+    assert_eq!(name_of(&entry.name), "x.txt");
+}
+
 /// The server went silent: folders already browsed stay browsable, without
 /// the "try again later" that costs the app four seconds each time.
 #[tokio::test]

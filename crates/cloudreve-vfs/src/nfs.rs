@@ -334,11 +334,19 @@ impl VfsNfs {
     }
 
     /// Call after creating, removing or renaming something: slow answers
-    /// about names and folders are out of date.
-    fn forget_names(&self) {
-        self.lookups.retain(|_| false);
-        self.listings.retain(|_| false);
-        self.attrs.retain(|_| false);
+    /// about `changed`, the entries and the folders holding them, are out of
+    /// date. The others stay: on a drive being worked in, dropping them too
+    /// would send whoever waits for a big folder back to the start each time.
+    fn forget_names(&self, changed: &[NodeId]) {
+        let unchanged = |node: u64| !changed.contains(&NodeId(node));
+        self.lookups.retain(|(folder, _)| unchanged(*folder));
+        self.listings.retain(|folder| unchanged(*folder));
+        self.attrs.retain(|node| unchanged(*node));
+    }
+
+    /// `name`'s node in `folder`, if the tree knows it.
+    async fn known_child(&self, folder: NodeId, name: &str) -> Option<NodeId> {
+        self.vfs.tree().lookup_known(folder, name).await.map(|(id, _)| id)
     }
 
     /// How long LOOKUP and READDIRPLUS wait for a folder to be listed, and
@@ -823,7 +831,7 @@ impl NfsFileSystem for VfsNfs {
         // `setattr`'s doc: the facade has nowhere to persist it, and D7
         // fixes every entry's reported mode regardless.
         let (node, handle) = self.vfs.create(parent, &name).await.map_err(|e| to_errno(&e))?;
-        self.forget_names();
+        self.forget_names(&[parent, node]);
         // The new draft is on the disk already (`DraftStore::begin`).
         close_unflushed(&self.vfs, handle).await;
         let attr = self
@@ -855,7 +863,7 @@ impl NfsFileSystem for VfsNfs {
         let key = (dirid.as_u64(), name.clone());
         match self.vfs.create(parent, &name).await {
             Ok((node, handle)) => {
-                self.forget_names();
+                self.forget_names(&[parent, node]);
                 close_unflushed(&self.vfs, handle).await;
                 let mut recent = self.exclusive_creates.lock().unwrap();
                 if recent.len() >= 1024 {
@@ -892,7 +900,7 @@ impl NfsFileSystem for VfsNfs {
             return Err(nfsstat3::NFS3ERR_EXIST);
         }
         let node = self.vfs.mkdir(parent, &name).await.map_err(|e| to_errno(&e))?;
-        self.forget_names();
+        self.forget_names(&[parent, node]);
         let attr = self
             .vfs
             .getattr(node)
@@ -908,12 +916,13 @@ impl NfsFileSystem for VfsNfs {
         if self.is_never_index(dirid, &name) {
             return Err(nfsstat3::NFS3ERR_ACCES);
         }
+        let gone = self.known_child(parent, &name).await;
         let removed = if is_deleted_open_name(&name) {
             self.deleted_open.remove(parent, &name).await
         } else {
             self.vfs.unlink(parent, &name).await
         };
-        self.forget_names();
+        self.forget_names(&[Some(parent), gone].into_iter().flatten().collect::<Vec<_>>());
         removed.map_err(|e| to_errno(&e))
     }
 
@@ -931,12 +940,14 @@ impl NfsFileSystem for VfsNfs {
         if self.is_never_index(from_dirid, &from_name) || self.is_never_index(to_dirid, &to_name) {
             return Err(nfsstat3::NFS3ERR_ACCES);
         }
+        let moved = self.known_child(from_parent, &from_name).await;
+        let replaced = self.known_child(to_parent, &to_name).await;
         let renamed = if from_parent == to_parent && is_deleted_open_name(&to_name) {
             self.deleted_open.rename(from_parent, &from_name, &to_name).await
         } else {
             self.deleted_open.rename_around(from_parent, &from_name, to_parent, &to_name).await
         };
-        self.forget_names();
+        self.forget_names(&[Some(from_parent), Some(to_parent), moved, replaced].into_iter().flatten().collect::<Vec<_>>());
         renamed.map_err(|e| to_errno(&e))
     }
 
