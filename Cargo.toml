@@ -14,7 +14,7 @@ exclude = ["vendor"]
 # User-Agent sent to every Cloudreve server (crates/cloudreve-sync/src/lib.rs), so
 # a crate left behind quietly reports the wrong client version.
 [workspace.package]
-version = "0.3.0"
+version = "0.5.0-beta.1"
 license = "MIT"
 
 # vendor/nfs3_server is a fork of nfs3_server 0.11.0 (BSD-3-Clause) — see
