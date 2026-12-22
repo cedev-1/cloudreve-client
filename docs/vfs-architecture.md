@@ -145,6 +145,9 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
 `classify_mount_error` maps the error to a `MountProblem` (folder not empty,
 FUSE missing, permission denied, stale mount, other) and
 `mount_problem_message` turns it into a localized sentence that says what to
+- macOS: a drive still busy is flushed and retried for about 1.5 s before the
+  unmount is forced (`umount -f` drops what the kernel has not written yet).
+- A drive folder that is a symlink is mounted and recognized at its target.
 do (`locales/app.yaml`, `mountError*`).
 
 - Adding a drive: the add window shows that sentence and stays on the last

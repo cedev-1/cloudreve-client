@@ -340,6 +340,16 @@ mod macos_impl {
     ///     hang an app sees on a dead server. A READ slower than that is
     ///     answered `NFS3ERR_JUKEBOX` and resent by the client (see
     ///     `nfs::READ_JUKEBOX_AFTER`). `hard` was the alternative, rejected
+    /// How long an unmount may spend deleting, on the server, the files that
+    /// were deleted while open.
+    const LEFTOVERS_BUDGET: Duration = Duration::from_secs(5);
+
+    /// How often, and how far apart, an unmount refused as busy is retried
+    /// before it is forced: an app closing its files, or Spotlight and
+    /// Finder looking at one, take a moment.
+    const BUSY_RETRIES: u32 = 3;
+    const BUSY_PAUSE: Duration = Duration::from_millis(500);
+
     ///     because a dead server would then hang every app touching the
     ///     mount until `deadtimeout`, and because `deadtimeout` also counts
     ///     a merely slow RPC as "unresponsive" and would zombie a live mount.
@@ -936,7 +946,8 @@ mod macos_impl {
     }
 
     /// Escalating unmount for an explicit, live `unmount()` call: plain
-    /// `umount`, then `umount -f`, then `diskutil unmount force` — the
+    /// `umount` (again a few times while it is busy, flushing the volume in
+    /// between), then `umount -f`, then `diskutil unmount force` — the
     /// sequence D4 specifies. A healthy, currently-served mount is expected
     /// to yield to the very first, gentlest rung, so this always starts
     /// there — see [`escalate_unmount_stale`] for the pre-diagnosed-dead
@@ -959,14 +970,44 @@ mod macos_impl {
 
     async fn escalate_unmount_from(mountpoint: &Path, skip_plain_umount: bool) -> Result<()> {
         let path = mountpoint.as_os_str().to_os_string();
-        if !skip_plain_umount
-            && run_ok_bounded("/sbin/umount", vec![path.clone()], UMOUNT_STEP_BUDGET).await
-        {
-            return Ok(());
+        if !skip_plain_umount {
+            if run_ok_bounded("/sbin/umount", vec![path.clone()], UMOUNT_STEP_BUDGET).await {
+                return Ok(());
+            }
+            for _ in 0..BUSY_RETRIES {
+                let volume = mountpoint.to_path_buf();
+                let flushed = blocking_bounded(UMOUNT_STEP_BUDGET, move || flush_volume(&volume)).await;
+                if !matches!(flushed, Ok(true)) {
+                    break; // nobody answers behind this mount any more
+                }
+                tokio::time::sleep(BUSY_PAUSE).await;
+                if run_ok_bounded("/sbin/umount", vec![path.clone()], UMOUNT_STEP_BUDGET).await {
+                    return Ok(());
+                }
+            }
+            tracing::warn!(mountpoint = %mountpoint.display(), "vfs: the drive is still in use, forcing the unmount");
+            let volume = mountpoint.to_path_buf();
+            let _ = blocking_bounded(UMOUNT_STEP_BUDGET, move || flush_volume(&volume)).await;
         }
         if run_ok_bounded(
             "/sbin/umount",
             vec![OsString::from("-f"), path.clone()],
+    /// Writes back to the server what the kernel still holds for the volume
+    /// at `mountpoint`: `umount -f` throws that away, and an app that has a
+    /// file open may not have flushed it yet. Returns whether it worked.
+    fn flush_volume(mountpoint: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+
+        // <unistd.h>; not in the `libc` crate.
+        extern "C" {
+            fn sync_volume_np(path: *const libc::c_char, flags: libc::c_int) -> libc::c_int;
+        }
+        const SYNC_VOLUME_WAIT: libc::c_int = 0x02;
+        let Ok(path) = std::ffi::CString::new(mountpoint.as_os_str().as_bytes()) else { return false };
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        unsafe { sync_volume_np(path.as_ptr(), SYNC_VOLUME_WAIT) == 0 }
+    }
+
             UMOUNT_STEP_BUDGET,
         )
         .await
@@ -990,7 +1031,7 @@ mod macos_impl {
     ///
     /// Synchronous counterpart of [`escalate_unmount`], used ONLY by `Drop`
     /// (which cannot `.await` — there is no async destructor in Rust). Kept
-    /// as a byte-for-byte copy of the pre-this-task escalation: unbounded,
+    /// unbounded,
     /// best-effort, logged rather than propagated. Deliberately NOT
     /// upgraded to reach for `tokio::task::block_in_place` +
     /// `Handle::current().block_on(..)` to get the same bounded behavior
@@ -1039,6 +1080,16 @@ mod macos_impl {
         #[test]
         fn a_socket_mount_is_stale_only_when_ours_and_unserved() {
             let dir = tempfile::tempdir().unwrap();
+        for _ in 0..BUSY_RETRIES {
+            if !flush_volume(mountpoint) {
+                break;
+            }
+            std::thread::sleep(BUSY_PAUSE);
+            if run_ok("/sbin/umount", &[path]) {
+                return Ok(());
+            }
+        }
+        flush_volume(mountpoint);
             let ours = dir.path().join("cloudreve-00ff.sock");
             let source = format!("<{}>:/", ours.display());
             assert_eq!(mount_owner_alive(&source, "/m", None), Some(false), "no socket left");
