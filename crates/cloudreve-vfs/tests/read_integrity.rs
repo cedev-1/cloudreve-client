@@ -65,6 +65,12 @@ async fn raw_download_server(env: &VfsTestEnv, answer: Vec<u8>, hold: Duration) 
             });
         }
     });
+    hand_out_link(env, &url).await;
+    hits
+}
+
+/// The server hands out `url` for every download.
+async fn hand_out_link(env: &VfsTestEnv, url: &str) {
     Mock::given(method("POST"))
         .and(path("/api/v4/file/url"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -74,7 +80,6 @@ async fn raw_download_server(env: &VfsTestEnv, answer: Vec<u8>, hold: Duration) 
         .with_priority(1)
         .mount(&env.server)
         .await;
-    hits
 }
 
 #[tokio::test]
@@ -247,4 +252,59 @@ async fn an_edit_never_starts_from_a_truncated_copy() {
     assert_eq!(env.uploaded_content("sheet.xlsx"), None);
     let left: Vec<_> = std::fs::read_dir(env.cache_dir().join("tmp")).unwrap().collect();
     assert!(left.is_empty(), "the partial copy was left on disk: {left:?}");
+}
+
+/// A server that accepts the connection and then goes silent, before or in
+/// the middle of its answer: the read ends with an error, in bounded time.
+#[tokio::test]
+async fn a_download_that_stalls_ends_with_an_error_and_frees_the_file() {
+    let half = [b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4999/5000\r\nContent-Length: 5000\r\n\r\n".to_vec(), body(1200)].concat();
+    for answer in [Vec::new(), half] {
+        let env = VfsTestEnv::new().await;
+        env.expect_namespace_ops().await;
+        env.set_remote_files(vec![remote_file("movie.mkv", 5000, "e1")]).await;
+        let hits = raw_download_server(&env, answer, Duration::from_secs(600)).await;
+        let (mut vfs, _rx) =
+            Vfs::new(env.client(), common::REMOTE_BASE.into(), env.cache_dir(), DEFAULT_CACHE_MAX_BYTES).unwrap();
+        vfs.set_download_stall_timeout_for_tests(Duration::from_millis(200));
+        let h = vfs.open(node_of(&vfs, "movie.mkv").await).await.unwrap();
+
+        let read = tokio::time::timeout(Duration::from_secs(10), vfs.read(h, 0, 100)).await;
+
+        assert!(read.expect("the read hangs with the server").is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "a stall is retried like any transient failure");
+        vfs.close(h).await.unwrap();
+        vfs.unlink(vfs.tree().root(), "movie.mkv").await.expect("nothing holds the file any more");
+    }
+}
+
+/// A slow but steady download longer than the stall timeout is no stall.
+#[tokio::test]
+async fn a_slow_download_that_keeps_coming_is_not_cut() {
+    let env = VfsTestEnv::new().await;
+    let content = body(4000);
+    env.set_remote_files(vec![remote_file("movie.mkv", 4000, "e1")]).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/blob", listener.local_addr().unwrap());
+    let sent = content.clone();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 4096];
+        let _ = socket.read(&mut request).await;
+        socket
+            .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3999/4000\r\nContent-Length: 4000\r\n\r\n")
+            .await
+            .unwrap();
+        for part in sent.chunks(400) {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            socket.write_all(part).await.unwrap();
+        }
+    });
+    hand_out_link(&env, &url).await;
+    let (mut vfs, _rx) =
+        Vfs::new(env.client(), common::REMOTE_BASE.into(), env.cache_dir(), DEFAULT_CACHE_MAX_BYTES).unwrap();
+    vfs.set_download_stall_timeout_for_tests(Duration::from_millis(1000));
+    let h = vfs.open(node_of(&vfs, "movie.mkv").await).await.unwrap();
+
+    assert_eq!(vfs.read(h, 0, 4000).await.unwrap().as_ref(), &content[..]);
 }

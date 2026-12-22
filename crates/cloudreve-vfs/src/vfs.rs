@@ -55,6 +55,24 @@ pub const FETCH_RETRIES: u32 = 3;
 pub const FETCH_RETRY_BACKOFF: [Duration; 2] =
     [Duration::from_millis(100), Duration::from_millis(500)];
 
+/// How long a download may wait for a connection, and for the next byte.
+/// A server gone silent (network dropped without a reset) otherwise holds
+/// the read, and its open handle, forever. With [`FETCH_RETRIES`] attempts
+/// a dead read ends within about a minute and a half.
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The client every ranged GET goes through. No total timeout: a slow
+/// download that keeps coming is fine.
+fn download_client(stall_timeout: Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(stall_timeout)
+        .build()
+        .context("failed to build the vfs http client")
+}
+
 /// User-Agent presented on every request the vfs's own `reqwest::Client`
 /// makes. Field-verified against the real Cloudreve instance (Task 0's
 /// Range probe): its WAF 403s any request with no User-Agent header, and
@@ -841,10 +859,7 @@ impl Vfs {
         // own (otherwise identical) read of the same list.
         let resume_paths = drafts_store.pending();
         let drafts = Arc::new(Mutex::new(drafts_store));
-        let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .build()
-            .context("failed to build the vfs http client")?;
+        let http = download_client(DOWNLOAD_STALL_TIMEOUT)?;
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let write_queue = WriteBackQueue::new(
             client.clone(),
@@ -1380,6 +1395,13 @@ impl Vfs {
     /// `#[cfg(test)]`.
     pub fn set_debounce_for_tests(&self, d: Duration) {
         self.write_queue.set_debounce_for_tests(d);
+    }
+
+    /// Test-only: overrides [`DOWNLOAD_STALL_TIMEOUT`]. Same reasoning as
+    /// `set_debounce_for_tests`.
+    #[doc(hidden)]
+    pub fn set_download_stall_timeout_for_tests(&mut self, timeout: Duration) {
+        self.http = download_client(timeout).expect("build the download client");
     }
 
     /// Test-only: overrides the upload retry backoff. Same reasoning as
