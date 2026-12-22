@@ -376,14 +376,14 @@ impl DraftStore {
     /// A conflict copy's path for the file at `remote_path` that no draft
     /// has, in memory or on disk.
     fn free_conflict_path(&self, remote_path: &str) -> String {
-        let first = conflict_copy_path(remote_path);
-        let mut path = first.clone();
-        let mut n = 2;
-        while self.root.join(hash16(&path)).exists() {
-            path = append_uniqueness_suffix(&first, n);
+        let mut n = 1;
+        loop {
+            let path = conflict_copy_path(remote_path, n);
+            if !self.root.join(hash16(&path)).exists() {
+                return path;
+            }
             n += 1;
         }
-        path
     }
 
     /// Starts (or restarts) a draft for `remote_path`. Overwrites any
@@ -1835,8 +1835,7 @@ impl WriteBackQueue {
             let drafts = self.drafts.lock().await;
             (drafts.attempted(remote_path), drafts.incomplete(remote_path))
         };
-        let mut conflict_copy: Option<String> =
-            (incomplete && !base_etag.is_empty()).then(|| conflict_copy_path(remote_path));
+        let mut conflict_copy = incomplete && !base_etag.is_empty();
         // From here on, not only during the upload itself: a write landing
         // while the checks below run must be noticed by the settling.
         if let Err(err) =
@@ -1853,9 +1852,7 @@ impl WriteBackQueue {
                             return;
                         }
                     }
-                    if !base_etag.is_empty() {
-                        conflict_copy = Some(conflict_copy_path(remote_path));
-                    }
+                    conflict_copy |= !base_etag.is_empty();
                 }
                 Ok(_) => {}
                 // Its last upload may have landed: sending it again blindly
@@ -1874,11 +1871,6 @@ impl WriteBackQueue {
             }
         }
 
-        let (upload_uri, overwrite, previous_version) = match &conflict_copy {
-            Some(conflict_path) => (conflict_path.clone(), false, String::new()),
-            None => (remote_path.to_string(), !base_etag.is_empty(), base_etag.clone()),
-        };
-
         // `snapshot_seq` is captured in the same lock hold as the size the
         // uploader will declare: any write acknowledged after this point may
         // or may not make it into the bytes the uploader reads off disk, so
@@ -1892,12 +1884,12 @@ impl WriteBackQueue {
 
         let params = UploadParams {
             local_path: sent.data_path.clone(),
-            remote_uri: upload_uri.clone(),
+            remote_uri: remote_path.to_string(),
             file_size: sent.size,
             mime_type: None,
             last_modified: Some(sent.mtime_secs.saturating_mul(1000)),
-            overwrite,
-            previous_version,
+            overwrite: !base_etag.is_empty(),
+            previous_version: base_etag.clone(),
             task_id: format!("vfs-writeback-{remote_path}"),
             drive_id: "vfs".to_string(),
         };
@@ -1931,7 +1923,7 @@ impl WriteBackQueue {
         // future (`shutdown`, see `run`) must also stop those.
         let _cancel_chunks = CancelOnDrop(&uploader);
 
-        let attempt = self.upload_draft(remote_path, params, conflict_copy.is_some(), &sent, &uploader).await;
+        let attempt = self.upload_draft(remote_path, params, conflict_copy, &sent, &uploader).await;
 
         // Deleted while this upload ran (`Vfs::unlink`, see
         // `discard_in_flight`): its draft is gone, so there is nothing to
@@ -2058,7 +2050,7 @@ impl WriteBackQueue {
     async fn upload_draft(
         &self,
         remote_path: &str,
-        mut params: UploadParams,
+        params: UploadParams,
         copy: bool,
         sent: &Snapshot,
         uploader: &Uploader,
@@ -2090,9 +2082,6 @@ impl WriteBackQueue {
                     return Attempt::Failed { err, terminal: false, copy: false };
                 }
             }
-            params.remote_uri = conflict_copy_path(remote_path);
-            params.overwrite = false;
-            params.previous_version = String::new();
         }
         self.upload_conflict_copy(remote_path, uploader, params, backoff).await
     }
@@ -2126,8 +2115,9 @@ impl WriteBackQueue {
         Err(last_err.expect("the loop always records an error before falling through"))
     }
 
-    /// Uploads a conflict copy, searching for a free name if the same-day
-    /// name (`params.remote_uri`) is taken by an earlier conflict copy.
+    /// Uploads a conflict copy next to `remote_path`, searching for a free
+    /// name if the same-day name (`conflict_copy_path`) is taken by an earlier
+    /// conflict copy. `params`: those of the upload in place.
     ///
     /// REACTIVE (retry on `ObjectExisted`) rather than a proactive listing
     /// probe on purpose: another writer could still land the same name
@@ -2141,9 +2131,10 @@ impl WriteBackQueue {
         mut params: UploadParams,
         backoff: [Duration; 2],
     ) -> Attempt {
-        let base_uri = params.remote_uri.clone();
+        params.overwrite = false;
+        params.previous_version = String::new();
         for n in 1..=MAX_CONFLICT_NAME_ATTEMPTS {
-            params.remote_uri = if n == 1 { base_uri.clone() } else { append_uniqueness_suffix(&base_uri, n) };
+            params.remote_uri = conflict_copy_path(remote_path, n);
             match self.retry_upload(remote_path, uploader, &params, backoff).await {
                 Ok(()) => return Attempt::Sent { uri: params.remote_uri, copy: true },
                 Err(err) if is_name_taken(&err) && !self.is_called_off(remote_path) => {}
@@ -2151,7 +2142,7 @@ impl WriteBackQueue {
             }
         }
         let err = anyhow::anyhow!(
-            "writeback: exhausted {MAX_CONFLICT_NAME_ATTEMPTS} conflict-name candidates for {base_uri} — \
+            "writeback: exhausted {MAX_CONFLICT_NAME_ATTEMPTS} conflict-name candidates for {remote_path} — \
              refusing to keep searching indefinitely or silently overwrite an unrelated file"
         );
         Attempt::Failed { err, terminal: false, copy: true }
@@ -2473,8 +2464,7 @@ fn etag_of(file: &FileResponse) -> String {
 /// Splits a leaf filename into `(stem, ".ext")` — `ext` includes the leading
 /// dot and is empty for an extension-less name (or one that's ALL
 /// extension, e.g. `.gitignore`, treated as having no stem-visible
-/// extension). Shared by `conflict_copy_path` and `append_uniqueness_suffix`
-/// so both insert their text in front of the extension the same way.
+/// extension).
 fn split_stem_ext(filename: &str) -> (&str, String) {
     match filename.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
@@ -2484,22 +2474,33 @@ fn split_stem_ext(filename: &str) -> (&str, String) {
 
 /// D5/D-const conflict-copy name: `"{stem} (conflict {YYYY-MM-DD}){.ext}"`,
 /// applied to the leaf of `remote_path` only — the directory is unchanged.
-fn conflict_copy_path(remote_path: &str) -> String {
-    let filename = uri_name(remote_path);
-    let date = chrono::Utc::now().format("%Y-%m-%d");
-    let (stem, ext) = split_stem_ext(&filename);
-    sibling_path(remote_path, &format!("{stem} (conflict {date}){ext}"))
+/// `n` is the 1-based occurrence number: from 2 on it follows the date
+/// (` 2`, ` 3`, …), for a SECOND same-day conflict not to collide with the
+/// first one's name.
+fn conflict_copy_path(remote_path: &str, n: u32) -> String {
+    let mut suffix = format!(" (conflict {})", chrono::Utc::now().format("%Y-%m-%d"));
+    if n > 1 {
+        suffix.push_str(&format!(" {n}"));
+    }
+    sibling_path(remote_path, &name_with_suffix(&uri_name(remote_path), &suffix))
 }
 
-/// Appends a uniqueness suffix (` 2`, ` 3`, …) before `path`'s extension —
-/// cycle B's answer to a SECOND same-day conflict colliding with the first
-/// one's deterministic `conflict_copy_path` name. `n` is the 1-based
-/// occurrence number (`n == 2` produces the first disambiguated name, since
-/// the bare `conflict_copy_path` result is implicitly occurrence 1).
-fn append_uniqueness_suffix(path: &str, n: u32) -> String {
-    let filename = uri_name(path);
-    let (stem, ext) = split_stem_ext(&filename);
-    sibling_path(path, &format!("{stem} {n}{ext}"))
+/// The longest file name a server (or a disk) takes, in bytes.
+const MAX_NAME_BYTES: usize = 255;
+
+/// `filename` with `suffix` in front of its extension. A name that would get
+/// too long loses the end of its stem: refused by the server, a conflict copy
+/// would never go up.
+fn name_with_suffix(filename: &str, suffix: &str) -> String {
+    let (mut stem, mut ext) = split_stem_ext(filename);
+    if suffix.len() + ext.len() >= MAX_NAME_BYTES {
+        (stem, ext) = (filename, String::new()); // no extension is that long
+    }
+    let mut end = stem.len().min(MAX_NAME_BYTES - suffix.len() - ext.len());
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}{ext}", &stem[..end])
 }
 
 /// The path of `name` in the folder of the file at `remote_path`.
@@ -3485,11 +3486,35 @@ mod tests {
 
     #[test]
     fn a_conflict_copy_is_named_after_the_plain_name() {
-        let copy = conflict_copy_path("cloudreve://my/sync/100%25%20d%C3%A9j%C3%A0.v2.txt");
+        let original = "cloudreve://my/sync/100%25%20d%C3%A9j%C3%A0.v2.txt";
+        let copy = conflict_copy_path(original, 1);
         let name = uri_name(&copy);
         assert!(name.starts_with("100% d\u{e9}j\u{e0}.v2 (conflict 2") && name.ends_with(").txt"), "{name}");
-        assert_eq!(uri_name(&append_uniqueness_suffix(&copy, 2)), name.replace(").txt", ") 2.txt"));
+        assert_eq!(uri_name(&conflict_copy_path(original, 2)), name.replace(").txt", ") 2.txt"));
         assert!(copy.starts_with("cloudreve://my/sync/100%25%20d%C3%A9j%C3%A0"), "{copy}");
+    }
+
+    #[test]
+    fn a_conflict_copy_of_a_long_name_is_not_too_long_for_the_server() {
+        // 251 bytes: accepted as it is. Two bytes a letter, three a kanji.
+        for (stem, ext) in [("\u{e9}".repeat(123), ".docx"), ("\u{6f22}".repeat(82), ".docx"), ("a".repeat(251), "")] {
+            let original = child_uri("cloudreve://my/sync", &format!("{stem}{ext}"));
+            for (n, end) in [(1, format!("){ext}")), (12, format!(") 12{ext}"))] {
+                let name = uri_name(&conflict_copy_path(&original, n));
+                assert!((250..=255).contains(&name.len()), "{} bytes: {name}", name.len());
+                assert!(name.ends_with(&end), "{name}");
+                let (kept, _) = name.split_once(" (conflict 2").expect("the date is whole");
+                assert!(stem.starts_with(kept), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_extension_too_long_to_be_one_is_cut_like_the_rest() {
+        let original = child_uri("cloudreve://my/sync", &format!("v1.{}", "x".repeat(240)));
+        let name = uri_name(&conflict_copy_path(&original, 1));
+        assert_eq!(name.len(), 255);
+        assert!(name.starts_with("v1.xxx") && name.ends_with(')'), "{name}");
     }
 
     #[test]

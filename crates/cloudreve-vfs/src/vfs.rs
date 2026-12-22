@@ -3482,6 +3482,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_replaced_file_never_gets_a_name_too_long_for_the_server() {
+        // Four bytes a character, the most there are, and the longest
+        // extension kept.
+        let name = format!("{}.{}", "\u{1f389}".repeat(59), "x".repeat(16));
+        let aside = aside_name(&name);
+        assert!(aside.len() <= 255, "{} bytes: {aside}", aside.len());
+        assert!(aside.starts_with('\u{1f389}') && aside.contains(" (replaced ") && aside.ends_with(".xxxxxxxxxxxxxxxx"), "{aside}");
+    }
+
+    #[test]
     fn all_present_yields_no_runs() {
         assert_eq!(missing_runs(0, &[true, true, true]), vec![]);
     }
