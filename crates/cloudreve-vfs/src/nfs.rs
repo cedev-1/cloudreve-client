@@ -444,6 +444,14 @@ impl NfsServer {
     }
 }
 
+impl NfsServer {
+    /// Test-only: leaves the socket's file behind, as a crash does.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn leave_socket_file(&mut self) {
+        self.socket = None;
+    }
+}
+
 impl Drop for NfsServer {
     fn drop(&mut self) {
         if let Some(socket) = &self.socket {

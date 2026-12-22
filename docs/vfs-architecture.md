@@ -182,16 +182,17 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
 - `vfs_mode::attach`: clean a stale mount first, then require an empty folder
   (`.DS_Store` and the like aside: they stay, hidden under the mount),
   then (Linux) check `/dev/fuse` and `fusermount3`, then mount.
-- macOS: the server listens on `<cache>/nfs/cloudreve-<random>.sock` (folder
+- macOS: the server listens on `~/.cloudreve/nfs/cloudreve-<random>.sock` (folder
   mode 0700; under the user's temp folder when that path is too long). An NFS
   caller's uid is only a claim and `nfsstat -m -v` shows anyone the root
   handle, so a loopback port would let another account use the drive. If
   `mount_nfs` refuses the socket, the app falls back to `127.0.0.1` and logs a
   warning.
-- A marker `<cache>/mount.port` records the owner (macOS: the socket path, or
-  the port after a fallback or an older version; Linux: the pid). On macOS a
+- A marker `<cache>/mount.port` records the owner (macOS: the socket path
+  and the pid, or the port after a fallback or an older version; Linux: the pid). On macOS a
   dead mount is also recognized without it: by the socket's name, or by the
-  port `nfsstat` gives. `cleanup_stale_mount` only force-unmounts a mount whose
+  port `nfsstat` gives. A socket whose file is gone proves nothing: then the pid
+  decides, and without one the mount is left alone. `cleanup_stale_mount` only force-unmounts a mount whose
   owner is gone — never another running instance's. On Linux a mount that
   answers ENOTCONN is stale even without a marker; `/proc/mounts` escapes
   (`\040` for a space) are decoded; the unmount ladder ends with
