@@ -1,6 +1,6 @@
 use crate::drive::mounts::{DriveMode, Mount};
 use crate::drive::propagate;
-use crate::drive::utils::{is_partial_download, name_key, remote_path_to_local_relative_path};
+use crate::drive::utils::{crosses_symlink, is_partial_download, name_key, remote_path_to_local_relative_path};
 use crate::inventory::{MetadataEntry, FileMetadata};
 use crate::tasks::TaskPayload;
 use crate::utils::disk_space;
@@ -340,6 +340,12 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
             continue;
         }
         if propagate::is_busy(&busy, &local_path) {
+            continue;
+        }
+        // Behind a link, which the walk does not follow: not deleted here
+        // (it was synced by a version that did follow it, or the user moved
+        // the folder away and left a link), nor missing.
+        if !in_local && crosses_symlink(local_root, &local_path) {
             continue;
         }
         // The server's file is now spelled the other way: its row follows,
@@ -762,6 +768,10 @@ fn walk_dir_recursive(dir: &Path, device: Option<u64>, files: &mut Vec<PathBuf>)
     for entry in std::fs::read_dir(dir).context("Failed to read directory")? {
         let entry = entry?;
         let path = entry.path();
+        // Links are not followed: see `crosses_symlink`.
+        if entry.file_type()?.is_symlink() {
+            continue;
+        }
         if path.is_dir() {
             if device.is_some() && device_of(&path) != device {
                 tracing::debug!(target: "drive::sync", path = %path.display(), "Not scanning a volume mounted inside the sync folder");

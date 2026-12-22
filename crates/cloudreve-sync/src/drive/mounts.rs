@@ -1003,6 +1003,9 @@ impl Mount {
                 let sync_root = self.config.read().await.sync_path.clone();
                 let mut expanded = Vec::with_capacity(local_paths.len());
                 for path in local_paths {
+                    if crate::drive::utils::crosses_symlink(&sync_root, &path) {
+                        continue;
+                    }
                     if path.is_dir() {
                         // The root itself would mean walking the whole drive
                         // for any change in it: its children have events of

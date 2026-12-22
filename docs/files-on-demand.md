@@ -32,6 +32,10 @@ This follows the drive's **Delete and rename in the cloud too** switch, on by de
 - **Many files at once**: deleting 200 files or more at once, or more than half of the drive, looks like an accident. Nothing is deleted from your cloud and you get a notification; if it was intended, delete them on the web interface.
 - Nothing is deleted from your cloud while the drive is paused (deletions made meanwhile are sent when it resumes), nor when the sync folder itself is missing (an unplugged disk, a folder deleted or moved away): see below. Ignored files (system junk, your ignore patterns) never cause a deletion.
 
+### What is not synced
+
+Symbolic links inside the folder are not followed: neither a linked folder's content nor a linked file is sent to your cloud. If you replace a synced folder with a link to it, its copy in the cloud stays there and simply stops being updated.
+
 ### When the sync folder is missing
 
 If the folder of a "Download everything" drive is gone, or is suddenly another, empty folder (a disk that is not mounted), the drive stops and says so, with a **Retry** button. Nothing is deleted in your cloud and nothing is downloaded to the wrong disk. Plug the disk back in, or put the folder back: the drive starts again within five minutes, or right away with **Retry**. If the folder is gone for good, remove the drive and add it again.

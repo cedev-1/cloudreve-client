@@ -804,3 +804,49 @@ async fn a_new_file_is_sent_once_under_the_composed_name() {
 
     assert_eq!(app.cloud.writes(), vec![format!("upload {NFC}")]);
 }
+
+// --------------------------------------- links inside the sync folder
+
+/// A link back to the folder itself (an endless tree), one to a folder of
+/// the drive (everything twice), one to a file elsewhere: none is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn links_inside_the_folder_are_not_followed() {
+    use std::os::unix::fs::symlink;
+    let app = App::new().await;
+    app.write("docs/real.txt", b"real");
+    let secret = app.root.path().join("elsewhere.txt");
+    std::fs::write(&secret, b"not for the cloud").unwrap();
+    symlink(app.dir(), app.dir().join("loop")).unwrap();
+    symlink(app.dir().join("docs"), app.dir().join("docs-again")).unwrap();
+    symlink(&secret, app.dir().join("linked.txt")).unwrap();
+
+    let id = app.add_mirror().await;
+    // And one made while the drive runs.
+    symlink(app.dir().join("docs"), app.dir().join("live")).unwrap();
+    watcher_settles().await;
+    app.idle(&id).await;
+
+    assert_eq!(app.cloud.names(), vec!["docs/real.txt"]);
+}
+
+/// Files synced through a link by an earlier version: no longer followed is
+/// not deleted. And what changes there on the server is not written through
+/// the link.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_synced_folder_replaced_by_a_link_keeps_its_cloud_copy() {
+    let (mut app, id) = synced().await;
+    app.manager.shutdown().await;
+    let moved = app.root.path().join("docs-moved");
+    std::fs::rename(app.dir().join("docs"), &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, app.dir().join("docs")).unwrap();
+    app.cloud.put("docs/c.txt", b"changed on the web");
+    app.cloud.put("docs/d.txt", b"new on the web");
+
+    app.relaunch().await;
+    app.sync(&id).await;
+
+    assert_eq!(app.cloud.names(), vec!["a.txt", "b.txt", "docs/c.txt", "docs/d.txt"]);
+    assert_eq!(app.cloud.writes(), Vec::<String>::new());
+    assert_eq!(std::fs::read(moved.join("c.txt")).unwrap(), b"docs/c.txt");
+    assert!(!moved.join("d.txt").exists());
+}

@@ -3,7 +3,7 @@ use std::{path::PathBuf, str::FromStr, sync::Arc, time::SystemTime};
 use crate::events::SummaryNotifier;
 use crate::utils::toast::send_conflict_toast;
 use crate::{
-    drive::utils::local_path_to_cr_uri,
+    drive::utils::{crosses_symlink, local_path_to_cr_uri},
     inventory::{local_mtime_secs, ConflictState, FileMetadata, InventoryDb, MetadataEntry, NEVER_SYNCED_ETAG},
     tasks::queue::QueuedTask,
     uploader::{ProgressCallback, ProgressUpdate, UploadParams, Uploader, UploaderConfig},
@@ -138,6 +138,11 @@ impl<'a> UploadTask<'a> {
 
         if !local_info.exists {
             info!(target: "tasks::upload", task_id = %self.task.task_id, path = %self.task.payload.local_path_display(), "Local file does not exist, skipping");
+            return Ok(());
+        }
+
+        if crosses_symlink(&self.sync_path, &self.task.payload.local_path) {
+            info!(target: "tasks::upload", task_id = %self.task.task_id, path = %self.task.payload.local_path_display(), "Skipping upload: behind a symbolic link");
             return Ok(());
         }
 

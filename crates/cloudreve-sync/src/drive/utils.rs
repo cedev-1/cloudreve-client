@@ -55,6 +55,19 @@ pub fn safe_relative_path(remote_rel: &str) -> Option<PathBuf> {
     if out.as_os_str().is_empty() { None } else { Some(out) }
 }
 
+/// Whether `path` is, or goes through, a symbolic link below `root`. Links
+/// inside a sync folder are not followed: one can point back up (an endless
+/// tree), at a folder already synced (everything twice), or at files that
+/// have no business in the cloud.
+pub fn crosses_symlink(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else { return false };
+    let mut at = root.to_path_buf();
+    rel.iter().any(|part| {
+        at.push(part);
+        std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink())
+    })
+}
+
 /// What tells two paths (relative to the sync folder) apart. On macOS an
 /// accented letter can be one character (NFC) or a letter plus an accent
 /// (NFD), and a folder has one file for both; the server, comparing bytes,

@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    drive::utils::{is_inside, local_path_to_cr_uri},
+    drive::utils::{crosses_symlink, is_inside, local_path_to_cr_uri},
     events::SummaryNotifier,
     inventory::{local_mtime_secs, ConflictState, FileMetadata, InventoryDb, MetadataEntry},
     tasks::queue::QueuedTask,
@@ -215,6 +215,12 @@ impl<'a> DownloadTask<'a> {
         // passes through, whatever queued it.
         if !is_inside(&self.sync_path, &local_path) {
             anyhow::bail!("refusing to download outside the sync folder: {}", local_path.display());
+        }
+
+        // Nor through a link, wherever it leads.
+        if crosses_symlink(&self.sync_path, &local_path) {
+            info!(target: "tasks::download", task_id = %self.task.task_id, path = %local_path.display(), "Skipping download: a symbolic link is in the way");
+            return Ok(());
         }
 
         // Compute remote URI
