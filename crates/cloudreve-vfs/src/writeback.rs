@@ -220,6 +220,15 @@ pub enum Durable {
     Dir(PathBuf),
 }
 
+/// A draft written since its content was last flushed, as [`flush_draft`]
+/// takes it.
+pub(crate) struct Unflushed {
+    data: PathBuf,
+    /// `Entry::write_seq` at that moment.
+    pub(crate) seq: u64,
+    syncer: Syncer,
+}
+
 /// Flushes one [`Durable`] to the disk. Injectable so a test can see which
 /// transitions ask for it (`DraftStore::open_with_syncer`).
 pub type Syncer = Arc<dyn Fn(&Durable) -> std::io::Result<()> + Send + Sync>;
@@ -530,6 +539,7 @@ impl DraftStore {
                 return Err(err);
             }
         }
+        entry.uploaded = None;
         entry.last_write = std::time::Instant::now();
         Ok(())
     }
@@ -583,12 +593,31 @@ impl DraftStore {
     ///   demoting a draft found `Uploading` after a crash (Task 6).
     /// - `Uploading -> `(removed)`: `WriteBackQueue::process` on success —
     ///   the draft is deleted outright, not moved to a fourth state.
+    ///
+    /// Leaving `Editing` flushes the content if it was not. Between `Editing`
+    /// and `Pending` nothing else needs the disk: `open` takes one for the
+    /// other.
     pub fn set_state(&mut self, remote_path: &str, s: DraftState) -> Result<()> {
+        let flush_content = s != DraftState::Editing;
+        self.change_state(remote_path, s, flush_content)
+    }
+
+    /// `Editing -> Pending` for a frontend that has the content flushed when
+    /// its client asks for it (`Vfs::close_unflushed`). The queue does it
+    /// otherwise, at the end of the debounce.
+    pub(crate) fn queue_unflushed(&mut self, remote_path: &str) -> Result<()> {
+        self.change_state(remote_path, DraftState::Pending, false)
+    }
+
+    fn change_state(&mut self, remote_path: &str, s: DraftState, flush_content: bool) -> Result<()> {
         let hash = hash16(remote_path);
         let entry = self
             .entries
             .get_mut(&hash)
             .ok_or_else(|| anyhow::anyhow!("no draft open for {remote_path}"))?;
+        // `attempted` and `uploaded` are what a restart must know about.
+        let mut record =
+            s == DraftState::Uploading || entry.state == DraftState::Uploading || entry.uploaded.is_some();
         // Mutated in memory BEFORE the fallible persist below, deliberately:
         // a caller relying on this method to reflect a state change it has
         // already otherwise committed to (e.g. `Vfs::open`'s reopen-cancel,
@@ -608,10 +637,59 @@ impl DraftStore {
         // The bytes first: a state that reaches the disk must never
         // describe content that did not (closing the file is the moment
         // its content is final, see `write_meta`).
-        flush(&self.syncer, Durable::File(self.root.join(&hash).join("data")))?;
-        entry.unsynced = false;
-        write_meta(&self.root, &hash, entry, Some(&self.syncer))?;
+        let flushing = flush_content && entry.unsynced;
+        if flushing {
+            flush(&self.syncer, Durable::File(self.root.join(&hash).join("data")))?;
+            entry.unsynced = false;
+            record = true;
+        }
+        if record {
+            if let Err(err) = write_meta(&self.root, &hash, entry, Some(&self.syncer)) {
+                entry.unsynced |= flushing;
+                return Err(err);
+            }
+        }
         Ok(())
+    }
+
+    /// Makes what was written survive a power cut, whatever the draft's
+    /// state, and leaves that state alone. Nothing to do for a path without
+    /// a draft, or one already flushed.
+    pub fn flush(&mut self, remote_path: &str) -> Result<()> {
+        let Some(Unflushed { data, seq, .. }) = self.unflushed(remote_path) else { return Ok(()) };
+        flush(&self.syncer, Durable::File(data))?;
+        self.flushed(remote_path, seq)
+    }
+
+    /// The drafts `flush` has something to do for.
+    pub fn unsynced(&self) -> Vec<String> {
+        self.entries.values().filter(|e| e.unsynced).map(|e| e.remote_path.clone()).collect()
+    }
+
+    /// What [`flush_draft`] needs to flush the draft without holding the
+    /// store; `None` when there is nothing to flush.
+    pub(crate) fn unflushed(&self, remote_path: &str) -> Option<Unflushed> {
+        let hash = hash16(remote_path);
+        let entry = self.entries.get(&hash).filter(|e| e.unsynced)?;
+        Some(Unflushed { data: self.data_path_for_hash(&hash), seq: entry.write_seq, syncer: self.syncer.clone() })
+    }
+
+    /// Records that the content numbered `seq` is on the disk. Written since,
+    /// the draft still has bytes that may not be: it stays `unsynced`.
+    fn flushed(&mut self, remote_path: &str, seq: u64) -> Result<()> {
+        let hash = hash16(remote_path);
+        let Some(entry) = self.entries.get_mut(&hash).filter(|e| e.unsynced && e.write_seq == seq) else {
+            return Ok(());
+        };
+        entry.unsynced = false;
+        let recorded = write_meta(&self.root, &hash, entry, Some(&self.syncer));
+        entry.unsynced = recorded.is_err();
+        recorded
+    }
+
+    /// Test-only: replaces what flushes to the disk, to count or fail it.
+    pub fn set_syncer_for_tests(&mut self, syncer: Syncer) {
+        self.syncer = syncer;
     }
 
     /// Test-only: makes the very next `set_state` call fail as if its disk
@@ -1439,6 +1517,15 @@ impl WriteBackQueue {
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
                     _ = now.notified() => {}
+                }
+            }
+            // Its turn may be long to come behind other uploads: what was
+            // closed without a flush (`Vfs::close_unflushed`) must not wait
+            // for it.
+            let unflushed = this.drafts.lock().await.unflushed(&path);
+            if let Some(unflushed) = unflushed {
+                if let Err(err) = flush_draft(&this.drafts, &path, unflushed).await {
+                    tracing::warn!(remote_path = %path, err = %format!("{err:#}"), "writeback: failed to flush a draft to the disk");
                 }
             }
             this.run(path, id).await;
@@ -2426,10 +2513,10 @@ fn hash16(remote_path: &str) -> String {
 
 /// Persists `entry` as its `draft.json`. With a `syncer`, a crash cannot
 /// take it back: the new content is flushed before the rename, and the
-/// rename after it. Every state transition passes one; `write` and
-/// `truncate` do not — an editor's every write would cost an fsync, and
+/// rename after it. Whatever a restart must not forget passes one; `write`
+/// and `truncate` do not — an editor's every write would cost an fsync, and
 /// the content they record is flushed when the file is closed
-/// (`set_state` to `Pending`).
+/// (`set_state` to `Pending`), or when asked to (`flush_draft`).
 fn write_meta(root: &Path, hash: &str, entry: &Entry, syncer: Option<&Syncer>) -> Result<()> {
     let meta = DraftMeta {
         format: CANONICAL_PATHS,
@@ -2468,6 +2555,28 @@ fn write_meta(root: &Path, hash: &str, entry: &Entry, syncer: Option<&Syncer>) -
 
 fn flush(syncer: &Syncer, target: Durable) -> Result<()> {
     syncer(&target).with_context(|| format!("failed to flush {target:?} to disk"))
+}
+
+/// [`DraftStore::flush`] without holding the store meanwhile: a big file takes
+/// a while, and every other file of the drive needs it. `unflushed` was just
+/// taken from it. `false`: no draft is at `remote_path` any more, it was
+/// uploaded, deleted or renamed meanwhile.
+pub(crate) async fn flush_draft(
+    drafts: &TokioMutex<DraftStore>,
+    remote_path: &str,
+    unflushed: Unflushed,
+) -> Result<bool> {
+    let Unflushed { data, seq, syncer } = unflushed;
+    let flushed = tokio::task::spawn_blocking(move || flush(&syncer, Durable::File(data)))
+        .await
+        .context("the flush task panicked")?;
+    let mut drafts = drafts.lock().await;
+    if drafts.state(remote_path).is_none() {
+        return Ok(false);
+    }
+    flushed?;
+    drafts.flushed(remote_path, seq)?;
+    Ok(true)
 }
 
 /// Moves `from` into `to` by renaming; if that fails (e.g. `from` sits on a
@@ -2993,6 +3102,66 @@ mod tests {
         // On disk: the state reloaded is the one flushed.
         drop(s);
         assert_eq!(DraftStore::open(dir.path()).unwrap().state(REPORT), Some(DraftState::Pending));
+    }
+
+    /// Every WRITE of the NFS mount opens and closes the file.
+    #[test]
+    fn a_file_reopened_and_requeued_for_each_write_is_flushed_once() {
+        let dir = TempDir::new().unwrap();
+        let (mut s, log) = recording_store(dir.path());
+        s.begin(REPORT, "", DraftInit::Empty).unwrap();
+        taken(&log);
+        for i in 0..100u64 {
+            s.set_state(REPORT, DraftState::Editing).unwrap();
+            s.write(REPORT, i * 4096, &[7u8; 4096]).unwrap();
+            s.queue_unflushed(REPORT).unwrap();
+        }
+        assert_eq!(taken(&log), vec![]);
+        s.flush(REPORT).unwrap();
+        let entry = dir.path().join(hash16(REPORT));
+        assert_eq!(
+            taken(&log),
+            vec![Durable::File(entry.join("data")), Durable::File(entry.join("draft.json.tmp")), Durable::Dir(entry)]
+        );
+        s.flush(REPORT).unwrap();
+        assert_eq!(taken(&log), vec![], "nothing new to flush");
+        assert_eq!(s.state(REPORT), Some(DraftState::Pending), "a flush is no change of state");
+        drop(s);
+        assert!(!incomplete_after(dir.path(), true));
+    }
+
+    /// The flush ran without the store: what was written after it began may
+    /// not be on the disk.
+    #[tokio::test]
+    async fn a_write_during_a_flush_leaves_the_draft_doubtful() {
+        let dir = TempDir::new().unwrap();
+        let mut s = DraftStore::open(dir.path()).unwrap();
+        s.begin(REPORT, "e1", DraftInit::Empty).unwrap();
+        s.write(REPORT, 0, b"first").unwrap();
+        let unflushed = s.unflushed(REPORT).unwrap();
+        s.write(REPORT, 5, b" second").unwrap();
+        let store = TokioMutex::new(s);
+        assert!(flush_draft(&store, REPORT, unflushed).await.unwrap());
+        assert!(store.lock().await.unflushed(REPORT).is_some());
+        drop(store);
+        assert!(incomplete_after(dir.path(), true));
+    }
+
+    #[test]
+    fn a_flush_that_fails_is_reported_and_tried_again() {
+        let dir = TempDir::new().unwrap();
+        let mut s = DraftStore::open(dir.path()).unwrap();
+        s.begin(REPORT, "e1", DraftInit::Empty).unwrap();
+        s.write(REPORT, 0, b"totals").unwrap();
+        s.set_syncer_for_tests(Arc::new(|_: &Durable| -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        }));
+        s.flush(REPORT).expect_err("the disk refused");
+        s.set_syncer_for_tests(fsync_syncer());
+        assert_eq!(s.unsynced(), vec![REPORT.to_string()]);
+        s.flush(REPORT).unwrap();
+        drop(s);
+        assert!(!incomplete_after(dir.path(), true));
     }
 
     #[test]

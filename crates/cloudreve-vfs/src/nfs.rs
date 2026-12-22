@@ -176,7 +176,7 @@ pub struct VfsNfs {
     /// [`READ_JUKEBOX_AFTER`] in production; see [`VfsNfs::with_read_jukebox_after`].
     read_jukebox_after: Duration,
     /// READs in progress, and those answered with JUKEBOX waiting for the
-    /// client's resend (`crate::pending`, as for all four below).
+    /// client's resend (`crate::pending`, as for all five below).
     reads: Pending<ReadKey, ReadDone>,
     /// WRITEs and resizes.
     changes: Changes,
@@ -186,6 +186,9 @@ pub struct VfsNfs {
     listings: Pending<u64, Listing>,
     /// GETATTRs.
     attrs: Pending<u64, Option<NodeAttr>>,
+    /// Flushes to the disk, by file and content: one under way answers only
+    /// for what was written before it began (see `flush_to_disk`).
+    flushes: Pending<(u64, u64), ()>,
     deleted_open: Arc<DeletedOpenFiles>,
     /// Recent exclusive CREATEs: (parent fileid, name) -> (verifier, fileid),
     /// so a resent one is recognized — see `create_exclusive`.
@@ -213,6 +216,7 @@ impl VfsNfs {
             lookups: Pending::default(),
             listings: Pending::default(),
             attrs: Pending::default(),
+            flushes: Pending::default(),
             exclusive_creates: Mutex::new(HashMap::new()),
         }
     }
@@ -295,6 +299,33 @@ impl VfsNfs {
         self.changes.remove(&change, &running);
         self.forget_content_of(node);
         result
+    }
+
+    /// Puts what was written to `node` on the disk, within `budget`, or
+    /// answers JUKEBOX and leaves it running for the client's resend. What
+    /// COMMIT promises, and a WRITE the client wants stable.
+    async fn flush_to_disk(&self, node: NodeId, budget: Duration) -> Result<(), nfsstat3> {
+        let started = Instant::now();
+        let content = match tokio::time::timeout(budget, self.vfs.unflushed(node)).await {
+            Ok(Some(content)) => content,
+            Ok(None) => return Ok(()),
+            Err(_) => return Err(nfsstat3::NFS3ERR_JUKEBOX),
+        };
+        let vfs = self.vfs.clone();
+        let key = (node.0, content);
+        let (running, _joined) =
+            self.flushes.join_or_start(key, async move { vfs.sync_node(node).await.map_err(|e| to_errno(&e)) });
+        let Some(result) = running.wait(budget.saturating_sub(started.elapsed())).await else {
+            return Err(nfsstat3::NFS3ERR_JUKEBOX);
+        };
+        self.flushes.remove(&key, &running);
+        result
+    }
+
+    /// What is left of an RPC's time after a change applied since `started`:
+    /// a little at least, or a slow change would never get its flush.
+    fn flush_budget(&self, started: Instant) -> Duration {
+        self.read_jukebox_after.saturating_sub(started.elapsed()).max(self.getattr_budget())
     }
 
     fn forget_content_of(&self, node: u64) {
@@ -714,14 +745,17 @@ impl NfsFileSystem for VfsNfs {
         // call succeed (matching D7's fixed attrs) without silently
         // pretending to honor a value it can't keep.
         if let Nfs3Option::Some(size) = setattr.size {
+            let started = Instant::now();
             let vfs = self.vfs.clone();
             self.apply(Change::Resize { node: node.0, size }, Arc::default(), async move {
                 let handle = vfs.open(node).await.map_err(|e| to_errno(&e))?;
                 let result = vfs.truncate(handle, size).await;
-                crate::frontend_util::close_logged(&vfs, handle).await;
+                close_unflushed(&vfs, handle).await;
                 result.map(|_| ()).map_err(|e| to_errno(&e))
             })
             .await?;
+            // RFC 1813, 4.8: a SETATTR is on stable storage once answered.
+            self.flush_to_disk(node, self.flush_budget(started)).await?;
         }
         let attr = self
             .vfs
@@ -737,9 +771,10 @@ impl NfsFileSystem for VfsNfs {
         id: &FileHandleU64,
         offset: u64,
         data: &[u8],
-        _stable: stable_how,
+        stable: stable_how,
     ) -> Result<(fattr3, stable_how), nfsstat3> {
         self.count(|c| &c.write);
+        let started = Instant::now();
         if id.as_u64() == NEVER_INDEX_FILEID {
             return Err(nfsstat3::NFS3ERR_ACCES);
         }
@@ -750,20 +785,27 @@ impl NfsFileSystem for VfsNfs {
         self.apply(change, bytes.clone(), async move {
             let handle = vfs.open(node).await.map_err(|e| to_errno(&e))?;
             let result = vfs.write(handle, offset, &bytes).await;
-            crate::frontend_util::close_logged(&vfs, handle).await;
+            close_unflushed(&vfs, handle).await;
             result.map(|_| ()).map_err(|e| to_errno(&e))
         })
         .await?;
+        // `Vfs::write` leaves the bytes in the page cache: safe from a crash
+        // of the app, not of the machine, and that is what UNSTABLE says. The
+        // client keeps them until its COMMIT succeeds (RFC 1813, 3.3.7). A
+        // flush per WRITE instead cost a copy most of its time.
+        let committed = if matches!(stable, stable_how::UNSTABLE) {
+            stable_how::UNSTABLE
+        } else {
+            self.flush_to_disk(node, self.flush_budget(started)).await?;
+            stable_how::FILE_SYNC
+        };
         let attr = self
             .vfs
             .getattr(node)
             .await
             .map_err(|e| to_errno(&e))?
             .ok_or_else(|| to_nfsstat3(FrontendErrno::NotFound))?;
-        // `Vfs::write` lands synchronously in the local draft store before
-        // this returns — FILE_SYNC is an honest description of that, not an
-        // aspirational one, regardless of what the client requested.
-        Ok((to_fattr3(&to_frontend_attr(node.0, &attr)), stable_how::FILE_SYNC))
+        Ok((to_fattr3(&to_frontend_attr(node.0, &attr)), committed))
     }
 
     async fn create(
@@ -782,7 +824,8 @@ impl NfsFileSystem for VfsNfs {
         // fixes every entry's reported mode regardless.
         let (node, handle) = self.vfs.create(parent, &name).await.map_err(|e| to_errno(&e))?;
         self.forget_names();
-        crate::frontend_util::close_logged(&self.vfs, handle).await;
+        // The new draft is on the disk already (`DraftStore::begin`).
+        close_unflushed(&self.vfs, handle).await;
         let attr = self
             .vfs
             .getattr(node)
@@ -813,7 +856,7 @@ impl NfsFileSystem for VfsNfs {
         match self.vfs.create(parent, &name).await {
             Ok((node, handle)) => {
                 self.forget_names();
-                crate::frontend_util::close_logged(&self.vfs, handle).await;
+                close_unflushed(&self.vfs, handle).await;
                 let mut recent = self.exclusive_creates.lock().unwrap();
                 if recent.len() >= 1024 {
                     recent.clear();
@@ -907,11 +950,20 @@ impl NfsFileSystem for VfsNfs {
         Err(nfsstat3::NFS3ERR_NOTSUPP)
     }
 
-    async fn commit(&self, _id: &FileHandleU64, _offset: u64, _count: u32) -> Result<(), nfsstat3> {
-        // Every write already lands synchronously in the draft store before
-        // `write` returns (see its own doc) — there is nothing left here to
-        // flush.
-        Ok(())
+    /// Flushes the whole file, whatever the range: a draft is one file on the
+    /// disk. The verifier the server sends along is its handle generation,
+    /// random per server: a client whose bytes a restart may have lost sees it
+    /// change, and sends them again.
+    async fn commit(&self, id: &FileHandleU64, _offset: u64, _count: u32) -> Result<(), nfsstat3> {
+        self.flush_to_disk(NodeId(id.as_u64()), self.read_jukebox_after).await
+    }
+}
+
+/// [`Vfs::close_unflushed`], a failure of which is only logged: it can only be
+/// about the handle, never about what was written.
+async fn close_unflushed(vfs: &Vfs, handle: crate::vfs::FileHandle) {
+    if let Err(err) = vfs.close_unflushed(handle).await {
+        tracing::warn!(drive = %vfs.drive_label(), err = %format!("{err:#}"), "vfs: closing a handle failed");
     }
 }
 

@@ -118,6 +118,14 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
   draft that cannot be read back is moved to `drafts/quarantine/`, never
   deleted. One that was being written when the machine lost power may lack
   bytes: it goes up as a conflicted copy, never over the cloud version.
+- What was written is flushed to the disk (plain `fsync`) when the last handle
+  closes, on `fsync`, at the end of the debounce and at shutdown, and
+  `draft.json` then says so (`unsynced`): only a draft written since is
+  doubtful after a power cut. The NFS mount, which opens and closes the file
+  for every WRITE, answers `UNSTABLE` instead and flushes on COMMIT (or before
+  answering a WRITE that asks to be stable, or a resize). A failed flush is an
+  error for the app. The write verifier is the random handle generation, so it
+  changes with every server.
 - A file kept open is uploaded once left alone for `IDLE_FLUSH` (30 s); its
   draft then stays until the last handle closes, so the app goes on reading
   and writing it, and later writes are uploaded in turn.

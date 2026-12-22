@@ -336,6 +336,11 @@ impl VfsTree {
         Ok(self.inner.read().await.attrs.get(&node).cloned())
     }
 
+    /// The path the tree knows `node` by, without asking the server anything.
+    pub(crate) async fn path_of(&self, node: NodeId) -> Option<String> {
+        self.inner.read().await.attrs.get(&node).map(|attr| attr.remote_path.clone())
+    }
+
     /// Re-lists `node` first if it is a directory that was listed before
     /// and whose listing is no longer fresh (invalidated, or past
     /// [`LISTING_TTL`]), so the attributes a frontend reports for it carry

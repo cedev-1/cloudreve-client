@@ -29,7 +29,7 @@ use crate::deleted_open::is_deleted_open_name;
 use crate::junk::{self, JunkKind};
 use crate::nudge::{Nudger, Perform, NUDGE_DEBOUNCE};
 use crate::tree::{NodeAttr, NodeId, VfsTree};
-use crate::writeback::{DraftInit, DraftState, DraftStore, Durable, WriteBackQueue};
+use crate::writeback::{flush_draft, DraftInit, DraftState, DraftStore, Syncer, Unflushed, WriteBackQueue};
 
 /// How many blocks past the end of a satisfied read are proactively
 /// fetched in the background. Sized for smooth sequential access (video
@@ -1309,8 +1309,10 @@ impl Vfs {
         let of = self.open_file(h).await;
         let read = self.read(h, offset, len).await;
         // Best-effort close: a failed read still releases the cache retain
-        // this open took.
-        crate::frontend_util::close_logged(self, h).await;
+        // this open took. It wrote nothing: nothing to flush for it.
+        if let Err(err) = self.close_unflushed(h).await {
+            tracing::warn!(drive = %self.drive_label(), err = %format!("{err:#}"), "vfs: closing a handle failed");
+        }
         let (of, data) = (of?, read?);
         if from_draft || of.opened_on_draft {
             return Ok((data, attr.size));
@@ -1478,7 +1480,24 @@ impl Vfs {
     /// not yet queued), it is parked `Pending` and the write-back queue's
     /// debounce timer is armed for it (Task 8) — a reopen of the same path
     /// within the window cancels it again (see `open`).
+    ///
+    /// What was written is flushed to the disk, even when an upload is
+    /// already queued or running for the draft: closed, the file is complete,
+    /// and must not be taken for a half-written one after a power cut
+    /// (`Entry::incomplete`).
     pub async fn close(&self, h: FileHandle) -> Result<()> {
+        self.close_handle(h, true).await
+    }
+
+    /// [`close`](Self::close) without the flush, for the NFS frontend: it
+    /// opens and closes a handle per request, so this is no sign of the file
+    /// being complete, and a flush each time made a copy crawl. The client
+    /// asks for one when it matters (COMMIT, see [`sync_node`](Self::sync_node)).
+    pub(crate) async fn close_unflushed(&self, h: FileHandle) -> Result<()> {
+        self.close_handle(h, false).await
+    }
+
+    async fn close_handle(&self, h: FileHandle, flush: bool) -> Result<()> {
         let of = self
             .open_files
             .write()
@@ -1509,10 +1528,17 @@ impl Vfs {
             // `set_state` flips the state in memory even when persisting it
             // fails (disk full): arm regardless, or the draft would sit
             // `Editing` with no handle left to ever queue it.
-            let persisted = drafts.set_state(&of.key.remote_path, DraftState::Pending);
+            let persisted = if flush {
+                drafts.set_state(&of.key.remote_path, DraftState::Pending)
+            } else {
+                drafts.queue_unflushed(&of.key.remote_path)
+            };
             drop(drafts);
             self.write_queue.arm(of.key.remote_path.clone());
             persisted.with_context(|| format!("close: failed to persist the queued state of {}", of.key.remote_path))?;
+        } else if flush {
+            // Written while its upload was queued or running.
+            drafts.flush(&of.key.remote_path).with_context(|| format!("close: failed to flush {}", of.key.remote_path))?;
         }
         Ok(())
     }
@@ -1538,17 +1564,38 @@ impl Vfs {
     /// afterwards, only the server side is cut.
     pub fn shutdown(&self) {
         self.write_queue.shutdown();
-        // Files still open: flush what was written, or the computer turned
-        // off right after would leave the next launch doubting it
-        // (`Entry::incomplete`). Best-effort, this cannot wait for the lock.
-        if let Ok(mut drafts) = self.drafts.try_lock() {
-            for path in drafts.editing() {
-                if let Err(err) = drafts.set_state(&path, DraftState::Pending) {
-                    tracing::warn!(remote_path = %path, err = %format!("{err:#}"), "vfs: failed to flush an open draft at shutdown");
+        self.flush_all_drafts();
+        self.stop_nudging_now();
+    }
+
+    /// Flushes what was written, whatever became of its upload, or the
+    /// computer turned off right after would leave the next launch doubting it
+    /// (`Entry::incomplete`). Best-effort: this cannot await the lock, only
+    /// give whoever holds it (never for longer than one disk operation) a
+    /// moment.
+    fn flush_all_drafts(&self) {
+        const PATIENCE: Duration = Duration::from_millis(500);
+        let started = std::time::Instant::now();
+        let mut drafts = loop {
+            match self.drafts.try_lock() {
+                Ok(drafts) => break drafts,
+                Err(_) if started.elapsed() < PATIENCE => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => {
+                    tracing::warn!(drive = %self.drive_label(), "vfs: drafts are busy, not flushed at shutdown");
+                    return;
                 }
             }
+        };
+        for path in drafts.editing() {
+            if let Err(err) = drafts.set_state(&path, DraftState::Pending) {
+                tracing::warn!(remote_path = %path, err = %format!("{err:#}"), "vfs: failed to flush an open draft at shutdown");
+            }
         }
-        self.stop_nudging_now();
+        for path in drafts.unsynced() {
+            if let Err(err) = drafts.flush(&path) {
+                tracing::warn!(remote_path = %path, err = %format!("{err:#}"), "vfs: failed to flush a draft at shutdown");
+            }
+        }
     }
 
     /// Re-arms every draft still `Pending` for immediate upload, bypassing
@@ -2527,12 +2574,57 @@ impl Vfs {
         Ok(())
     }
 
-    /// `fsync(2)`: what was written through `h` survives a power cut once
-    /// this returns. A file without local changes has nothing to flush.
+    /// `fsync(2)`: what was written through `h` is on the disk once this
+    /// returns. A plain fsync, not macOS's `F_FULLFSYNC` (see
+    /// `writeback::fsync_syncer`): it survives a crash of the app or of the
+    /// OS, and a power cut as far as the drive's own cache does. A file
+    /// without local changes, or not written since the last one, has nothing
+    /// to flush.
     pub async fn sync(&self, h: FileHandle) -> Result<()> {
         let of = self.open_file(h).await?;
-        let Some(data) = self.drafts.lock().await.data_path(&of.key.remote_path) else { return Ok(()) };
-        tokio::task::spawn_blocking(move || sync_draft(&data)).await.context("fsync task panicked")?
+        // The path cannot change: no rename goes through with a handle open.
+        let unflushed = self.drafts.lock().await.unflushed(&of.key.remote_path);
+        if let Some(unflushed) = unflushed {
+            flush_draft(&self.drafts, &of.key.remote_path, unflushed).await?;
+        }
+        Ok(())
+    }
+
+    /// [`sync`](Self::sync) for a frontend without open handles (NFS).
+    pub(crate) async fn sync_node(&self, node: NodeId) -> Result<()> {
+        while let Some((path, unflushed)) = self.unflushed_draft(node).await {
+            if flush_draft(&self.drafts, &path, unflushed).await? {
+                break;
+            }
+            // Renamed meanwhile: under its new name.
+        }
+        Ok(())
+    }
+
+    /// Which content of `node` is not flushed yet, `None` if all of it is: a
+    /// number no other content of the drive ever has (`DraftStore::write_seq`).
+    pub(crate) async fn unflushed(&self, node: NodeId) -> Option<u64> {
+        self.unflushed_draft(node).await.map(|(_, unflushed)| unflushed.seq)
+    }
+
+    async fn unflushed_draft(&self, node: NodeId) -> Option<(String, Unflushed)> {
+        loop {
+            let path = self.tree.path_of(node).await?;
+            // A rename moves the draft, then the node, under this lock: in
+            // between, the draft would seem to be gone.
+            let _open_guard = self.open_lock_for(&path).lock_owned().await;
+            if self.tree.path_of(node).await.as_deref() != Some(path.as_str()) {
+                continue;
+            }
+            let unflushed = self.drafts.lock().await.unflushed(&path)?;
+            return Some((path, unflushed));
+        }
+    }
+
+    /// Test-only: replaces what flushes drafts to the disk, to count or fail
+    /// it. Same reasoning as `set_debounce_for_tests`.
+    pub async fn set_draft_syncer_for_tests(&self, syncer: Syncer) {
+        self.drafts.lock().await.set_syncer_for_tests(syncer);
     }
 
     /// The drafts of files deleted while open (`crate::deleted_open`).
@@ -3356,25 +3448,6 @@ fn prune_unheld(locks: &mut HashMap<String, Arc<Mutex<()>>>) {
     if locks.len() >= LOCK_MAP_PRUNE_AT {
         locks.retain(|_, lock| Arc::strong_count(lock) > 1);
     }
-}
-
-/// Flushes the draft whose content is at `data`, with the `draft.json` that
-/// makes it recoverable. Outside the drafts lock (a big file takes a
-/// while), so the draft may be uploaded and removed, or renamed, meanwhile:
-/// then the server has it, or its own transition flushed it.
-fn sync_draft(data: &Path) -> Result<()> {
-    let sync = crate::writeback::fsync_syncer();
-    let mut targets = vec![Durable::File(data.to_path_buf()), Durable::File(data.with_file_name("draft.json"))];
-    targets.extend(data.parent().map(|dir| Durable::Dir(dir.to_path_buf())));
-    for target in targets {
-        match sync(&target) {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                return Err(err).with_context(|| format!("failed to flush {target:?}"));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 /// Wall-clock seconds since the epoch, for a local-only junk file's mtime.

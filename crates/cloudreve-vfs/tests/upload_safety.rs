@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cloudreve_vfs::vfs::{CreatePauseHook, Vfs, VfsEvent, DEFAULT_CACHE_MAX_BYTES};
+use cloudreve_vfs::writeback::DraftState;
 use common::{remote_file, uri_of, VfsTestEnv};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -304,6 +305,11 @@ async fn edit_cut_by_a_power_loss(env: &VfsTestEnv, name: &str, content: &[u8]) 
         vfs.truncate(h, 0).await.unwrap();
         vfs.write(h, 0, content).await.unwrap();
     }
+    lose_power(env);
+}
+
+/// Makes what the last session left look like it was written before a reboot.
+fn lose_power(env: &VfsTestEnv) {
     for draft in std::fs::read_dir(env.cache_dir().join("drafts")).unwrap() {
         let path = draft.unwrap().path().join("draft.json");
         let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -327,6 +333,41 @@ async fn an_edit_cut_by_a_power_loss_is_uploaded_next_to_the_cloud_version() {
     };
     assert_eq!(env.uploaded_content(&common::name_of(&conflict_copy)).as_deref(), Some(&b"the go"[..]));
     assert_eq!(env.remote_entry(&uri_of("budget.txt")), Some((16, "e1".to_string())));
+}
+
+/// Saved while an earlier version of it was going up, then the computer is
+/// turned off: closing the file, or quitting with it open, is enough for the
+/// save to be complete. It must replace the cloud version, not end up next to
+/// it as a doubtful copy.
+#[tokio::test]
+async fn a_save_made_during_its_upload_is_complete_after_a_power_loss() {
+    for closed in [true, false] {
+        let env = VfsTestEnv::new().await;
+        env.expect_uploads().await;
+        env.add_remote_file("budget.txt", b"last year".to_vec(), "e1").await;
+        {
+            let (vfs, _rx) = open_vfs(&env);
+            let node = vfs.lookup(vfs.tree().root(), "budget.txt").await.unwrap().unwrap().0;
+            let h = vfs.open(node).await.unwrap();
+            vfs.truncate(h, 0).await.unwrap();
+            // As an upload under way leaves it (none runs: the server must
+            // not change under this test).
+            vfs.set_draft_state_for_tests(&uri_of("budget.txt"), DraftState::Uploading).await.unwrap();
+            vfs.write(h, 0, b"this year").await.unwrap();
+            if closed {
+                vfs.close(h).await.unwrap();
+            } else {
+                vfs.shutdown();
+            }
+        }
+        lose_power(&env);
+
+        let (_vfs, mut rx) = open_vfs(&env);
+        let end = outcome(&mut rx).await;
+        assert!(matches!(end, VfsEvent::UploadSucceeded { .. }), "closed: {closed}: {end:?}");
+        assert_eq!(env.uploaded_content("budget.txt").as_deref(), Some(&b"this year"[..]));
+        assert_eq!(env.uploaded_names(), vec!["budget.txt".to_string()]);
+    }
 }
 
 /// The delete fails: the file is still there, and so must be the edits not
