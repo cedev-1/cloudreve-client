@@ -96,6 +96,47 @@ pub const JUNK_FILE_MAX: u64 = 16 * 1024 * 1024;
 /// already are at every restart); see `Vfs::junk_make_room`.
 pub const JUNK_TOTAL_MAX: u64 = 64 * 1024 * 1024;
 
+/// How long the version of a file served to NFS READs stays the one served
+/// after the last of them (see [`Vfs::read_version`]). Longer than the
+/// client's first pauses after an `NFS3ERR_JUKEBOX` (4 s, then 8 s counted
+/// from the answer).
+const PIN_IDLE: Duration = Duration::from_secs(10);
+
+/// How far from where the last READ ended another one still counts as the
+/// same reader going on: the client asks for several blocks ahead, in
+/// parallel, so they come slightly out of order.
+const PIN_WINDOW: u64 = 16 * BLOCK_SIZE;
+
+/// The version of a file a reader without an open handle is going through,
+/// see [`Vfs::read_version`].
+struct Pin {
+    file: Arc<OpenFile>,
+    /// [`VfsTree::upload_count`] when it was opened: a change made here since
+    /// must be seen at once.
+    uploads: u64,
+    /// Where the last READ ended.
+    end: u64,
+    last_read: std::time::Instant,
+}
+
+impl Pin {
+    /// Whether a READ at `offset` goes on with this version, `attr` being
+    /// the file's current one. Another version is only for a reader already
+    /// under way: whoever starts at the beginning gets the current one, and
+    /// so does whoever comes once this one was read to its end.
+    fn serves(&self, attr: &NodeAttr, uploads: u64, offset: u64) -> bool {
+        let file = &self.file;
+        if self.uploads != uploads || file.key.remote_path != attr.remote_path {
+            return false;
+        }
+        if file.key.etag == attr.etag {
+            return file.size == attr.size;
+        }
+        let finished = self.end >= file.size;
+        offset > 0 && offset.abs_diff(self.end) <= PIN_WINDOW && (!finished || offset >= file.size)
+    }
+}
+
 /// Opaque handle returned by [`Vfs::open`], threaded through [`Vfs::read`]
 /// and [`Vfs::close`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -783,6 +824,10 @@ pub struct Vfs {
     junk: std::sync::Mutex<JunkOverlay>,
     /// Test-only: see `refuse_local_only_junk_for_tests`.
     refuse_local_only_junk: std::sync::atomic::AtomicBool,
+    /// Versions being read through [`Vfs::read_version`], each holding a
+    /// retain on its cache entry. Dropped once idle, at the next such read.
+    /// Never held across an await.
+    pins: std::sync::Mutex<HashMap<NodeId, Pin>>,
     /// Refreshes folders open in a file manager after a remote change
     /// (`crate::nudge`). Present only while the OS mount is attached.
     nudger: std::sync::Mutex<Option<Nudger>>,
@@ -895,6 +940,7 @@ impl Vfs {
                 events: events_tx,
                 junk: std::sync::Mutex::new(JunkOverlay::default()),
                 refuse_local_only_junk: std::sync::atomic::AtomicBool::new(false),
+                pins: std::sync::Mutex::new(HashMap::new()),
                 nudger: std::sync::Mutex::new(None),
             },
             events_rx,
@@ -1181,6 +1227,123 @@ impl Vfs {
         }
 
         self.read_from_cache(&of, offset, len).await
+    }
+
+    /// A read by a frontend that has no open handles (NFS): the bytes, and
+    /// the size of the version they come from. `attr` is what the frontend
+    /// just got from `getattr(node)`.
+    ///
+    /// Reading a file takes many such calls. Each one opening the current
+    /// version would splice two versions together when the file is replaced
+    /// on the server meanwhile, so the version a reader started with is kept
+    /// ([`Pin`]) for the calls that follow it closely, along with its
+    /// download URL. This is not a handle: it never makes a rename or a
+    /// delete busy.
+    ///
+    /// A new version SHORTER than the one being read fails the read: the
+    /// client already cuts the file at the new size, and would hand the
+    /// reader a truncated copy of the old one as if it were complete.
+    pub async fn read_version(&self, node: NodeId, attr: &NodeAttr, offset: u64, len: u32) -> Result<(Bytes, u64)> {
+        // In this order: an upload is counted before its draft goes away.
+        let from_draft = junk::is_local_only_path(&attr.remote_path)
+            || self.drafts.lock().await.state(&attr.remote_path).is_some();
+        let uploads = self.tree.upload_count(node).await;
+
+        if !from_draft {
+            if let Some(of) = self.pinned(node, attr, uploads, offset).await {
+                let read = if of.key.etag != attr.etag && attr.size < of.size {
+                    Err(anyhow::anyhow!("{} was replaced on the server while it was being read", of.key.remote_path))
+                } else {
+                    self.read_from_cache(&of, offset, len).await
+                };
+                match &read {
+                    Ok(data) => self.pin_advanced(node, &of, offset + data.len() as u64),
+                    Err(_) => self.unpin(node).await,
+                }
+                return read.map(|data| (data, of.size));
+            }
+        }
+
+        let h = self.open(node).await?;
+        let of = self.open_file(h).await;
+        let read = self.read(h, offset, len).await;
+        // Best-effort close: a failed read still releases the cache retain
+        // this open took.
+        crate::frontend_util::close_logged(self, h).await;
+        let (of, data) = (of?, read?);
+        if from_draft || of.opened_on_draft {
+            return Ok((data, attr.size));
+        }
+        let size = of.size;
+        // Without a version there is no telling two of them apart.
+        if !of.key.etag.is_empty() {
+            self.pin(node, of, uploads, offset + data.len() as u64).await;
+        }
+        Ok((data, size))
+    }
+
+    /// The version `node`'s reader is going through, if a READ at `offset`
+    /// goes on with it. Also lets go of every version no longer read.
+    async fn pinned(&self, node: NodeId, attr: &NodeAttr, uploads: u64, offset: u64) -> Option<Arc<OpenFile>> {
+        let (found, dropped) = {
+            let mut pins = self.pins.lock().unwrap();
+            let mut dropped = Vec::new();
+            pins.retain(|id, pin| {
+                let keep = if *id == node && pin.last_read.elapsed() < PIN_IDLE {
+                    pin.serves(attr, uploads, offset)
+                } else {
+                    pin.last_read.elapsed() < PIN_IDLE
+                };
+                if !keep {
+                    dropped.push(pin.file.key.clone());
+                }
+                keep
+            });
+            let found = pins.get_mut(&node).map(|pin| {
+                pin.last_read = std::time::Instant::now();
+                pin.file.clone()
+            });
+            (found, dropped)
+        };
+        if !dropped.is_empty() {
+            let mut cache = self.cache.lock().await;
+            for key in &dropped {
+                cache.release(key);
+            }
+        }
+        found
+    }
+
+    async fn pin(&self, node: NodeId, file: Arc<OpenFile>, uploads: u64, end: u64) {
+        let mut cache = self.cache.lock().await;
+        let mut pins = self.pins.lock().unwrap();
+        // Parallel first reads each opened the file: the first one's pin (and
+        // its download URL) serves them all.
+        if let Some(pin) = pins.get_mut(&node) {
+            if pin.file.key == file.key && pin.file.size == file.size && pin.uploads == uploads {
+                pin.end = end;
+                return;
+            }
+        }
+        cache.retain(&file.key);
+        let pin = Pin { file, uploads, end, last_read: std::time::Instant::now() };
+        if let Some(replaced) = pins.insert(node, pin) {
+            cache.release(&replaced.file.key);
+        }
+    }
+
+    fn pin_advanced(&self, node: NodeId, file: &Arc<OpenFile>, end: u64) {
+        if let Some(pin) = self.pins.lock().unwrap().get_mut(&node).filter(|pin| Arc::ptr_eq(&pin.file, file)) {
+            pin.end = end;
+            pin.last_read = std::time::Instant::now();
+        }
+    }
+
+    async fn unpin(&self, node: NodeId) {
+        let pin = self.pins.lock().unwrap().remove(&node);
+        if let Some(pin) = pin {
+            self.cache.lock().await.release(&pin.file.key);
+        }
     }
 
     /// The read path phase 1 shipped: serves whatever is already cached and

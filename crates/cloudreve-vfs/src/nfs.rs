@@ -17,8 +17,9 @@
 //! separate lifecycle decision to make here: each method that touches file
 //! content opens a fresh facade [`FileHandle`](crate::vfs::FileHandle),
 //! does its work, and closes it again before returning — the draft/cache
-//! layers underneath make that cheap (see `Vfs::open`'s doc: a path with an
-//! active draft needs no download URL at all).
+//! layers underneath make that cheap (`Vfs::open` asks the server for
+//! nothing). READs go through [`Vfs::read_version`], which remembers for a
+//! few seconds which version of the file a reader is going through.
 //!
 //! One thing worth stating plainly: no facade handle here ever survives
 //! BETWEEN two RPCs — each is opened and closed within the one call that
@@ -389,9 +390,9 @@ fn never_index_attr() -> fattr3 {
     })
 }
 
-/// One whole READ against the facade: attrs for the eof flag, then an
-/// open/read/close of a facade handle (open-per-operation, see the module
-/// doc). Runs as its own task so it can outlive the RPC that started it.
+/// One whole READ against the facade, which keeps consecutive READs of a
+/// file on one version of it (`Vfs::read_version`). Runs as its own task so
+/// it can outlive the RPC that started it.
 async fn read_once(vfs: Arc<Vfs>, node: NodeId, offset: u64, count: u32) -> ReadResult {
     let attr = vfs
         .getattr(node)
@@ -399,15 +400,8 @@ async fn read_once(vfs: Arc<Vfs>, node: NodeId, offset: u64, count: u32) -> Read
         .map_err(|e| to_errno(&e))?
         .ok_or_else(|| to_nfsstat3(FrontendErrno::NotFound))?;
 
-    let handle = vfs.open(node).await.map_err(|e| to_errno(&e))?;
-    let result = vfs.read(handle, offset, count).await;
-    // Best-effort close: a failed read still releases the cache retain
-    // this open() took. `close`'s own error (handle already gone) would
-    // only ever fire if something else raced this exact handle id, which
-    // nothing can — it is local to this call.
-    crate::frontend_util::close_logged(&vfs, handle).await;
-    let data = result.map_err(|e| to_errno(&e))?;
-    let eof = offset.saturating_add(data.len() as u64) >= attr.size;
+    let (data, size) = vfs.read_version(node, &attr, offset, count).await.map_err(|e| to_errno(&e))?;
+    let eof = offset.saturating_add(data.len() as u64) >= size;
     Ok((data.to_vec(), eof))
 }
 

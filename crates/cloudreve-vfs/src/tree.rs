@@ -100,6 +100,9 @@ struct Inner {
     /// wait for the new listing however long it takes, instead of
     /// [`LISTING_GRACE`]. Cleared by that listing.
     must_relist: HashSet<NodeId>,
+    /// How many uploads made here each file received, see
+    /// [`VfsTree::upload_count`].
+    uploads: HashMap<NodeId, u64>,
     /// The listing under way for each directory being listed.
     flights: HashMap<NodeId, Flight>,
     next_flight: u64,
@@ -255,6 +258,7 @@ impl VfsTree {
                 known_children: KnownChildren::default(),
                 stale_files: HashMap::new(),
                 must_relist: HashSet::new(),
+                uploads: HashMap::new(),
                 flights: HashMap::new(),
                 next_flight: 1,
                 next_id: 2, // NodeId(1) is the root.
@@ -1058,11 +1062,18 @@ impl VfsTree {
                 attr.etag = etag.to_string();
             }
         }
+        *inner.uploads.entry(id).or_default() += 1;
         if let Some((parent_path, name)) = remote_path.rsplit_once('/') {
             if let Some(parent) = inner.dir_at(parent_path) {
                 inner.settle(parent, name);
             }
         }
+    }
+
+    /// How many times [`record_upload`](Self::record_upload) was called for
+    /// `node`: tells a new version made here from one made elsewhere.
+    pub async fn upload_count(&self, node: NodeId) -> u64 {
+        self.inner.read().await.uploads.get(&node).copied().unwrap_or(0)
     }
 
     /// D5 (write-back conflict check): the etag-only projection of
@@ -1152,6 +1163,7 @@ fn remove_subtree(inner: &mut Inner, id: NodeId) {
     inner.listed_at.remove(&id);
     inner.stale_files.remove(&id);
     inner.must_relist.remove(&id);
+    inner.uploads.remove(&id);
     inner.attrs.remove(&id);
 }
 

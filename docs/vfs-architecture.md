@@ -79,6 +79,12 @@ On macOS a read slower than the NFS soft timeout answers `NFS3ERR_JUKEBOX`
 so the kernel retries instead of failing (`nfs.rs`). On Linux, read-side
 requests run as tasks, so one slow download never blocks the mount.
 
+NFS has no open files, so each READ would otherwise open the current version:
+`Vfs::read_version` keeps a reader on the version (and download URL) it
+started with, for the READs that follow within 10 s near the last one. A
+READ at offset 0, or any change saved here, gets the current version. If the
+new version is shorter, the read under way fails (EIO) rather than being cut.
+
 ## Writing
 
 ```
