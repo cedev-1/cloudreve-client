@@ -155,7 +155,7 @@ async fn someone_elses_file_is_not_mistaken_for_an_unconfirmed_upload() {
     vfs.retry_pending_uploads().await;
     let VfsEvent::ConflictSaved { conflict_copy, .. } = outcome(&mut rx).await else { panic!("no conflict") };
     assert_eq!(env.remote_entry(&uri_of("known.txt")).unwrap().1, "e-theirs", "their version was overwritten");
-    assert_eq!(env.uploaded_content(conflict_copy.rsplit('/').next().unwrap()).as_deref(), Some(&b"mine!"[..]));
+    assert_eq!(env.uploaded_content(&common::name_of(&conflict_copy)).as_deref(), Some(&b"mine!"[..]));
 }
 
 /// Saves `first.txt` and holds the queue right after its upload landed:
@@ -290,7 +290,7 @@ async fn saving_over_unsent_edits_still_notices_a_remote_change() {
             _ => {}
         }
     };
-    assert_eq!(env.uploaded_content(conflict.rsplit('/').next().unwrap()).as_deref(), Some(&b"second save"[..]));
+    assert_eq!(env.uploaded_content(&common::name_of(&conflict)).as_deref(), Some(&b"second save"[..]));
     assert_eq!(env.remote_entry(&uri_of("doc.txt")).unwrap().1, "e2");
 }
 
@@ -325,7 +325,7 @@ async fn an_edit_cut_by_a_power_loss_is_uploaded_next_to_the_cloud_version() {
     let VfsEvent::ConflictSaved { conflict_copy, .. } = outcome(&mut rx).await else {
         panic!("possibly incomplete bytes went over the cloud version")
     };
-    assert_eq!(env.uploaded_content(conflict_copy.rsplit('/').next().unwrap()).as_deref(), Some(&b"the go"[..]));
+    assert_eq!(env.uploaded_content(&common::name_of(&conflict_copy)).as_deref(), Some(&b"the go"[..]));
     assert_eq!(env.remote_entry(&uri_of("budget.txt")), Some((16, "e1".to_string())));
 }
 

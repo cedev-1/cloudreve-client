@@ -41,9 +41,83 @@ fn session_chunk_size(size: i64) -> i64 {
 
 pub const REMOTE_BASE: &str = "cloudreve://my/sync";
 
-/// Full `cloudreve://` uri of a root-level file/dir under [`REMOTE_BASE`].
+/// Full `cloudreve://` uri of a file/dir under [`REMOTE_BASE`], named by its
+/// plain path from there.
 pub fn uri_of(name: &str) -> String {
-    format!("{REMOTE_BASE}/{name}")
+    server_uri(&format!("{REMOTE_BASE}/{name}"))
+}
+
+/// What the real server understands by `uri`: Go's `url.Parse`, then the
+/// decoded path (`NewUriFromString`, `pkg/filemanager/fs/uri.go`). A raw `#`
+/// or `?` ends the path there, a `%` that starts no escape is refused
+/// (`None`), a `+` is a plus. The mock's own state (`files`, `landed`,
+/// `contents`) only ever holds such plain paths and names.
+pub fn server_path(uri: &str) -> Option<String> {
+    if !uri.starts_with("cloudreve://") || uri.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let path = uri.split(['#', '?']).next()?;
+    Some(decoded(path)?.trim_end_matches('/').to_string())
+}
+
+fn decoded(s: &str) -> Option<String> {
+    let mut out = Vec::new();
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'%' {
+            out.push(b);
+            continue;
+        }
+        let (high, low) = (bytes.next()? as char, bytes.next()? as char);
+        out.push((high.to_digit(16)? * 16 + low.to_digit(16)?) as u8);
+    }
+    String::from_utf8(out).ok()
+}
+
+/// How the server writes the entry at the plain `path` in its answers
+/// (`PathEscape`, same file).
+pub fn server_uri(path: &str) -> String {
+    let path = path.trim_start_matches("cloudreve://");
+    path.split('/').map(escaped).fold("cloudreve:/".to_string(), |uri, name| format!("{uri}/{name}"))
+}
+
+fn escaped(name: &str) -> String {
+    name.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => (b as char).to_string(),
+            b'-' | b'_' | b'.' | b'~' | b'!' | b'*' | b'\'' | b'(' | b')' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The plain name of the file at `uri`.
+pub fn name_of(uri: &str) -> String {
+    leaf(&server_path(uri).expect("a uri the server can parse")).to_string()
+}
+
+/// `entry` of the mock's state as the server sends it.
+fn sent(mut entry: Value) -> Value {
+    let path = entry["path"].as_str().map(server_uri);
+    entry["path"] = json!(path);
+    entry
+}
+
+fn bad_uri() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({ "code": 40001, "msg": "mock: failed to parse uri" }))
+}
+
+/// The refusal of a name no server setting allows (`validateFileName`).
+fn illegal_name(name: &str) -> Option<ResponseTemplate> {
+    let illegal = name.len() > 255 || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']);
+    illegal.then(|| {
+        ResponseTemplate::new(200).set_body_json(json!({ "code": 40000, "msg": "mock: invalid object name" }))
+    })
+}
+
+fn uri_param(req: &Request) -> Option<String> {
+    let (_, uri) = req.url.query_pairs().find(|(k, _)| k == "uri")?;
+    server_path(&uri)
 }
 
 /// Files to serve for a listing, keyed by the full remote directory uri
@@ -215,14 +289,9 @@ impl VfsTestEnv {
                 .and(path("/api/v4/file"))
                 .respond_with(move |req: &Request| {
                     list_requests.fetch_add(1, Ordering::SeqCst);
-                    let uri = req
-                        .url
-                        .query_pairs()
-                        .find(|(k, _)| k == "uri")
-                        .map(|(_, v)| v.into_owned())
-                        .unwrap_or_default();
+                    let Some(uri) = uri_param(req) else { return bad_uri() };
                     let dir_files: Vec<Value> =
-                        files.lock().unwrap().get(&uri).map(|l| l.values().cloned().collect()).unwrap_or_default();
+                        files.lock().unwrap().get(&uri).map(|l| l.values().cloned().map(sent).collect()).unwrap_or_default();
                     let delay = listing_delays.lock().unwrap().get(&uri).copied().unwrap_or_default();
                     ResponseTemplate::new(200).set_delay(delay).set_body_json(json!({
                         "code": 0,
@@ -262,12 +331,7 @@ impl VfsTestEnv {
                     if info_down.load(Ordering::SeqCst) {
                         return ResponseTemplate::new(502);
                     }
-                    let uri = req
-                        .url
-                        .query_pairs()
-                        .find(|(k, _)| k == "uri")
-                        .map(|(_, v)| v.into_owned())
-                        .unwrap_or_default();
+                    let Some(uri) = uri_param(req) else { return bad_uri() };
                     let entry = uri.rsplit_once('/').and_then(|(dir, name)| {
                         files
                             .lock()
@@ -283,7 +347,7 @@ impl VfsTestEnv {
                         Some(entry) => ResponseTemplate::new(200).set_body_json(json!({
                             "code": 0,
                             "msg": "",
-                            "data": entry,
+                            "data": sent(entry),
                         })),
                         None => ResponseTemplate::new(200).set_body_json(json!({
                             "code": 40016,
@@ -325,15 +389,15 @@ impl VfsTestEnv {
 
                     let request: FileURLService =
                         req.body_json().expect("decode FileURLService request body");
-                    let uri = request.uris.first().cloned().unwrap_or_default();
-                    let name = uri.rsplit('/').next().unwrap_or_default().to_string();
+                    let Some(uri) = request.uris.first().and_then(|uri| server_path(uri)) else { return bad_uri() };
+                    let name = leaf(&uri).to_string();
                     let version = {
                         let mut calls = file_url_calls.lock().unwrap();
                         let entry = calls.entry(name.clone()).or_insert(0);
                         *entry += 1;
                         *entry
                     };
-                    let download_url = format!("{base}/vfs-download/{name}?v={version}");
+                    let download_url = format!("{base}/vfs-download/{}?v={version}", escaped(&name));
                     ResponseTemplate::new(200).set_body_json(json!({
                         "code": 0,
                         "msg": "",
@@ -364,13 +428,7 @@ impl VfsTestEnv {
                 .and(path_regex(r"^/vfs-download/.+$"))
                 .respond_with(move |req: &Request| {
                     download_request_count.fetch_add(1, Ordering::SeqCst);
-                    let name = req
-                        .url
-                        .path()
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or_default()
-                        .to_string();
+                    let name = decoded(leaf(req.url.path())).unwrap_or_default();
                     let version = extract_version(req);
                     *download_hits_by_version
                         .lock()
@@ -507,8 +565,11 @@ impl VfsTestEnv {
                     create_file_calls.fetch_add(1, Ordering::SeqCst);
                     let request: CreateFileService =
                         req.body_json().expect("decode CreateFileService body");
-                    let (parent_uri, name) =
-                        request.uri.rsplit_once('/').unwrap_or(("", request.uri.as_str()));
+                    let Some(uri) = server_path(&request.uri) else { return bad_uri() };
+                    let (parent_uri, name) = uri.rsplit_once('/').unwrap_or(("", uri.as_str()));
+                    if let Some(refusal) = illegal_name(name) {
+                        return refusal;
+                    }
                     let mut entry = if request.file_type == "folder" {
                         remote_dir(name)
                     } else {
@@ -517,7 +578,7 @@ impl VfsTestEnv {
                     // The helpers above assume a root-level path; overwrite
                     // with the real requested uri so a nested parent is
                     // reflected correctly too.
-                    entry["path"] = json!(request.uri.clone());
+                    entry["path"] = json!(uri.clone());
                     files
                         .lock()
                         .unwrap()
@@ -526,7 +587,7 @@ impl VfsTestEnv {
                         .insert(name.to_string(), entry.clone());
                     ResponseTemplate::new(200)
                         .set_delay(*create_file_delay.lock().unwrap())
-                        .set_body_json(json!({ "code": 0, "msg": "", "data": entry }))
+                        .set_body_json(json!({ "code": 0, "msg": "", "data": sent(entry) }))
                 })
                 .mount(&self.server)
                 .await;
@@ -552,8 +613,9 @@ impl VfsTestEnv {
                     *last_deleted_uris.lock().unwrap() = request.uris.clone();
                     let mut files = files.lock().unwrap();
                     for uri in &request.uris {
-                        landed.lock().unwrap().remove(uri);
-                        remove_entry_by_path(&mut files, uri);
+                        let Some(uri) = server_path(uri) else { return bad_uri() };
+                        landed.lock().unwrap().remove(&uri);
+                        remove_entry_by_path(&mut files, &uri);
                     }
                     ResponseTemplate::new(200).set_body_json(json!({ "code": 0, "msg": "" }))
                 })
@@ -583,8 +645,11 @@ impl VfsTestEnv {
                     *last_rename.lock().unwrap() =
                         Some((request.uri.clone(), request.new_name.clone()));
                     let mut files = files.lock().unwrap();
-                    let (parent_uri, _old_name) =
-                        request.uri.rsplit_once('/').unwrap_or(("", request.uri.as_str()));
+                    let Some(uri) = server_path(&request.uri) else { return bad_uri() };
+                    if let Some(refusal) = illegal_name(&request.new_name) {
+                        return refusal;
+                    }
+                    let (parent_uri, _old_name) = uri.rsplit_once('/').unwrap_or(("", uri.as_str()));
                     let new_path = format!("{parent_uri}/{}", request.new_name);
                     // Fix round 1 (C1): the REAL Cloudreve server refuses a
                     // rename onto an existing sibling name with
@@ -604,20 +669,18 @@ impl VfsTestEnv {
                             "msg": "mock: object already exists (rename destination)",
                         }));
                     }
-                    landed.lock().unwrap().remove(&request.uri);
-                    let mut entry = remove_entry_by_path(&mut files, &request.uri)
+                    landed.lock().unwrap().remove(&uri);
+                    let mut entry = remove_entry_by_path(&mut files, &uri)
                         .expect("mock: rename_file on an unknown uri");
                     entry["name"] = json!(request.new_name.clone());
                     entry["path"] = json!(new_path.clone());
                     // A renamed directory takes its own nested listing (if
                     // any) along with it, keyed by its full path.
-                    if let Some(children) = files.remove(&request.uri) {
-                        files.insert(new_path.clone(), children);
-                    }
+                    relocate_children(&mut files, &uri, &new_path);
                     files.entry(parent_uri.to_string()).or_default().insert(request.new_name.clone(), entry.clone());
                     ResponseTemplate::new(200)
                         .set_delay(delay)
-                        .set_body_json(json!({ "code": 0, "msg": "", "data": entry }))
+                        .set_body_json(json!({ "code": 0, "msg": "", "data": sent(entry) }))
                 })
                 .mount(&self.server)
                 .await;
@@ -641,6 +704,8 @@ impl VfsTestEnv {
                     let request: MoveFileService =
                         req.body_json().expect("decode MoveFileService body");
                     *last_move.lock().unwrap() = Some((request.uris.clone(), request.dst.clone()));
+                    let uris: Option<Vec<String>> = request.uris.iter().map(|uri| server_path(uri)).collect();
+                    let (Some(uris), Some(dst)) = (uris, server_path(&request.dst)) else { return bad_uri() };
                     let mut files = files.lock().unwrap();
                     // Fix round 1 (C1): same real-server refusal as
                     // `rename_file` above — `SetParent` (the move path)
@@ -649,9 +714,8 @@ impl VfsTestEnv {
                     // uri BEFORE mutating anything, so a batch that would
                     // partially collide fails atomically rather than
                     // relocating some entries and refusing others.
-                    for uri in &request.uris {
-                        let name = uri.rsplit('/').next().unwrap_or_default();
-                        let new_path = format!("{}/{name}", request.dst);
+                    for uri in &uris {
+                        let new_path = format!("{dst}/{}", leaf(uri));
                         if path_exists_in_files(&files, &new_path) {
                             return ResponseTemplate::new(200).set_body_json(json!({
                                 "code": 40004,
@@ -659,19 +723,17 @@ impl VfsTestEnv {
                             }));
                         }
                     }
-                    for uri in &request.uris {
+                    for uri in &uris {
                         landed.lock().unwrap().remove(uri);
                         let Some(mut entry) = remove_entry_by_path(&mut files, uri) else {
                             continue;
                         };
                         let name =
                             entry.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-                        let new_path = format!("{}/{name}", request.dst);
+                        let new_path = format!("{dst}/{name}");
                         entry["path"] = json!(new_path.clone());
-                        if let Some(children) = files.remove(uri) {
-                            files.insert(new_path.clone(), children);
-                        }
-                        files.entry(request.dst.clone()).or_default().insert(name, entry);
+                        relocate_children(&mut files, uri, &new_path);
+                        files.entry(dst.clone()).or_default().insert(name, entry);
                     }
                     ResponseTemplate::new(200).set_body_json(json!({ "code": 0, "msg": "" }))
                 })
@@ -796,8 +858,12 @@ impl VfsTestEnv {
                     // with Cloudreve's own `ObjectExisted` code (40004), not
                     // silently accepted. No session is registered for a
                     // refused request.
-                    let already_exists = path_exists_in_files(&files.lock().unwrap(), &request.uri)
-                        || landed.lock().unwrap().contains_key(&request.uri);
+                    let Some(uri) = server_path(&request.uri) else { return bad_uri() };
+                    if let Some(refusal) = illegal_name(leaf(&uri)) {
+                        return refusal;
+                    }
+                    let already_exists = path_exists_in_files(&files.lock().unwrap(), &uri)
+                        || landed.lock().unwrap().contains_key(&uri);
                     if request.entity_type.is_none() && already_exists {
                         return ResponseTemplate::new(200).set_body_json(json!({
                             "code": 40004,
@@ -805,12 +871,7 @@ impl VfsTestEnv {
                         }));
                     }
 
-                    let name = request
-                        .uri
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or_default()
-                        .to_string();
+                    let name = leaf(&uri).to_string();
                     let session_id = format!("mock-upload-session-{}", Uuid::new_v4());
 
                     upload_chunks
@@ -824,7 +885,7 @@ impl VfsTestEnv {
                     session_targets
                         .lock()
                         .unwrap()
-                        .insert(session_id.clone(), (request.uri.clone(), request.size));
+                        .insert(session_id.clone(), (uri, request.size));
 
                     // A session is "in flight" from creation until its last
                     // expected chunk arrives (see the chunk-upload mock
@@ -956,7 +1017,7 @@ impl VfsTestEnv {
     /// What the server's listing holds at `uri`: `(size, etag)`.
     pub fn remote_entry(&self, uri: &str) -> Option<(i64, String)> {
         let files = self.files.lock().unwrap();
-        let entry = entry_at(&files, uri)?;
+        let entry = entry_at(&files, &server_path(uri)?)?;
         Some((entry["size"].as_i64()?, entry["primary_entity"].as_str().unwrap_or_default().to_string()))
     }
 
@@ -1124,7 +1185,7 @@ impl VfsTestEnv {
         let download_hits_by_version = self.download_hits_by_version.clone();
         let name = name.to_string();
         Mock::given(method("GET"))
-            .and(path(format!("/vfs-download/{name}")))
+            .and(path(format!("/vfs-download/{}", escaped(&name))))
             .respond_with(move |req: &Request| {
                 download_request_count.fetch_add(1, Ordering::SeqCst);
                 *download_hits_by_version
@@ -1158,7 +1219,7 @@ impl VfsTestEnv {
     pub async fn ignore_range_requests(&self, name: &str, content: &[u8]) {
         let content = content.to_vec();
         Mock::given(method("GET"))
-            .and(path(format!("/vfs-download/{name}")))
+            .and(path(format!("/vfs-download/{}", escaped(&name))))
             .respond_with(move |_req: &Request| ResponseTemplate::new(200).set_body_bytes(content.clone()))
             .with_priority(1)
             .mount(&self.server)
@@ -1181,7 +1242,7 @@ impl VfsTestEnv {
         let call = Arc::new(AtomicUsize::new(0));
         let n = statuses.len() as u64;
         Mock::given(method("GET"))
-            .and(path(format!("/vfs-download/{name}")))
+            .and(path(format!("/vfs-download/{}", escaped(&name))))
             .respond_with(move |req: &Request| {
                 download_request_count.fetch_add(1, Ordering::SeqCst);
                 *download_hits_by_version
@@ -1344,7 +1405,8 @@ fn leaf(uri: &str) -> &str {
     uri.rsplit('/').next().unwrap_or(uri)
 }
 
-/// The file an upload session created at `uri`, the session id as its etag.
+/// The file an upload session created at the plain path `uri`, the session
+/// id as its etag.
 fn uploaded_entry(uri: &str, size: i64, session_id: &str) -> Value {
     let name = leaf(uri);
     json!({
@@ -1394,7 +1456,28 @@ fn remove_entry_by_path(files: &mut HashMap<String, Listing>, target_path: &str)
     None
 }
 
-/// Build the JSON for a remote file as the Cloudreve list API would return it.
+/// A folder moved from the plain path `from` to `to`: so did all it holds.
+fn relocate_children(files: &mut HashMap<String, Listing>, from: &str, to: &str) {
+    let below = format!("{from}/");
+    let moved = |path: &str| {
+        let rest = path.strip_prefix(&below).map(|rest| format!("/{rest}"));
+        rest.or_else(|| (path == from).then(String::new)).map(|rest| format!("{to}{rest}"))
+    };
+    let folders: Vec<(String, String)> =
+        files.keys().filter_map(|folder| Some((folder.clone(), moved(folder)?))).collect();
+    for (old, new) in folders {
+        let mut listing = files.remove(&old).unwrap_or_default();
+        for entry in listing.values_mut() {
+            if let Some(path) = entry["path"].as_str().and_then(moved) {
+                entry["path"] = json!(path);
+            }
+        }
+        files.insert(new, listing);
+    }
+}
+
+/// Build the JSON for a remote file as the Cloudreve list API would return it,
+/// except that `path` is plain here (see [`server_path`]).
 pub fn remote_file(name: &str, size: i64, etag: &str) -> Value {
     json!({
         "type": 0,

@@ -196,6 +196,64 @@ fn writes_through_a_mounted_drive_reach_the_server() {
     })
 }
 
+/// Names a uri cannot hold as they are, through the OS and back.
+#[test]
+fn special_names_survive_the_mount_in_both_directions() {
+    const NAMES: [&str; 8] = ["a b", "\u{e9}", "#1", "100% done", "%20", "a+b", "a&b=c", "\u{1f389}"];
+    run_mounted(async {
+        let Some(app) = mounted("mnt-special", false, |r| async move {
+            for name in NAMES {
+                r.put(&format!("theirs/{name}"), name.as_bytes()).await;
+            }
+        })
+        .await
+        else {
+            return;
+        };
+        let mut expected = NAMES.map(str::to_string).to_vec();
+        expected.sort();
+        assert_eq!(names(app.local("theirs")).await.len(), NAMES.len());
+        for name in NAMES {
+            assert_eq!(read(app.local(&format!("theirs/{name}"))).await, name.as_bytes(), "{name:?}");
+            put(app.local(&format!("mine {name}/{name}")), format!("made as {name}").into_bytes()).await;
+        }
+        for name in NAMES {
+            let rel = format!("mine {name}/{name}");
+            wait_remote(&app.remote, &rel, format!("made as {name}").as_bytes()).await;
+            // An editor's safe save, then a rename of its folder.
+            let (from, to) = (app.local(&format!("{rel}.tmp")), app.local(&rel));
+            fs(move || {
+                std::fs::write(&from, b"saved").unwrap();
+                std::fs::rename(&from, &to).unwrap();
+            })
+            .await;
+            wait_remote(&app.remote, &rel, b"saved").await;
+            assert_eq!(app.remote.names(&format!("mine {name}")).await, [name], "{name:?}");
+            // A folder holding unsaved changes is not renamed.
+            app.vfs().await.wait_for_writeback_idle().await;
+            let (from, to) = (app.local(&format!("mine {name}")), app.local(&format!("done {name}")));
+            fs(move || std::fs::rename(from, to).unwrap()).await;
+            wait_remote(&app.remote, &format!("done {name}/{name}"), b"saved").await;
+        }
+        assert_eq!(app.remote.names("theirs").await, expected);
+
+        // A change made elsewhere to such a name shows up on its own.
+        tokio::time::sleep(Duration::from_secs(2)).await; // event stream subscribes
+        app.remote.put("theirs/#1", b"edited on the web").await;
+        let path = app.local("theirs/#1");
+        eventually("a remote edit of #1", Duration::from_secs(10), || async {
+            let now = read(path.clone()).await;
+            if now == b"edited on the web" { Ok(()) } else { Err(String::from_utf8_lossy(&now).to_string()) }
+        })
+        .await;
+
+        let refused = app.local("12:30.txt");
+        let err = fs(move || std::fs::write(refused, b"x").unwrap_err()).await;
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+        app.cleanup().await;
+    })
+}
+
 #[test]
 fn copying_2000_files_and_big_files_into_a_mounted_drive_uploads_all_of_them() {
     run_mounted(async {
