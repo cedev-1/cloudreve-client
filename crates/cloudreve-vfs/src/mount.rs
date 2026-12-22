@@ -144,7 +144,9 @@ async fn run_ok_bounded(cmd: &'static str, args: Vec<OsString>, budget: Duration
     .unwrap_or(false)
 }
 
-/// Resolves `mountpoint`'s ancestor symlinks WITHOUT ever stat-ing
+/// Resolves `mountpoint`'s ancestor symlinks, and `mountpoint` itself when
+/// it is a symlink (a drive folder moved to another disk and linked back:
+/// the OS mounts on, and lists, what the link points at), WITHOUT ever stat-ing
 /// `mountpoint` itself — that stat is exactly the operation that can stall
 /// (macOS: for a soft-mount's whole timeout against a dead NFS server;
 /// Linux: against a FUSE mount whose reader thread is gone, the kernel
@@ -157,6 +159,9 @@ async fn run_ok_bounded(cmd: &'static str, args: Vec<OsString>, budget: Duration
 /// fully-resolved paths (e.g. macOS's `/tmp` -> `/private/tmp`), so this is
 /// what makes each platform's string comparison line up.
 ///
+/// Whether it is a symlink is asked with `readlink(2)`, which answers
+/// EINVAL for a mounted directory from its type alone.
+///
 /// Falls back to the raw, un-resolved path when there's no parent to
 /// canonicalize (`mountpoint` has no parent component, e.g. `/`) or the
 /// parent lookup itself fails for some other reason.
@@ -164,9 +169,22 @@ fn resolve_mountpoint_for_comparison(mountpoint: &Path) -> PathBuf {
     let (Some(parent), Some(file_name)) = (mountpoint.parent(), mountpoint.file_name()) else {
         return mountpoint.to_path_buf();
     };
-    std::fs::canonicalize(parent)
-        .map(|canonical_parent| canonical_parent.join(file_name))
-        .unwrap_or_else(|_| mountpoint.to_path_buf())
+    let Ok(parent) = std::fs::canonicalize(parent) else {
+        return mountpoint.to_path_buf();
+    };
+    let mut resolved = parent.join(file_name);
+    // Bounded, for a link that points at itself.
+    for _ in 0..16 {
+        let Ok(target) = std::fs::read_link(&resolved) else { return resolved };
+        // An absolute target replaces the whole path.
+        let target = resolved.parent().unwrap_or(Path::new("/")).join(target);
+        let (Some(parent), Some(file_name)) = (target.parent(), target.file_name()) else {
+            return target;
+        };
+        let Ok(parent) = std::fs::canonicalize(parent) else { return target };
+        resolved = parent.join(file_name);
+    }
+    mountpoint.to_path_buf()
 }
 
 /// Where [`mount`] records its identity marker (this task's two-instance
@@ -538,6 +556,7 @@ mod macos_impl {
         if let Err(err) = cleanup_stale_mount(mountpoint, cache_dir).await {
             tracing::warn!(
                 mountpoint = %mountpoint.display(),
+        let mountpoint = &resolve_mountpoint_for_comparison(mountpoint);
                 ?err,
                 "vfs mount: pre-clean failed, attempting to mount anyway"
             );
@@ -866,6 +885,7 @@ mod macos_impl {
     /// server's address found there, whether the mount is one of ours whose
     /// server is gone. `mountpoint` is resolved through its symlinks first
     /// (see [`resolve_mountpoint_for_comparison`]) and never touched. The
+        let mountpoint = &resolve_mountpoint_for_comparison(mountpoint);
     /// stale/not-stale decision itself is [`super::is_stale`].
     async fn is_our_nfs_mount(mountpoint: &Path, cache_dir: &Path) -> Result<bool> {
         let canonical = resolve_mountpoint_for_comparison(mountpoint).to_string_lossy().into_owned();
@@ -1331,6 +1351,7 @@ mod linux_impl {
         let drive = vfs.drive_label();
         let (stopped_tx, stopped) = tokio::sync::watch::channel(None);
         let deliberate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mountpoint = &resolve_mountpoint_for_comparison(mountpoint);
         let fs = VfsFuse::new(vfs.clone(), rt).with_end_notifier(SessionEndNotifier {
             tx: stopped_tx,
             deliberate: deliberate.clone(),
@@ -1510,6 +1531,7 @@ mod linux_impl {
                 // ENOTCONN ("Transport endpoint is not connected") — proof
                 // nobody serves it, whoever mounted it.
                 None if is_disconnected(mountpoint).await => Some(false),
+        let mountpoint = &resolve_mountpoint_for_comparison(mountpoint);
                 None => None,
             };
         if !super::is_stale(mount_table_match, marker_owner_alive) {
@@ -1702,6 +1724,31 @@ mod tests {
         let expected = std::fs::canonicalize(dir.path()).unwrap().join("mnt");
         assert_eq!(resolved, expected);
     }
+    /// The drive folder itself is a symlink (moved to another disk): the OS
+    /// lists the mount under what it points at, so that is what must be
+    /// looked for — relative and chained links included.
+    #[test]
+    fn a_mountpoint_that_is_a_symlink_resolves_to_its_target() {
+        let base = tempfile::tempdir().unwrap();
+        let disk = base.path().join("disk");
+        std::fs::create_dir(&disk).unwrap();
+        std::fs::create_dir(disk.join("Cloud")).unwrap();
+        std::os::unix::fs::symlink("disk/Cloud", base.path().join("link")).unwrap();
+        std::os::unix::fs::symlink(base.path().join("link"), base.path().join("chained")).unwrap();
+
+        let expected = std::fs::canonicalize(&disk).unwrap().join("Cloud");
+        assert_eq!(resolve_mountpoint_for_comparison(&base.path().join("link")), expected);
+        assert_eq!(resolve_mountpoint_for_comparison(&base.path().join("chained")), expected);
+    }
+
+    #[test]
+    fn a_mountpoint_symlink_that_loops_does_not_hang() {
+        let base = tempfile::tempdir().unwrap();
+        let looping = base.path().join("loop");
+        std::os::unix::fs::symlink(&looping, &looping).unwrap();
+        assert_eq!(resolve_mountpoint_for_comparison(&looping), looping);
+    }
+
 
     // -----------------------------------------------------------------
     // Phase 4 (this task), Step 1(b): the two-instance false-positive fix
