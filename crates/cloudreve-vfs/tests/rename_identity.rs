@@ -300,6 +300,7 @@ async fn renaming_over_a_file_whose_upload_is_in_flight_replaces_it() {
     env.add_remote_file("a.txt", b"from the server".to_vec(), "e1").await;
     let vfs = new_vfs(&env).await;
     let root = vfs.tree().root();
+    vfs.set_debounce_for_tests(Duration::from_millis(50));
     env.slow_down_chunk_uploads(Duration::from_secs(3)); // two chunks
     let (_, h) = vfs.create(root, "b.txt").await.unwrap();
     vfs.write(h, 0, b"uploading").await.unwrap();
