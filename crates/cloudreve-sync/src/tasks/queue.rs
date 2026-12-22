@@ -114,6 +114,24 @@ pub(crate) fn is_network_error(err: &anyhow::Error) -> bool {
     })
 }
 
+/// One task counted as running. Given back on drop: a cancelled task is
+/// aborted at any await, and must not stay counted for good.
+struct InflightGuard(Arc<TaskQueue>);
+
+impl InflightGuard {
+    fn new(queue: &Arc<TaskQueue>) -> Self {
+        queue.inflight.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(queue))
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.inflight.fetch_sub(1, Ordering::SeqCst);
+        self.0.idle_notify.notify_waiters();
+    }
+}
+
 pub struct TaskQueue {
     pub drive_id: String,
     pub cr_client: Arc<Client>,
@@ -781,7 +799,7 @@ impl TaskQueue {
             }
         };
 
-        self.inflight.fetch_add(1, Ordering::SeqCst);
+        let inflight = InflightGuard::new(self);
         let queue_for_execute = Arc::clone(self);
         let queue_for_notify = Arc::clone(self);
         let task_id = task.task_id.clone();
@@ -823,8 +841,7 @@ impl TaskQueue {
             }
 
             drop(permit);
-            queue_for_notify.inflight.fetch_sub(1, Ordering::SeqCst);
-            queue_for_notify.idle_notify.notify_waiters();
+            drop(inflight);
             queue_for_notify.task_handles.remove(&handle_task_id);
         });
 
