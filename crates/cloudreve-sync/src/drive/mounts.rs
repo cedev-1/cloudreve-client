@@ -878,6 +878,15 @@ impl Mount {
                         if mount.is_paused() {
                             return;
                         }
+                        let root = mount.get_sync_path().await;
+                        let known = |p: PathBuf| mount.inventory.known_spelling(&root, &p);
+                        let changed = changed.into_iter().map(known).collect();
+                        let deleted = deleted.into_iter().map(known).collect();
+                        let renamed = renamed
+                            .into_iter()
+                            .map(|(from, to)| (known(from), known(to)))
+                            .filter(|(from, to)| from != to)
+                            .collect();
                         let uploads = match mount.propagate_local_removals(changed, deleted, renamed).await {
                             Ok(uploads) => uploads,
                             Err(e) => {
@@ -1015,6 +1024,7 @@ impl Mount {
                 // about to take there (see `propagate::moving_paths`).
                 let moving = crate::drive::propagate::moving_paths(self)?;
                 for path in expanded {
+                    let path = self.inventory.known_spelling(&sync_root, &path);
                     if !path.exists() || path.is_dir() {
                         continue;
                     }
@@ -1074,7 +1084,10 @@ impl Mount {
                 for path in local_paths {
                     if path.is_dir() {
                         match crate::drive::sync::walk_local(path.clone()).await {
-                            Ok(files) => expanded.extend(files),
+                            Ok(files) => {
+                                let root = self.get_sync_path().await;
+                                expanded.extend(files.iter().map(|f| self.inventory.known_spelling(&root, f)));
+                            }
                             Err(e) => {
                                 tracing::warn!(target: "drive::mounts", path = %path.display(), error = %format_args!("{e:#}"), "Failed to list a remotely changed folder");
                             }

@@ -384,6 +384,7 @@ impl RemoteOps<'_> {
         let max_bytes = self.max_file_size_mb.saturating_mul(1024 * 1024);
         files
             .into_iter()
+            .map(|f| self.inventory.known_spelling(&self.sync_path, &f))
             .filter(|f| !self.ignore.is_match(f))
             .filter(|f| self.max_file_size_mb == 0 || std::fs::metadata(f).is_ok_and(|m| m.len() <= max_bytes))
             .filter(|f| {

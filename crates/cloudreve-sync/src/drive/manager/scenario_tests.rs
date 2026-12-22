@@ -710,3 +710,88 @@ async fn a_file_saved_during_its_download_is_not_replaced() {
     assert_eq!(app.read("fresh.txt"), b"created just now, here");
     assert_eq!(app.conflicts(&id).len(), 2);
 }
+
+// ------------------------------- accents: one file, two ways to write it
+
+/// "é" as one character, what the web and Windows write.
+#[cfg(target_os = "macos")]
+const NFC: &str = "r\u{e9}sum\u{e9}.txt";
+/// "é" as "e" plus an accent, what some Mac apps and old disks write.
+#[cfg(target_os = "macos")]
+const NFD: &str = "re\u{301}sume\u{301}.txt";
+
+/// The folder already holds the server's file, its name written the other
+/// way: one file, neither uploaded next to the other nor downloaded again.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_accented_differently_on_the_server_is_the_same_file() {
+    let app = App::new().await;
+    app.cloud.put(NFC, b"the same text");
+    app.write(NFD, b"the same text");
+
+    let id = app.add_mirror().await;
+    app.sync(&id).await;
+
+    assert_eq!(app.cloud.names(), vec![NFC]);
+    assert_eq!(app.cloud.writes(), Vec::<String>::new());
+    assert!(app.conflicts(&id).is_empty());
+
+    // An edit goes to that file, not to a new one.
+    app.write(NFD, b"the same text, and more");
+    watcher_settles().await;
+    app.sync(&id).await;
+    assert_eq!(app.cloud.names(), vec![NFC]);
+    assert_eq!(app.cloud.content(NFC).unwrap(), b"the same text, and more");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_accented_differently_with_another_content_is_a_conflict() {
+    let app = App::new().await;
+    app.cloud.put(NFC, b"the server's");
+    app.write(NFD, b"the local one, longer");
+
+    let id = app.add_mirror().await;
+
+    assert_eq!(app.conflicts(&id).len(), 1);
+    assert_eq!(app.read(NFD), b"the local one, longer");
+    assert_eq!(app.cloud.content(NFC).unwrap(), b"the server's");
+}
+
+/// A file the server holds under the decomposed name (sent by an earlier
+/// version) keeps it: edited, renamed or deleted here, it is that file.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_the_server_has_under_the_decomposed_name_keeps_it() {
+    let app = App::new().await;
+    let folder = "e\u{301}te\u{301}";
+    app.cloud.put(&format!("{folder}/{NFD}"), b"one");
+    app.cloud.put("other.txt", b"other");
+    let id = app.add_mirror().await;
+
+    app.write(&format!("{folder}/{NFC}"), b"edited here");
+    watcher_settles().await;
+    app.sync(&id).await;
+    assert_eq!(app.cloud.names(), vec![format!("{folder}/{NFD}"), "other.txt".to_string()]);
+    assert_eq!(app.cloud.content(&format!("{folder}/{NFD}")).unwrap(), b"edited here");
+
+    std::fs::remove_dir_all(app.dir().join(folder)).unwrap();
+    watcher_settles().await;
+    app.sync(&id).await;
+    assert_eq!(app.cloud.names(), vec!["other.txt"]);
+}
+
+/// A new file gets the composed name on the server, as from any other
+/// system.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_file_is_sent_once_under_the_composed_name() {
+    let (app, id) = synced().await;
+
+    app.write(NFD, b"brand new");
+    watcher_settles().await;
+    app.sync(&id).await;
+    app.sync(&id).await;
+
+    assert_eq!(app.cloud.writes(), vec![format!("upload {NFC}")]);
+}

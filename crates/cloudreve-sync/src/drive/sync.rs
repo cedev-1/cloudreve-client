@@ -1,6 +1,6 @@
 use crate::drive::mounts::{DriveMode, Mount};
 use crate::drive::propagate;
-use crate::drive::utils::{is_partial_download, remote_path_to_local_relative_path};
+use crate::drive::utils::{is_partial_download, name_key, remote_path_to_local_relative_path};
 use crate::inventory::{MetadataEntry, FileMetadata};
 use crate::tasks::TaskPayload;
 use crate::utils::disk_space;
@@ -202,28 +202,17 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
 
     let remote_base = CrUri::new(remote_path)?;
 
-    // 1. Remote state: relative_path → FileResponse
+    // The three states are matched by `name_key`; `spelling` gives back the
+    // path to act on, as the server (else the inventory) writes it.
+
+    // 1. Remote state, listed
     let remote_files = list_remote_recursive(&mount.cr_client, &remote_base).await?;
-    let remote_map: HashMap<PathBuf, &FileResponse> = remote_files
-        .iter()
-        .filter(|f| f.file_type != file_type::FOLDER)
-        .filter_map(|f| {
-            let uri = CrUri::new(&f.path).ok()?;
-            match remote_path_to_local_relative_path(&uri, &remote_base) {
-                Ok(rel) => Some((rel, f)),
-                Err(e) => {
-                    tracing::warn!(target: "drive::sync", id = %mount.id, error = %format_args!("{e:#}"), "Skipping a listed entry with an unsafe path");
-                    None
-                }
-            }
-        })
-        .collect();
 
     // 2. Local state
     let local_files = walk_local(local_root.clone()).await?;
     let local_set: HashSet<PathBuf> = local_files
         .iter()
-        .filter_map(|p| p.strip_prefix(local_root).ok().map(|r| r.to_path_buf()))
+        .filter_map(|p| p.strip_prefix(local_root).ok().map(name_key))
         .collect();
     // After the walk: a disk unplugged on the way must not read as files
     // deleted by the user (see `drive::sync_root`).
@@ -231,26 +220,46 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
 
     // 3. DB state (last known synced state)
     let db_entries = load_db_entries(mount.inventory.clone(), mount.id.clone()).await?;
-    let db_set: HashSet<PathBuf> = db_entries
-        .iter()
-        .filter(|e| !e.is_folder)
-        .filter_map(|e| {
-            PathBuf::from(&e.local_path)
-                .strip_prefix(local_root)
-                .ok()
-                .map(|r| r.to_path_buf())
-        })
-        .collect();
-    let db_map: HashMap<PathBuf, &FileMetadata> = db_entries
-        .iter()
-        .filter(|e| !e.is_folder)
-        .filter_map(|e| {
-            PathBuf::from(&e.local_path)
-                .strip_prefix(local_root)
-                .ok()
-                .map(|r| (r.to_path_buf(), e))
-        })
-        .collect();
+    let mut db_map: HashMap<PathBuf, &FileMetadata> = HashMap::new();
+    for entry in db_entries.iter().filter(|e| !e.is_folder) {
+        let Ok(rel) = Path::new(&entry.local_path).strip_prefix(local_root) else { continue };
+        let key = name_key(rel);
+        // Both spellings tracked for one local file: go by the NFC one.
+        if rel == key || !db_map.contains_key(&key) {
+            db_map.insert(key, entry);
+        }
+    }
+    let db_set: HashSet<PathBuf> = db_map.keys().cloned().collect();
+
+    let mut remote_map: HashMap<PathBuf, &FileResponse> = HashMap::new();
+    let mut spelling: HashMap<PathBuf, PathBuf> = HashMap::new();
+    for f in remote_files.iter().filter(|f| f.file_type != file_type::FOLDER) {
+        let Ok(uri) = CrUri::new(&f.path) else { continue };
+        let rel = match remote_path_to_local_relative_path(&uri, &remote_base) {
+            Ok(rel) => rel,
+            Err(e) => {
+                tracing::warn!(target: "drive::sync", id = %mount.id, error = %format_args!("{e:#}"), "Skipping a listed entry with an unsafe path");
+                continue;
+            }
+        };
+        let key = name_key(&rel);
+        // The server can hold both spellings as two files, this folder only
+        // one: the one it was synced with, else the NFC one. The other is
+        // left alone on the server.
+        if remote_map.contains_key(&key) {
+            let tracked = db_map.get(&key).map(|e| PathBuf::from(&e.local_path));
+            let preferred = match &tracked {
+                Some(path) => *path == local_root.join(&rel),
+                None => rel == key,
+            };
+            tracing::warn!(target: "drive::sync", id = %mount.id, path = %rel.display(), "Two files on the server differ only by how an accent is written, syncing one of them");
+            if !preferred {
+                continue;
+            }
+        }
+        remote_map.insert(key.clone(), f);
+        spelling.insert(key, rel);
+    }
 
     // Warn up front if the whole sync cannot fit. This does not stop the sync:
     // whatever fits is still worth downloading, and the per-file guard in the
@@ -267,11 +276,13 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
         .collect();
 
     // Remote folders, for deleting a folder gone locally as one item.
-    let remote_folders: HashSet<PathBuf> = remote_files
+    let folder_spelling: HashMap<PathBuf, PathBuf> = remote_files
         .iter()
         .filter(|f| f.file_type == file_type::FOLDER)
         .filter_map(|f| remote_path_to_local_relative_path(&CrUri::new(&f.path).ok()?, &remote_base).ok())
+        .map(|rel| (name_key(&rel), rel))
         .collect();
+    let remote_folders: HashSet<PathBuf> = folder_spelling.keys().cloned().collect();
     // Paths a queued delete or move is about to act on: planning anything
     // else for them now would turn a rename into a delete plus an upload.
     let busy = propagate::busy_paths(mount)?;
@@ -296,7 +307,12 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
     };
 
     for rel in &all_paths {
-        let local_path = local_root.join(rel);
+        let tracked_path = db_map.get(rel).map(|e| PathBuf::from(&e.local_path));
+        let local_path = match (spelling.get(rel), &tracked_path) {
+            (Some(remote_rel), _) => local_root.join(remote_rel),
+            (None, Some(tracked)) => tracked.clone(),
+            (None, None) => local_root.join(rel),
+        };
         let in_remote = remote_map.contains_key(rel);
         let in_local = local_set.contains(rel);
         let in_db = db_set.contains(rel);
@@ -319,6 +335,15 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
         }
         if propagate::is_busy(&busy, &local_path) {
             continue;
+        }
+        // The server's file is now spelled the other way: its row follows,
+        // every task looks it up by the server's spelling.
+        if let Some(tracked) = tracked_path.filter(|t| *t != local_path) {
+            let tracked = tracked.to_string_lossy().to_string();
+            mount
+                .inventory
+                .rename_path(&tracked, &path_str)
+                .context("Failed to respell a file in the inventory")?;
         }
 
         match (in_db, in_local, in_remote) {
@@ -591,6 +616,7 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
                 |rel| !ignore.is_match(local_root.join(rel)),
             );
             for unit in units {
+                let unit = spelling.get(&unit).or(folder_spelling.get(&unit)).unwrap_or(&unit);
                 mount.task_queue.enqueue(TaskPayload::delete(local_root.join(unit))).await?;
             }
         }

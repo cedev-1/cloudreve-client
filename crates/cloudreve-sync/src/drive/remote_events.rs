@@ -445,6 +445,7 @@ impl Mount {
             }
         };
         for file in files {
+            let file = self.inventory.known_spelling(sync_root, &file);
             let Some(path_str) = file.to_str() else { continue };
             let synced = matches!(self.inventory.query_by_path(path_str), Ok(Some(meta)) if meta.is_synced_copy(&file));
             if !synced {
