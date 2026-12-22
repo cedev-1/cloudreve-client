@@ -1010,3 +1010,23 @@ async fn a_paused_on_demand_drive_is_still_paused_after_a_restart() {
     assert!(!app.info(&id).await.paused);
     app.manager.remove_drive(&id).await.unwrap();
 }
+
+/// Saved again while its previous version is being sent: that save goes up
+/// too, instead of being taken for the version just sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_saved_during_its_upload_is_sent_again() {
+    let (app, id) = synced().await;
+    let mount = app.manager.get_drive(&id).await.unwrap();
+    *mount.fs_watcher_for_tests().lock().await = None;
+    app.cloud.delay_uploads(Duration::from_secs(3));
+    let path = app.write("notes.txt", b"version 1");
+    mount.task_queue.enqueue(crate::tasks::TaskPayload::upload(&path)).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    app.write("notes.txt", b"version 2");
+    app.idle(&id).await;
+    app.sync(&id).await;
+
+    assert_eq!(app.cloud.content("notes.txt").unwrap(), b"version 2");
+    assert!(app.conflicts(&id).is_empty());
+}

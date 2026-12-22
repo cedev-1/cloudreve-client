@@ -38,6 +38,7 @@ struct State {
     served: usize,
     downloads_fail: bool,
     download_delay: Duration,
+    upload_delay: Duration,
 }
 
 impl State {
@@ -159,6 +160,11 @@ impl FakeCloud {
     pub fn delay_downloads(&self, delay: Duration) {
         self.state.lock().unwrap().download_delay = delay;
     }
+
+    /// Every uploaded chunk takes this long to be confirmed.
+    pub fn delay_uploads(&self, delay: Duration) {
+        self.state.lock().unwrap().upload_delay = delay;
+    }
 }
 
 fn respond(state: &Mutex<State>, base: &str, req: &Request) -> ResponseTemplate {
@@ -245,7 +251,7 @@ fn respond(state: &Mutex<State>, base: &str, req: &Request) -> ResponseTemplate 
                 st.put(&target, content);
                 st.writes.push(format!("upload {target}"));
             }
-            ResponseTemplate::new(200).set_body_json(json!({ "code": 0, "msg": "" }))
+            ResponseTemplate::new(200).set_body_json(json!({ "code": 0, "msg": "" })).set_delay(st.upload_delay)
         }
         ("PUT", "/file/content") => {
             let target = rel(&query("uri").unwrap());

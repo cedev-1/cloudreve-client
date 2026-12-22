@@ -4,7 +4,7 @@ use crate::events::SummaryNotifier;
 use crate::utils::toast::queue_conflict_toast;
 use crate::{
     drive::utils::{crosses_symlink, local_path_to_cr_uri},
-    inventory::{local_mtime_secs, ConflictState, FileMetadata, InventoryDb, MetadataEntry, NEVER_SYNCED_ETAG},
+    inventory::{ConflictState, FileMetadata, InventoryDb, MetadataEntry, NEVER_SYNCED_ETAG},
     tasks::queue::QueuedTask,
     uploader::{ProgressCallback, ProgressUpdate, UploadParams, Uploader, UploaderConfig},
 };
@@ -381,12 +381,20 @@ impl<'a> UploadTask<'a> {
                 .map(|dt| dt.timestamp())
                 .unwrap_or(0)
         };
+        // The time read before the upload, not now: a save made meanwhile was
+        // not (all) sent, and must still show as a change.
+        let sent_mtime = self
+            .local_info
+            .as_ref()
+            .and_then(|info| info.last_modified)
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
         let entry = MetadataEntry::new(drive_id, local_path_str, is_folder)
             .with_created_at(parse_ts(&file.created_at))
             .with_updated_at(parse_ts(&file.updated_at))
             .with_etag(file.primary_entity.clone().unwrap_or_default())
             .with_size(file.size)
-            .with_local_mtime(local_mtime_secs(&self.task.payload.local_path));
+            .with_local_mtime(sent_mtime);
         self.inventory.upsert(&entry).context("failed to update inventory")?;
 
         Ok(())
