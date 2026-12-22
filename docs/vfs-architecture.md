@@ -14,7 +14,7 @@ There is no macFUSE and no File Provider extension (the app is not signed):
 
 | OS | How the folder is mounted |
 |---|---|
-| macOS | An NFSv3 server inside the app, on `127.0.0.1` (`nfs3_server` crate), mounted with the system's `/sbin/mount_nfs`. |
+| macOS | An NFSv3 server inside the app (`nfs3_server` crate), on a Unix socket in a folder only the user can enter, mounted with the system's `/sbin/mount_nfs`. |
 | Linux | FUSE through the `fuser` crate (pure Rust, no libfuse link); mounting goes through the system's setuid `fusermount3`. |
 
 "One brain, two plugs": all behavior lives in one facade (`Vfs`); the NFS and
@@ -116,8 +116,16 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
 
 - `vfs_mode::attach`: clean a stale mount first, then require an empty folder,
   then (Linux) check `/dev/fuse` and `fusermount3`, then mount.
-- A marker `<cache>/mount.port` records the owner (macOS: the NFS port;
-  Linux: the pid). `cleanup_stale_mount` only force-unmounts a mount whose
+- macOS: the server listens on `<cache>/nfs/cloudreve-<random>.sock` (folder
+  mode 0700; under the user's temp folder when that path is too long). An NFS
+  caller's uid is only a claim and `nfsstat -m -v` shows anyone the root
+  handle, so a loopback port would let another account use the drive. If
+  `mount_nfs` refuses the socket, the app falls back to `127.0.0.1` and logs a
+  warning.
+- A marker `<cache>/mount.port` records the owner (macOS: the socket path, or
+  the port after a fallback or an older version; Linux: the pid). On macOS a
+  dead mount is also recognized without it: by the socket's name, or by the
+  port `nfsstat` gives. `cleanup_stale_mount` only force-unmounts a mount whose
   owner is gone — never another running instance's. On Linux a mount that
   answers ENOTCONN is stale even without a marker; `/proc/mounts` escapes
   (`\040` for a space) are decoded; the unmount ladder ends with

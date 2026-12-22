@@ -463,8 +463,8 @@ async fn measure_soft_timeout_budget_for_held_rpcs() {
 
     const DELAYS_MS: [u64; 6] = [250, 500, 1000, 2000, 4000, 8000];
     let variants: [(&str, &str); 2] = [
-        ("rto", "locallocks,mutejukebox,vers=3,tcp,soft,timeo=30,retrans=2"),
-        ("dumbtimer", "locallocks,mutejukebox,vers=3,tcp,soft,dumbtimer,timeo=30,retrans=2"),
+        ("rto", "locallocks,mutejukebox,vers=3,soft,timeo=30,retrans=2"),
+        ("dumbtimer", "locallocks,mutejukebox,vers=3,soft,dumbtimer,timeo=30,retrans=2"),
     ];
     let content = b"hello world";
     let local = tempfile::tempdir().unwrap();
@@ -1492,7 +1492,7 @@ fn cost_since(a: Cost, b: Cost) -> Cost {
 async fn measure_rpc_and_http_cost_of_mount_options() {
     use std::io::{Read, Write};
 
-    const BASELINE_OPTS: &str = "locallocks,mutejukebox,vers=3,tcp,soft,dumbtimer,timeo=30,retrans=2,\
+    const BASELINE_OPTS: &str = "locallocks,mutejukebox,vers=3,soft,dumbtimer,timeo=30,retrans=2,\
                                  nobrowse,rsize=1048576,wsize=1048576,readahead=4";
     // Each set twice, interleaved, so run-to-run noise on the shared
     // runner shows next to any difference between the sets.
@@ -1890,4 +1890,166 @@ async fn appending_to_a_big_file_from_a_slow_server_succeeds_and_uploads_every_b
     let uploaded = env.uploaded_content("export.log").expect("export.log was never uploaded");
     assert_eq!(uploaded.len(), expected.len());
     assert!(uploaded == expected, "the upload does not hold the old bytes followed by the appended ones");
+}
+
+/// The `/sbin/mount` line of `path`, e.g. "<source> on <path> (nfs, ...)".
+fn mount_line(path: &std::path::Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap();
+    let output = std::process::Command::new("/sbin/mount").output().expect("run /sbin/mount");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find(|line| line.contains(&format!(" on {} (", canonical.display())))
+        .expect("the drive must be in the mount table")
+        .to_string()
+}
+
+/// `nfsstat -m -v` tells any local process the root handle and the address
+/// of every NFS mount, and an NFS caller's uid is only a claim: with the
+/// server on a loopback port, another account could read and change every
+/// cloud file. On a socket in a folder closed to everyone else, it cannot
+/// even connect.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_of_a_mount_listens_only_on_a_socket_other_accounts_cannot_reach() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    let env = VfsTestEnv::new().await;
+    let vfs = new_test_vfs(&env).await;
+    let mp = tempfile::tempdir().unwrap();
+    let _guard = MountpointGuard(mp.path().to_path_buf());
+    let mounted = mount::mount(vfs, mp.path(), "CloudreveTest", env.cache_dir()).await.expect("mount");
+
+    let line = mount_line(mp.path());
+    let socket = line.strip_prefix('<').and_then(|l| l.split_once(">:/ on ")).map(|(path, _)| PathBuf::from(path));
+    let socket = socket.unwrap_or_else(|| panic!("not mounted from a unix socket: {line}"));
+    assert!(std::fs::metadata(&socket).unwrap().file_type().is_socket());
+    let folder = std::fs::metadata(socket.parent().unwrap()).unwrap();
+    assert_eq!(folder.permissions().mode() & 0o777, 0o700, "the socket's folder must be this user's alone");
+
+    mounted.unmount().await.expect("unmount");
+    assert!(!socket.exists(), "the socket must go with the mount");
+}
+
+/// Leaves a mount whose server is really gone, as a crash does (see
+/// `a_stale_mount_from_a_crashed_server_is_cleaned_and_remountable`).
+async fn leave_a_dead_mount(vfs: Arc<Vfs>, mountpoint: PathBuf, cache_dir: PathBuf, over_loopback: bool) {
+    let dedicated = tokio::runtime::Runtime::new().expect("build a dedicated runtime");
+    let mounted = dedicated
+        .spawn(async move {
+            if over_loopback {
+                mount::mount_over_loopback_for_tests(vfs, &mountpoint, &cache_dir).await
+            } else {
+                mount::mount(vfs, &mountpoint, "CloudreveTest", &cache_dir).await
+            }
+        })
+        .await
+        .expect("mount task panicked")
+        .expect("mount should succeed");
+    dedicated.shutdown_background();
+    mounted.abort_server_for_tests();
+}
+
+/// The app was updated, or its cache folder deleted, between a crash and
+/// this launch: the dead mount must still be recognized as ours — from an
+/// older version's loopback port as well as from a socket, with or without
+/// the marker file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_mount_is_cleaned_whatever_version_left_it_and_without_its_marker() {
+    let env = VfsTestEnv::new().await;
+    let vfs = new_test_vfs(&env).await;
+    let mp = tempfile::tempdir().unwrap();
+    let _guard = MountpointGuard(mp.path().to_path_buf());
+
+    for (over_loopback, keep_marker) in [(true, true), (true, false), (false, false)] {
+        leave_a_dead_mount(vfs.clone(), mp.path().to_path_buf(), env.cache_dir().to_path_buf(), over_loopback).await;
+        if !keep_marker {
+            std::fs::remove_file(env.cache_dir().join("mount.port")).unwrap();
+        }
+        let cleaned = tokio::time::timeout(
+            Duration::from_secs(15),
+            mount::cleanup_stale_mount(mp.path(), env.cache_dir()),
+        )
+        .await
+        .expect("cleanup timed out")
+        .unwrap();
+        assert!(cleaned, "loopback: {over_loopback}, marker: {keep_marker}");
+        assert_eq!(mount_table_entry_count(mp.path()), 0);
+    }
+}
+
+/// A second instance finds the first one's live mount: it must leave it
+/// alone, marker or not, whichever way it is served.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_mount_is_never_cleaned_even_without_its_marker() {
+    let env = VfsTestEnv::new().await;
+    let vfs = new_test_vfs(&env).await;
+    let mp = tempfile::tempdir().unwrap();
+    let _guard = MountpointGuard(mp.path().to_path_buf());
+
+    for over_loopback in [true, false] {
+        let mounted = if over_loopback {
+            mount::mount_over_loopback_for_tests(vfs.clone(), mp.path(), env.cache_dir()).await
+        } else {
+            mount::mount(vfs.clone(), mp.path(), "CloudreveTest", env.cache_dir()).await
+        }
+        .unwrap();
+        std::fs::remove_file(env.cache_dir().join("mount.port")).unwrap();
+        let cleaned = mount::cleanup_stale_mount(mp.path(), env.cache_dir()).await.unwrap();
+        assert!(!cleaned, "a live mount was torn down (loopback: {over_loopback})");
+        mounted.unmount().await.unwrap();
+    }
+}
+
+/// The kernel must come back by itself after its connection to the socket
+/// drops, as it does over TCP: otherwise one hiccup would leave the drive
+/// dead. A proxy socket stands between the two so the test can cut it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_kernel_reconnects_to_the_socket_after_losing_its_connection() {
+    let env = VfsTestEnv::new().await;
+    env.set_remote_files(vec![remote_file("hello.txt", 11, "e1")]).await;
+    env.serve_file_content("hello.txt", b"hello world").await;
+    let vfs = new_test_vfs(&env).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (server_path, proxy_path) = (dir.path().join("s.sock"), dir.path().join("p.sock"));
+    let _server = cloudreve_vfs::nfs::start_server_on_socket(
+        cloudreve_vfs::nfs::VfsNfs::new(vfs),
+        "test".into(),
+        &server_path,
+    )
+    .await
+    .unwrap();
+
+    let connections = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let proxy = tokio::net::UnixListener::bind(&proxy_path).unwrap();
+    let accepted = connections.clone();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = proxy.accept().await {
+            let mut upstream = tokio::net::UnixStream::connect(&server_path).await.unwrap();
+            accepted.lock().unwrap().push(tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            }));
+        }
+    });
+
+    let mp = tempfile::tempdir().unwrap();
+    let mountpoint = mp.path().to_path_buf();
+    let _guard = MountpointGuard(mountpoint.clone());
+    let path = proxy_path.display().to_string();
+    let opts = format!("{},proto=ticotsord,port={path},mountport={path}", mount::production_mount_opts_for_tests());
+    let (source, target) = (format!("<{path}>:/"), mountpoint.clone());
+    let status = blocking_with_timeout(move || {
+        std::process::Command::new("/sbin/mount_nfs").args(["-o", &opts, &source]).arg(&target).status().unwrap()
+    })
+    .await;
+    assert!(status.success());
+
+    let before = {
+        let mut connections = connections.lock().unwrap();
+        connections.iter().for_each(|c| c.abort());
+        std::mem::take(&mut *connections).len()
+    };
+    assert!(before > 0, "the kernel connected through the proxy");
+
+    let content = blocking_with_timeout(move || std::fs::read(mountpoint.join("hello.txt"))).await;
+    assert_eq!(content.expect("the drive must work again"), b"hello world");
+    assert!(!connections.lock().unwrap().is_empty(), "over a new connection");
 }

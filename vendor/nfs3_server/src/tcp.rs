@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info};
 
@@ -21,9 +21,17 @@ use crate::units::KIBIBYTE;
 use crate::vfs::adapters::ReadOnlyAdapter;
 use crate::vfs::{NfsFileSystem, NfsReadFileSystem};
 
+/// Cloudreve fork: what the server accepts connections on. A Unix socket
+/// in a private directory is reachable by its owner alone, unlike a
+/// loopback port.
+enum Listener {
+    Tcp(TcpListener),
+    Unix(UnixListener),
+}
+
 /// A NFS Tcp Connection Handler
 pub struct NFSTcpListener<T: NfsFileSystem + 'static> {
-    listener: TcpListener,
+    listener: Listener,
     port: u16,
     arcfs: Arc<T>,
     mount_signal: Option<mpsc::Sender<bool>>,
@@ -37,6 +45,12 @@ pub struct NFSTcpListener<T: NfsFileSystem + 'static> {
     // task aborted), so every connection it accepted stops too instead of
     // answering the kernel forever from a detached task.
     closed: tokio::sync::watch::Sender<bool>,
+}
+
+/// One accepted connection.
+enum Socket {
+    Tcp(TcpStream),
+    Unix(UnixStream),
 }
 
 impl<T: NfsFileSystem + 'static> Drop for NFSTcpListener<T> {
@@ -224,12 +238,54 @@ impl<T: NfsFileSystem + 'static> NFSTcpListener<T> {
             SocketAddr::V6(s) => s.port(),
         };
 
+        Ok(Self::with_listener(Listener::Tcp(listener), port, arcfs, generation_number))
+    }
+
+    /// Cloudreve fork: like [`Self::bind_with_generation`], on a Unix
+    /// stream socket created at `path` (which must not exist yet). There
+    /// is no port: `get_listen_port` answers 0.
+    pub fn bind_unix(path: &std::path::Path, fs: T, generation_number: u64) -> io::Result<Self> {
+        let listener = UnixListener::bind(path)?;
+        info!("Listening on {}", path.display());
+        Ok(Self::with_listener(Listener::Unix(listener), 0, Arc::new(fs), Some(generation_number)))
+    }
+
+    /// The next connection and a name for it, unique to the connection: the
+    /// transaction tracker tells retransmissions apart by (name, xid).
+    /// `None` for one whose peer is already gone.
+    async fn accept(&self) -> io::Result<Option<(Socket, String)>> {
+        match &self.listener {
+            Listener::Tcp(listener) => {
+                let (socket, _) = listener.accept().await?;
+                // Cloudreve fork: upstream `expect`ed here; a peer already gone
+                // (reset right after connecting) panicked the whole server.
+                let Ok(peer) = socket.peer_addr() else {
+                    debug!("dropping a connection whose peer is already gone");
+                    return Ok(None);
+                };
+                Ok(Some((Socket::Tcp(socket), peer.to_string())))
+            }
+            Listener::Unix(listener) => {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                let (socket, _) = listener.accept().await?;
+                let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(Some((Socket::Unix(socket), format!("unix:{id}"))))
+            }
+        }
+    }
+
+    fn with_listener(
+        listener: Listener,
+        port: u16,
+        arcfs: Arc<T>,
+        generation_number: Option<u64>,
+    ) -> Self {
         let file_handle_converter = generation_number.map_or_else(
             crate::vfs::handle::FileHandleConverter::new,
             crate::vfs::handle::FileHandleConverter::with_generation_number,
         );
 
-        Ok(Self {
+        Self {
             listener,
             port,
             arcfs,
@@ -240,7 +296,7 @@ impl<T: NfsFileSystem + 'static> NFSTcpListener<T> {
             file_handle_converter,
             caller_policy: None,
             closed: tokio::sync::watch::channel(false).0,
-        })
+        }
     }
 
     fn new_transaction_tracker() -> Arc<TransactionTracker> {
@@ -281,19 +337,17 @@ impl<T: NfsFileSystem + 'static> NFSTcpListener<T> {
 impl<T: NfsFileSystem + 'static> NFSTcp for NFSTcpListener<T> {
     /// Gets the true listening port. Useful if the bound port number is 0
     fn get_listen_port(&self) -> u16 {
-        let addr = self
-            .listener
-            .local_addr()
-            .expect("failed to get local address");
-        addr.port()
+        self.port
     }
 
     fn get_listen_ip(&self) -> IpAddr {
-        let addr = self
-            .listener
-            .local_addr()
-            .expect("failed to get local address");
-        addr.ip()
+        match &self.listener {
+            Listener::Tcp(listener) => listener
+                .local_addr()
+                .expect("failed to get local address")
+                .ip(),
+            Listener::Unix(_) => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        }
     }
 
     /// Sets a mount listener. A "true" signal will be sent on a mount
@@ -318,8 +372,9 @@ impl<T: NfsFileSystem + 'static> NFSTcp for NFSTcpListener<T> {
             // 256 descriptors) or a connection reset before accept returned
             // were enough. Every accept error is per-attempt: log, back off
             // (so EMFILE does not spin), keep serving.
-            let socket = match self.listener.accept().await {
-                Ok((socket, _)) => socket,
+            let (socket, client_addr) = match self.accept().await {
+                Ok(Some(accepted)) => accepted,
+                Ok(None) => continue,
                 Err(err) => {
                     let backoff = if matches!(err.raw_os_error(), Some(code) if code == EMFILE || code == ENFILE) {
                         Duration::from_millis(500)
@@ -331,15 +386,9 @@ impl<T: NfsFileSystem + 'static> NFSTcp for NFSTcpListener<T> {
                     continue;
                 }
             };
-            // Cloudreve fork: upstream `expect`ed here; a peer already gone
-            // (reset right after connecting) panicked the whole server.
-            let Ok(peer) = socket.peer_addr() else {
-                debug!("dropping a connection whose peer is already gone");
-                continue;
-            };
             let context = RPCContext {
                 local_port: self.port,
-                client_addr: peer.to_string(),
+                client_addr,
                 auth: nfs3_types::rpc::auth_unix::default(),
                 vfs: self.arcfs.clone(),
                 mount_signal: self.mount_signal.clone(),
@@ -349,12 +398,20 @@ impl<T: NfsFileSystem + 'static> NFSTcp for NFSTcpListener<T> {
                 caller_policy: self.caller_policy.clone(),
             };
             debug!("Accepting connection from {}", context.client_addr);
-            debug!("Accepting socket {:?} {:?}", socket, context);
+            debug!("Accepting socket {:?}", context);
             let mut closed = self.closed.subscribe();
             tokio::spawn(async move {
-                let _ = socket.set_nodelay(true);
+                let serve = async {
+                    match socket {
+                        Socket::Tcp(socket) => {
+                            let _ = socket.set_nodelay(true);
+                            process_socket(socket, context).await
+                        }
+                        Socket::Unix(socket) => process_socket(socket, context).await,
+                    }
+                };
                 tokio::select! {
-                    _ = process_socket(socket, context) => {}
+                    _ = serve => {}
                     _ = closed.wait_for(|c| *c) => {}
                 }
             });

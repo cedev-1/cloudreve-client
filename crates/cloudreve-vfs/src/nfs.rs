@@ -237,6 +237,16 @@ impl VfsNfs {
         }
     }
 
+    /// The same adapter with nothing in flight: a second server for a mount
+    /// attempt the first one failed.
+    pub(crate) fn fresh(&self) -> Self {
+        Self {
+            read_log: self.read_log.clone(),
+            rpc_counts: self.rpc_counts.clone(),
+            ..Self::with_read_jukebox_after(self.vfs.clone(), self.read_jukebox_after)
+        }
+    }
+
     /// The facade this adapter serves.
     pub(crate) fn vfs(&self) -> Arc<Vfs> {
         self.vfs.clone()
@@ -275,11 +285,14 @@ impl VfsNfs {
     }
 }
 
-/// The in-process NFS server behind one mount, listening on `127.0.0.1`,
-/// with no OS mount attached yet — see [`start_server`].
+/// The in-process NFS server behind one mount, with no OS mount attached
+/// yet — see [`start_server_on_socket`] and [`start_server`].
 #[doc(hidden)]
 pub struct NfsServer {
+    /// The loopback port, or 0 for a server on a Unix socket.
     pub port: u16,
+    /// The Unix socket it listens on, removed with the server.
+    socket: Option<std::path::PathBuf>,
     task: tokio::task::AbortHandle,
     stopped: tokio::sync::watch::Receiver<Option<String>>,
 }
@@ -300,13 +313,41 @@ impl NfsServer {
     }
 }
 
+impl Drop for NfsServer {
+    fn drop(&mut self) {
+        if let Some(socket) = &self.socket {
+            let _ = std::fs::remove_file(socket);
+        }
+    }
+}
+
+/// Serves `fs` on a Unix socket created at `path`, until aborted. What a
+/// mount uses: `nfsstat -m -v` shows any local process the root handle and
+/// the address of every NFS mount, and AUTH_UNIX is only a claim, so a
+/// loopback port lets another account (or a sandboxed app) forge this
+/// user's uid and use the drive. A socket in a directory only this user can
+/// enter keeps them out: whoever can open it can already open the mount.
+#[doc(hidden)]
+pub async fn start_server_on_socket(fs: VfsNfs, label: String, path: &std::path::Path) -> anyhow::Result<NfsServer> {
+    use anyhow::Context;
+    use nfs3_server::tcp::NFSTcpListener;
+
+    let generation = random_u64().context("reading a random nfs handle generation")?;
+    let listener = NFSTcpListener::bind_unix(path, fs, generation)
+        .with_context(|| format!("binding the in-process nfs3 server to {}", path.display()))?;
+    let mut server = serve(listener, label);
+    server.socket = Some(path.to_path_buf());
+    Ok(server)
+}
+
 /// Binds `fs` on an ephemeral `127.0.0.1` port and serves it until
 /// aborted, logging an ERROR and flagging [`NfsServer::stopped`] if it
-/// ever ends on its own. `label` names the drive in that log line.
+/// ever ends on its own. `label` names the drive in that log line. The
+/// fallback for a macOS whose `mount_nfs` refuses a Unix socket.
 #[doc(hidden)]
 pub async fn start_server(fs: VfsNfs, label: String) -> anyhow::Result<NfsServer> {
     use anyhow::Context;
-    use nfs3_server::tcp::{NFSTcp, NFSTcpListener};
+    use nfs3_server::tcp::NFSTcpListener;
 
     // Loopback keeps the network out, not the other local processes —
     // another account, or a sandboxed app of this user allowed outgoing
@@ -316,15 +357,21 @@ pub async fn start_server(fs: VfsNfs, label: String) -> anyhow::Result<NfsServer
     // MNT after the mount's own, so the root handle never leaves the kernel.
     // See `vendor/nfs3_server/src/caller_policy.rs`.
     let generation = random_u64().context("reading a random nfs handle generation")?;
-    let mut listener = NFSTcpListener::bind_with_generation("127.0.0.1:0", fs, generation)
+    let listener = NFSTcpListener::bind_with_generation("127.0.0.1:0", fs, generation)
         .await
         .context("binding the in-process nfs3 server to 127.0.0.1:0")?;
+    Ok(serve(listener, label))
+}
+
+fn serve(mut listener: nfs3_server::tcp::NFSTcpListener<VfsNfs>, label: String) -> NfsServer {
+    use nfs3_server::tcp::NFSTcp;
+
     listener.set_caller_policy(
         nfs3_server::caller_policy::CallerPolicy::new(vec![process_uid(), 0]).single_mount(),
     );
     let port = listener.get_listen_port();
     let server = tokio::spawn(async move { listener.handle_forever().await });
-    Ok(supervise(server, label, port))
+    supervise(server, label, port)
 }
 
 fn random_u64() -> std::io::Result<u64> {
@@ -357,7 +404,7 @@ fn supervise(
         );
         stopped_tx.send_replace(Some(reason));
     });
-    NfsServer { port, task, stopped }
+    NfsServer { port, socket: None, task, stopped }
 }
 
 /// Test-only RPC tally of one mount, see [`VfsNfs::with_rpc_counts`].
