@@ -136,7 +136,7 @@ enum FetchOutcome {
 /// tests) nothing at all. Emitted by `writeback::WriteBackQueue` (see
 /// `Vfs::close`/`open`'s hooks into it) and, for `UploadCancelled`/
 /// `UploadRenamed`, directly by `Vfs::open`/`Vfs::unlink` and
-/// `WriteBackQueue::migrate_armed_timer` — see each variant's doc for its
+/// `WriteBackQueue::follow_rename` — see each variant's doc for its
 /// exact emission site(s).
 ///
 /// RECONSTRUCTION-COMPLETE STATE MACHINE (phase-4 obligation carried from
@@ -146,20 +146,19 @@ enum FetchOutcome {
 /// - [`VfsEvent::UploadSucceeded`] — the upload landed in place.
 /// - [`VfsEvent::UploadFailed`] — every attempt in this cycle was
 ///   exhausted; the draft is parked `Pending` again, picked back up only by
-///   an explicit `retry_pending_uploads` (or app restart) — which starts a
+///   a later write, retry sweep, `retry_pending_uploads` or app restart — which starts a
 ///   brand new `UploadQueued`/terminal cycle of its own, not a continuation
 ///   of this one. (No separate "this one will never retry" variant exists:
 ///   this event itself is always this cycle's terminal outcome, regardless
 ///   of its `will_retry` field — that field describes whether the DRAFT
 ///   overall will be retried later, not whether THIS event has a
 ///   successor.)
-/// - [`VfsEvent::UploadCancelled`] — the debounce timer armed for this
-///   cycle was stopped before it ever fired: a reopen-for-write within the
-///   window (`Vfs::open`), or `Vfs::unlink` dropping the queued draft
-///   outright. Nothing was ever uploaded for this cycle.
+/// - [`VfsEvent::UploadCancelled`] — this cycle was stopped before its
+///   upload began: a reopen (`Vfs::open`), or `Vfs::unlink` dropping the
+///   queued draft outright. Nothing was ever uploaded for this cycle.
 /// - [`VfsEvent::UploadRenamed`] — `Vfs::rename` migrated this cycle's
-///   still-armed timer to a new path
-///   (`WriteBackQueue::migrate_armed_timer`) before it fired. The lifecycle
+///   queued upload to a new path (`WriteBackQueue::follow_rename`) before
+///   it began. The lifecycle
 ///   continues uninterrupted under the NEW path: a fresh
 ///   `UploadQueued { remote_path: to }` follows immediately, itself
 ///   guaranteed one of these same terminal outcomes.
@@ -168,19 +167,6 @@ enum FetchOutcome {
 ///   original draft is settled the same way `UploadSucceeded` settles one
 ///   (removed, or kept and re-armed — a fresh `UploadQueued` — if written
 ///   again mid-flight; see `WriteBackQueue::settle_uploaded_draft`).
-///
-/// KNOWN GAP (pre-existing, narrower than the three sites above): a draft
-/// queued via `retry_pending_uploads`/the startup resume
-/// (`WriteBackQueue::enqueue_immediate`, which spawns its upload
-/// immediately with no debounce timer for `cancel`/`migrate_armed_timer` to
-/// find) that gets unlinked or renamed in the brief scheduling window
-/// between being spawned and `process` actually running gets NO terminal
-/// event for that cycle: `cancel` finds nothing armed to stop, and
-/// `process` finds its draft already gone and returns silently (no event).
-/// Never observed to matter in practice (the window is a few microseconds
-/// of tokio scheduling, not a debounce-length one), and closing it fully
-/// would need synchronizing `enqueue_immediate`'s spawn against
-/// `unlink`/`rename`'s own per-path locks — out of scope for this task.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VfsEvent {
     UploadQueued { remote_path: String },
@@ -192,7 +178,7 @@ pub enum VfsEvent {
     /// own doc for the full terminal-state contract.
     UploadCancelled { remote_path: String },
     /// A queued upload's still-armed debounce timer was migrated to a new
-    /// path by `Vfs::rename` (via `WriteBackQueue::migrate_armed_timer`)
+    /// path by `Vfs::rename` (via `WriteBackQueue::follow_rename`)
     /// before it fired. The lifecycle continues under `to`: expect a fresh
     /// `UploadQueued { remote_path: to }` immediately after this event.
     UploadRenamed { from: String, to: String },
@@ -1370,12 +1356,7 @@ impl Vfs {
     /// Test-only: forces a draft's state directly, bypassing every normal
     /// transition path (`close`'s arm, `open`'s cancel, `process`'s own
     /// transitions). Same non-`#[cfg(test)]` reasoning as the two methods
-    /// above. Exists specifically to reproduce, without depending on the
-    /// actual microsecond scheduling race, the END STATE a cycle stranded
-    /// by a rename racing a firing debounce timer leaves behind — see
-    /// `WriteBackQueue::migrate_armed_timer`'s doc, case (b) — so the
-    /// recovery path (`retry_pending_uploads`) can be pinned by a
-    /// deterministic test.
+    /// above. Reproduces the state a cycle that died midway leaves behind.
     pub async fn set_draft_state_for_tests(&self, remote_path: &str, state: DraftState) -> Result<()> {
         self.drafts.lock().await.set_state(remote_path, state)
     }
@@ -2126,7 +2107,7 @@ impl Vfs {
         // `DraftStore::rename` below; a remote source must drop it here, or
         // it would keep overlaying its bytes on the renamed file and upload
         // them over it (a never-uploaded draft adopts the now-existing
-        // remote file on its 40004). Its armed timer closes its cycle with
+        // remote file on its 40004). Its queued upload closes its cycle with
         // `UploadCancelled`. An upload already in flight was refused as
         // busy above.
         {
@@ -2151,10 +2132,7 @@ impl Vfs {
             }
         };
         if had_draft {
-            // A no-op unless a debounce timer was actually armed for the
-            // old path (see `migrate_armed_timer`'s doc) — a draft still
-            // `Editing` or already `Uploading` has nothing to migrate here.
-            self.write_queue.migrate_armed_timer(&old_path, new_path.clone());
+            self.write_queue.follow_rename(&old_path, &new_path).await;
         }
 
         // The entry keeps its NodeId under the new name (see
@@ -2230,7 +2208,9 @@ impl Vfs {
             return Ok(data.len() as u32);
         }
         self.ensure_drafted(&of).await?;
-        self.drafts.lock().await.write(&of.key.remote_path, offset, data)?;
+        let mut drafts = self.drafts.lock().await;
+        drafts.write(&of.key.remote_path, offset, data)?;
+        self.unpark(&mut drafts, &of.key.remote_path);
         Ok(data.len() as u32)
     }
 
@@ -2264,8 +2244,21 @@ impl Vfs {
                 self.materialize(&of).await?;
             }
         }
-        self.drafts.lock().await.truncate(&of.key.remote_path, size)?;
+        let mut drafts = self.drafts.lock().await;
+        drafts.truncate(&of.key.remote_path, size)?;
+        self.unpark(&mut drafts, &of.key.remote_path);
         Ok(())
+    }
+
+    /// A draft parked after failed uploads was just written again: back to
+    /// `Editing`, so that closing the file queues it at once rather than at
+    /// the next retry sweep, up to ten minutes away.
+    fn unpark(&self, drafts: &mut DraftStore, remote_path: &str) {
+        if drafts.state(remote_path) == Some(DraftState::Pending) && self.write_queue.is_unscheduled(remote_path) {
+            if let Err(err) = drafts.set_state(remote_path, DraftState::Editing) {
+                tracing::warn!(remote_path, err = %format!("{err:#}"), "vfs: failed to persist a draft's editing state");
+            }
+        }
     }
 
     /// Lists a directory the way frontends must from phase 3 on: the real

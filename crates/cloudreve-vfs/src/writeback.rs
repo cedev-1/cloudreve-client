@@ -687,8 +687,8 @@ impl DraftStore {
     /// Includes `Uploading` entries deliberately: at startup they've always
     /// already been demoted to `Pending` by `DraftStore::open` before this
     /// is ever called, but `WriteBackQueue::retry_pending` also calls this
-    /// mid-process, where a `Uploading` entry can be a cycle stranded by a
-    /// rename (see `migrate_armed_timer`'s doc) rather than one truly still
+    /// mid-process, where a `Uploading` entry can be one a panicked cycle
+    /// left behind rather than one truly still
     /// in flight — `retry_pending` is what tells the two apart and recovers
     /// the former.
     pub fn pending(&self) -> Vec<String> {
@@ -772,21 +772,16 @@ pub struct WriteBackQueue {
     /// parallelism) — held for a whole draft's processing (conflict check
     /// through final state), not just the upload call itself.
     upload_gate: Arc<TokioMutex<()>>,
-    /// Debounce timers currently armed, keyed by remote path, so a reopen
-    /// within the window can cancel exactly the right one. A timer removes
-    /// its own entry the instant it fires (before doing any real work), so
-    /// a `cancel` racing in after that point correctly finds nothing and
-    /// reports it did not stop anything — see `cancel`'s doc.
-    timers: Arc<StdMutex<ArmedTimers>>,
-    /// Identifies each armed timer in `timers`, so a timer only ever takes
-    /// out its own entry — see `arm`.
-    next_timer: Arc<std::sync::atomic::AtomicU64>,
-    /// Outstanding work items: an armed-but-not-yet-fired timer, a
-    /// just-fired timer waiting for the `upload_gate`, and an upload
-    /// actually in flight all count as exactly one unit each, decremented
-    /// only when that item's whole cycle concludes (success, conflict, or
-    /// retries exhausted) or when a still-armed timer is cancelled by a
-    /// reopen. `wait_for_writeback_idle` polls this to zero.
+    /// The upload cycles queued and not started yet, by remote path: one
+    /// ticket from `schedule` until the cycle gets the `upload_gate` and
+    /// takes its draft (`claim`). Whatever takes a ticket out of here owns
+    /// ending its cycle, so a reopen, a delete or a rename stops a queued
+    /// upload just as well while it waits behind another one.
+    tickets: Arc<StdMutex<HashMap<String, Ticket>>>,
+    /// Identifies each ticket, so a task only ever claims its own.
+    next_ticket: Arc<std::sync::atomic::AtomicU64>,
+    /// Outstanding work items: one per ticket, then one per running cycle.
+    /// `wait_for_writeback_idle` polls this to zero.
     busy: Arc<AtomicUsize>,
     /// Test-overridable so the suite doesn't have to sit through the real
     /// 2s debounce (or the 1s/5s retry backoff) on every run. Not
@@ -802,43 +797,10 @@ pub struct WriteBackQueue {
     parked_retry_base: Arc<StdMutex<Duration>>,
     parked_retry_scheduled: Arc<std::sync::atomic::AtomicBool>,
     parked_retry_streak: Arc<std::sync::atomic::AtomicU32>,
-    /// Remote paths for which `run`/`process` is CURRENTLY executing — the
-    /// queue's own ground truth for "is anything genuinely in flight for
-    /// this path right now". Since draining is sequential (`upload_gate`)
-    /// this holds at most one path in practice today, but is a set (not a
-    /// single slot) so it stays correct if that ever changes.
-    ///
-    /// Exists to tell a draft that merely LOOKS `Uploading` in `DraftStore`
-    /// (state left behind by a cycle that got cut short — see
-    /// `migrate_armed_timer`'s doc for how a rename can cause exactly that)
-    /// apart from one an active `run` call still genuinely owns — see
-    /// `retry_pending`.
-    ///
-    /// Phase 4 (this task), two fixes:
-    ///
-    /// - **Panic safety.** Membership here is now maintained by a small
-    ///   RAII guard (see `run`'s body) constructed right after insertion
-    ///   and held for the rest of `run`'s call to `process` — so a PANIC
-    ///   unwinding through it (a bug, a dependency panicking, anything)
-    ///   still removes the path on the way out, exactly like a normal
-    ///   return. Before this fix, cleanup was a plain statement AFTER
-    ///   `process().await` returned: a panic there skipped it entirely,
-    ///   and since `arm`/`enqueue_immediate` never `.await` the
-    ///   `JoinHandle` they spawn `run` on, the panic is caught (and only
-    ///   logged) by tokio's own per-task `catch_unwind`, never observed by
-    ///   anything that could clean up after it — the path stayed in this
-    ///   set forever, in this process.
-    /// - **Single-flight `retry_pending`.** Broadened from "genuinely
-    ///   executing right now" to "claimed" — `retry_pending` itself now
-    ///   inserts a selected `Pending` candidate here WHILE STILL holding
-    ///   the `drafts` lock, before ever releasing it (see that method's
-    ///   doc) — so two callers racing the same reconnect moment, which can
-    ///   only ever interleave around that SAME lock (a real
-    ///   `tokio::sync::Mutex`, exclusive across threads, not just
-    ///   cooperative yielding), can never both see the same candidate as
-    ///   unclaimed. `run`'s own insert at the top of its body (unchanged)
-    ///   is then a harmless no-op for a path `retry_pending` already
-    ///   claimed — `HashSet::insert` on an existing member is idempotent.
+    /// Remote paths whose cycle is running (`process`), kept by a
+    /// [`RunGuard`] so a panic cannot leave one behind. Tells a draft that
+    /// merely looks `Uploading` in `DraftStore` (its cycle panicked) from
+    /// one being uploaded. Locked after `drafts` and `tickets`.
     in_flight: Arc<StdMutex<HashSet<String>>>,
     /// Test-only fault injection: when `true`, the NEXT `process` call
     /// panics right before handing the draft's bytes to the uploader
@@ -869,15 +831,20 @@ pub struct WriteBackQueue {
     drive: Arc<StdMutex<Arc<str>>>,
 }
 
-/// Armed debounce timers by remote path: (timer id, task) — see `arm`.
-type ArmedTimers = HashMap<String, (u64, tokio::task::JoinHandle<()>)>;
+/// A queued upload cycle — see `WriteBackQueue::tickets`.
+struct Ticket {
+    id: u64,
+    task: tokio::task::JoinHandle<()>,
+    /// Ends the debounce early.
+    start_now: Arc<tokio::sync::Notify>,
+    /// Whether the debounce is over, or was asked to end.
+    due: bool,
+}
 
-/// Scope guard for `WriteBackQueue::run` (phase 4, this task): removes
-/// `remote_path` from `in_flight` on drop — unconditionally, whether `run`
-/// returns normally or a panic unwinds through the `process` call it
-/// brackets. See `in_flight`'s field doc for the leak this closes and why a
-/// plain post-`.await` statement (the pre-this-task shape) cannot: a panic
-/// skips straight past it.
+/// Scope guard for one running cycle, from `claim` on: gives back its
+/// `in_flight` entry and its `busy` unit however it ends — return, shutdown
+/// dropping it, or panic. A panic leaves the draft `Uploading` with nothing
+/// scheduled for it: the parked-retry sweep picks it up.
 struct RunGuard<'a> {
     queue: &'a WriteBackQueue,
     remote_path: &'a str,
@@ -887,6 +854,10 @@ impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
         self.queue.in_flight.lock().unwrap().remove(self.remote_path);
         self.queue.discarded.lock().unwrap().remove(self.remote_path);
+        self.queue.busy.fetch_sub(1, Ordering::SeqCst);
+        if std::thread::panicking() {
+            self.queue.schedule_parked_retry();
+        }
     }
 }
 
@@ -897,18 +868,6 @@ struct CancelOnDrop<'a>(&'a Uploader);
 impl Drop for CancelOnDrop<'_> {
     fn drop(&mut self) {
         self.0.cancel();
-    }
-}
-
-/// Decrements `busy` on drop. Split from [`RunGuard`] and taken first
-/// thing in `run`: a run cancelled by [`WriteBackQueue::shutdown`] while
-/// still waiting for the `upload_gate` never built its `RunGuard`, and
-/// must still give back the unit `arm`/`enqueue_immediate` counted for it.
-struct BusyGuard<'a>(&'a WriteBackQueue);
-
-impl Drop for BusyGuard<'_> {
-    fn drop(&mut self) {
-        self.0.busy.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -929,8 +888,8 @@ impl WriteBackQueue {
             http,
             events,
             upload_gate: Arc::new(TokioMutex::new(())),
-            timers: Arc::new(StdMutex::new(HashMap::new())),
-            next_timer: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            tickets: Arc::new(StdMutex::new(HashMap::new())),
+            next_ticket: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             busy: Arc::new(AtomicUsize::new(0)),
             debounce: Arc::new(StdMutex::new(WRITEBACK_DEBOUNCE)),
             retry_backoff: Arc::new(StdMutex::new(UPLOAD_RETRY_BACKOFF)),
@@ -960,16 +919,15 @@ impl WriteBackQueue {
     }
 
     /// Stops this queue for good — see `Vfs::shutdown`. Idempotent. Armed
-    /// debounce timers are aborted (their drafts stay on disk, `Pending`,
-    /// picked up by the next launch's resume); every `run` — waiting for
-    /// the gate or mid-upload — is dropped at its next poll; `arm`,
-    /// `enqueue_immediate`, `retry_pending` and the parked-retry sweep all
-    /// turn into no-ops.
+    /// cycles are aborted (their drafts stay on disk, `Pending`, picked up
+    /// by the next launch's resume); a running one is dropped at its next
+    /// poll; `arm`, `retry_pending` and the parked-retry sweep all turn into
+    /// no-ops.
     pub fn shutdown(&self) {
         self.stopped.send_replace(true);
-        let timers: Vec<_> = self.timers.lock().unwrap().drain().collect();
-        for (_path, (_id, handle)) in timers {
-            handle.abort();
+        let tickets: Vec<_> = self.tickets.lock().unwrap().drain().collect();
+        for (_path, ticket) in tickets {
+            ticket.task.abort();
             self.busy.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -994,9 +952,9 @@ impl WriteBackQueue {
         *self.debounce.lock().unwrap() = d;
     }
 
-    /// Test-only override for the retry backoff. Also shortens the uploader's
-    /// own per-chunk retries. See the `debounce` field's
-    /// doc — same reasoning applies here.
+    /// Test-only override for the retry backoff. Also shortens the
+    /// uploader's own per-chunk retries. See the `debounce` field's doc —
+    /// same reasoning applies here.
     pub fn set_retry_backoff_for_tests(&self, backoff: [Duration; 2]) {
         *self.retry_backoff.lock().unwrap() = backoff;
     }
@@ -1038,52 +996,44 @@ impl WriteBackQueue {
     /// from this point on, even though the actual upload attempt waits out
     /// the debounce first.
     pub fn arm(&self, remote_path: String) {
+        let debounce = *self.debounce.lock().unwrap();
+        self.schedule(remote_path, debounce);
+    }
+
+    /// Queues an upload cycle for `remote_path`, to start after `delay`.
+    /// Replaces the one already queued for it, if any.
+    fn schedule(&self, remote_path: String, delay: Duration) {
+        // Held throughout: `shutdown` sets `stopped` before it drains the
+        // tickets, and the task looks for its ticket only once it exists.
+        let mut tickets = self.tickets.lock().unwrap();
         if self.is_stopped() {
             return;
+        }
+        if let Some(replaced) = tickets.remove(&remote_path) {
+            replaced.task.abort();
+            self.busy.fetch_sub(1, Ordering::SeqCst);
+            let _ = self
+                .events
+                .send(crate::vfs::VfsEvent::UploadCancelled { remote_path: remote_path.clone() });
         }
         self.busy.fetch_add(1, Ordering::SeqCst);
         let _ = self
             .events
             .send(crate::vfs::VfsEvent::UploadQueued { remote_path: remote_path.clone() });
 
-        let debounce = *self.debounce.lock().unwrap();
-        let timers = self.timers.clone();
-        let this = self.clone();
-        let path_for_timer = remote_path.clone();
-        let id = self.next_timer.fetch_add(1, Ordering::SeqCst);
-        // Held across the spawn so the timer, however short its debounce,
-        // can only look for its own entry once that entry exists.
-        let mut armed = self.timers.lock().unwrap();
-        let handle = tokio::spawn(async move {
-            tokio::time::sleep(debounce).await;
-            // Remove ourselves before doing any real work: once this has
-            // run, a racing `cancel` for the same path must find nothing
-            // and correctly report that it stopped nothing (see `cancel`).
-            // Our entry gone (or replaced) means `cancel`/`shutdown` took
-            // it — and with it this cycle's `busy` unit — while this task
-            // was between its sleep and here, too late for `abort` to land
-            // first: running anyway would give the unit back twice.
-            {
-                let mut timers = timers.lock().unwrap();
-                match timers.remove(&path_for_timer) {
-                    Some((entry_id, _)) if entry_id == id => {}
-                    Some(other) => {
-                        timers.insert(path_for_timer, other);
-                        return;
-                    }
-                    None => return,
+        let id = self.next_ticket.fetch_add(1, Ordering::SeqCst);
+        let start_now = Arc::new(tokio::sync::Notify::new());
+        let (this, path, now) = (self.clone(), remote_path.clone(), start_now.clone());
+        let task = tokio::spawn(async move {
+            if !delay.is_zero() {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = now.notified() => {}
                 }
             }
-            this.run(path_for_timer).await;
+            this.run(path, id).await;
         });
-        if let Some((_, superseded)) = armed.insert(remote_path.clone(), (id, handle)) {
-            // Never expected (a path is armed again only once its timer
-            // fired or was cancelled); accounted like a cancel so the
-            // replaced cycle still gets its one terminal event.
-            superseded.abort();
-            self.busy.fetch_sub(1, Ordering::SeqCst);
-            let _ = self.events.send(crate::vfs::VfsEvent::UploadCancelled { remote_path });
-        }
+        tickets.insert(remote_path, Ticket { id, task, start_now, due: delay.is_zero() });
     }
 
     /// Marks `remote_path` as deleted while its upload is in flight
@@ -1136,18 +1086,15 @@ impl WriteBackQueue {
             .send(crate::vfs::VfsEvent::UploadCancelled { remote_path: remote_path.to_string() });
     }
 
-    /// Cancels a still-armed debounce timer for `remote_path` (a reopen
-    /// within the window). Returns whether a timer was actually stopped:
-    /// `false` means it had already fired (or was never armed) — the
-    /// caller (`Vfs::open`) must only flip the draft back to `Editing` when
-    /// this returns `true`, or it would silently un-park a draft whose
-    /// upload is already underway (or already exhausted its retries and is
-    /// legitimately parked `Pending` awaiting a manual retry).
+    /// Cancels the upload cycle queued for `remote_path`, still in its
+    /// debounce or waiting behind another upload. Returns whether there was
+    /// one: `false` means the draft's upload is running, or that the draft
+    /// is parked after failed attempts — the caller (`Vfs::open`) flips the
+    /// draft back to `Editing` only on `true`.
     pub fn cancel(&self, remote_path: &str) -> bool {
-        let handle = self.timers.lock().unwrap().remove(remote_path);
-        match handle {
-            Some((_id, handle)) => {
-                handle.abort();
+        match self.tickets.lock().unwrap().remove(remote_path) {
+            Some(ticket) => {
+                ticket.task.abort();
                 self.busy.fetch_sub(1, Ordering::SeqCst);
                 true
             }
@@ -1155,164 +1102,86 @@ impl WriteBackQueue {
         }
     }
 
-    /// Task 10: moves a still-armed debounce timer from `old_path` to
-    /// `new_path` (the draft itself was already relocated in `DraftStore` by
-    /// the caller — see `Vfs::rename`). Without this, a rename of a `Pending`
-    /// draft would leave its timer armed under the OLD path; once it fired,
-    /// `process` would find nothing at that path any more (the draft
-    /// genuinely lives elsewhere now) and silently give up — the queued
-    /// upload would vanish under EITHER name, not just move to the new one.
-    ///
-    /// A fresh debounce window starting over is an acceptable, harmless
-    /// side effect (the same "just keep editing" coalescing `arm`/`cancel`
-    /// already provide for a reopen) — restarting the clock never loses
-    /// data, it only delays the eventual upload a little. A no-op if
-    /// nothing was actually armed (draft still `Editing`, or already
-    /// `Uploading`): there is nothing to migrate in either case.
-    ///
-    /// This only ever handles a timer caught BEFORE it fires — `cancel`
-    /// (which this is built on) is exactly as honest about a timer that
-    /// already fired as it always has been, and that honesty is exactly
-    /// what leaves two known gaps here, both a genuine TOCTOU between
-    /// `Vfs::rename` and a timer firing at the same moment, not merely a
-    /// theoretical concern:
-    ///
-    /// (a) The timer fires and `run`/`process` reads `base_etag(old_path)`
-    ///     BEFORE `DraftStore::rename` lands: `cancel` above already found
-    ///     nothing (the timer removed itself from `timers` the instant it
-    ///     fired, before doing any work — see `cancel`'s doc), so this is a
-    ///     no-op and no new timer is armed for `new_path`. `process` itself
-    ///     then finds the draft gone from `old_path` and gives up
-    ///     ("draft vanished — nothing to do"). The entry re-appears at
-    ///     `new_path` still `Pending` (rename never touches the state
-    ///     field) with no timer watching it — recoverable through
-    ///     `retry_pending` exactly like any other `Pending` draft, since
-    ///     that path never depends on a timer at all.
-    /// (b) The timer fires and `process` gets far enough to flip the draft
-    ///     to `Uploading` (still under `old_path`) before `DraftStore::rename`
-    ///     runs: the rename then relocates the (now `Uploading`) entry to
-    ///     `new_path` out from under `process`, whose own `data_path`
-    ///     lookup at `old_path` fails ("draft vanished mid-flight") and
-    ///     returns WITHOUT ever resetting the state — the entry is left
-    ///     sitting at `new_path` marked `Uploading` forever, in this
-    ///     process, with nothing left running for it. `retry_pending`'s
-    ///     stranded-`Uploading` recovery (see its own doc) is exactly the
-    ///     fix for this case: it is what makes (b) recoverable without a
-    ///     full app restart.
-    pub fn migrate_armed_timer(&self, old_path: &str, new_path: String) {
-        if self.cancel(old_path) {
-            // Closes out the OLD path's cycle (see `VfsEvent`'s
-            // state-machine doc): the timer really was still armed, so it
-            // migrates rather than vanishing — `arm` below immediately opens
-            // a fresh cycle under `new_path` with its own `UploadQueued`.
-            let _ = self.events.send(crate::vfs::VfsEvent::UploadRenamed {
-                from: old_path.to_string(),
-                to: new_path.clone(),
-            });
-            self.arm(new_path);
-        }
+    /// Whether nothing is queued or running for `remote_path`: a `Pending`
+    /// draft then only waits for the parked-retry sweep.
+    pub fn is_unscheduled(&self, remote_path: &str) -> bool {
+        !self.tickets.lock().unwrap().contains_key(remote_path) && !self.is_in_flight(remote_path)
     }
 
-    /// Re-arms every draft still `Pending` for immediate upload, bypassing
-    /// the debounce entirely. Returns how many were queued.
+    /// Queues the draft `Vfs::rename` just moved from `old_path` to
+    /// `new_path`, whatever its cycle was doing: in its debounce, waiting
+    /// behind another upload, parked after failures, or not queued yet
+    /// because the rename landed between the last handle's close and the
+    /// queuing of its draft. No handle is open on it (the caller checked),
+    /// so nothing else would. A fresh debounce only delays the upload a
+    /// little.
+    pub async fn follow_rename(&self, old_path: &str, new_path: &str) {
+        if self.cancel(old_path) {
+            // Closes the old path's cycle (see `VfsEvent`); `arm` below
+            // opens one under the new path.
+            let _ = self.events.send(crate::vfs::VfsEvent::UploadRenamed {
+                from: old_path.to_string(),
+                to: new_path.to_string(),
+            });
+        }
+        {
+            let mut drafts = self.drafts.lock().await;
+            match drafts.state(new_path) {
+                None => return,
+                Some(DraftState::Pending) => {}
+                Some(_) => {
+                    if let Err(err) = drafts.set_state(new_path, DraftState::Pending) {
+                        tracing::warn!(remote_path = new_path, err = %format!("{err:#}"), "writeback: failed to persist a renamed draft's queued state");
+                    }
+                }
+            }
+        }
+        self.arm(new_path.to_string());
+    }
+
+    /// Queues every draft waiting for its upload to start right away,
+    /// bypassing the debounce. Returns how many this call got moving: a
+    /// draft being uploaded, or already about to be, is left alone, so two
+    /// overlapping calls never upload one draft twice.
     ///
-    /// Also recovers a draft found `Uploading` that `in_flight` proves
-    /// nothing is genuinely processing any more — a STRANDED cycle, not one
-    /// actually in progress (see `migrate_armed_timer`'s doc, case (b), for
-    /// how a rename racing a firing debounce timer produces exactly this).
-    /// Before this recovery existed, a stranded `Uploading` draft was
-    /// invisible to this method (it only ever looked at `Pending`) and sat
-    /// stuck until the next full app restart, since only `DraftStore::open`
-    /// demotes `Uploading` back to `Pending`. Demoting it here first makes
-    /// the SAME hook phase 4 wires to reconnect (this method) able to
-    /// recover it too, without waiting for a restart. A draft genuinely
-    /// still being processed by THIS queue (present in `in_flight`) is left
-    /// alone — re-enqueueing it would race the upload already in flight for
-    /// it.
-    ///
-    /// Phase 4 (this task): single-flight against ITSELF. Two callers
-    /// racing the same reconnect moment (e.g. overlapping "back online"
-    /// notifications) used to both read the SAME `Pending` draft as a
-    /// fresh, unclaimed candidate — nothing marked it as spoken for until
-    /// its eventual `run()` call reached `process`'s `Uploading` state
-    /// transition, well after both callers had already returned — so both
-    /// enqueued it, producing two independent, overlapping upload attempts
-    /// for the same draft (serialized by `upload_gate`, not deduplicated by
-    /// it). The fix: a selected `Pending` candidate is inserted into
-    /// `in_flight` HERE, still holding the `drafts` lock — see that
-    /// field's doc for why two callers can never both observe the same
-    /// candidate as unclaimed once this holds, whether they overlap via
-    /// true multi-thread parallelism or single-task cooperative
-    /// interleaving (`tokio::join!` on this exact method is both, depending
-    /// on the runtime — the `drafts` lock is what makes either case safe).
+    /// Also recovers a draft left `Uploading` by a cycle that panicked
+    /// (`in_flight` proves nothing is processing it any more).
     pub async fn retry_pending(&self) -> usize {
         if self.is_stopped() {
             return 0;
         }
-        let candidates: Vec<String> = {
-            let mut drafts = self.drafts.lock().await;
-            let mut in_flight = self.in_flight.lock().unwrap();
-            let mut candidates = Vec::new();
-            for path in drafts.pending() {
-                if in_flight.contains(&path) {
-                    // Already genuinely running, OR already claimed by
-                    // this exact loop for a concurrent caller that got
-                    // here first — either way, not ours to re-enqueue.
-                    continue;
+        let mut started = 0;
+        let mut drafts = self.drafts.lock().await;
+        for path in drafts.pending() {
+            if self.is_in_flight(&path) {
+                continue;
+            }
+            if let Some(ticket) = self.tickets.lock().unwrap().get_mut(&path) {
+                if !ticket.due {
+                    ticket.due = true;
+                    ticket.start_now.notify_one();
+                    started += 1;
                 }
-                match drafts.state(&path) {
-                    Some(DraftState::Pending) => {
-                        in_flight.insert(path.clone());
-                        candidates.push(path);
-                    }
-                    Some(DraftState::Uploading) => {
-                        match drafts.set_state(&path, DraftState::Pending) {
-                            Ok(()) => {
-                                in_flight.insert(path.clone());
-                                candidates.push(path);
-                            }
-                            Err(err) => tracing::warn!(
-                                remote_path = %path,
-                                err = %format!("{err:#}"),
-                                "writeback: failed to demote a stranded Uploading draft"
-                            ),
-                        }
-                    }
-                    _ => {}
+                continue;
+            }
+            if drafts.state(&path) == Some(DraftState::Uploading) {
+                if let Err(err) = drafts.set_state(&path, DraftState::Pending) {
+                    tracing::warn!(remote_path = %path, err = %format!("{err:#}"), "writeback: failed to demote a stranded Uploading draft");
                 }
             }
-            candidates
-        };
-        self.enqueue_immediate(candidates)
+            self.schedule(path, Duration::ZERO);
+            started += 1;
+        }
+        started
     }
 
-    /// Queues each of `paths` for immediate upload, bypassing the debounce
-    /// entirely — the shared tail of `retry_pending` (phase 4's reconnect
-    /// hook) and `Vfs::new`'s startup re-enqueue (Task 9: a draft still
-    /// `Pending` when the app last quit must not wait for anyone to notice
-    /// and call `retry_pending_uploads` by hand). Takes plain paths, not a
-    /// `DraftStore` lock, so `Vfs::new` can call it with paths read off the
-    /// just-opened store BEFORE that store is even wrapped in its `Arc<Mutex>`
-    /// — no lock, no await, needed at that call site.
-    pub(crate) fn enqueue_immediate(&self, paths: Vec<String>) -> usize {
-        if self.is_stopped() {
-            // Release the claims `retry_pending` took for these.
-            let mut in_flight = self.in_flight.lock().unwrap();
-            for path in &paths {
-                in_flight.remove(path);
-            }
-            return 0;
+    /// Queues each of `paths` for immediate upload: `Vfs::new`'s resume of
+    /// the drafts the last session left, read off the store before it is
+    /// shared — no lock, no await needed there.
+    pub(crate) fn enqueue_immediate(&self, paths: Vec<String>) {
+        for path in paths {
+            self.schedule(path, Duration::ZERO);
         }
-        for path in &paths {
-            self.busy.fetch_add(1, Ordering::SeqCst);
-            let _ = self
-                .events
-                .send(crate::vfs::VfsEvent::UploadQueued { remote_path: path.clone() });
-            let this = self.clone();
-            let path = path.clone();
-            tokio::spawn(async move { this.run(path).await });
-        }
-        paths.len()
     }
 
     /// Resolves once nothing is armed, queued, or uploading. Polling rather
@@ -1327,17 +1196,8 @@ impl WriteBackQueue {
     }
 
     /// Runs one draft's whole processing cycle behind `upload_gate`
-    /// (sequential draining) and accounts for it in `busy` regardless of
-    /// outcome — including a PANIC unwinding through `process` (phase 4,
-    /// this task): `RunGuard` below is constructed right after `in_flight`
-    /// registration and dropped either at the end of this function's normal
-    /// return OR while unwinding, so both cleanup steps it performs
-    /// (removing `remote_path` from `in_flight`, decrementing `busy`)
-    /// happen exactly once either way. Before this fix both were plain
-    /// statements AFTER `process().await`, skipped entirely by a panic —
-    /// see `in_flight`'s field doc for the full consequence.
-    async fn run(&self, remote_path: String) {
-        let _busy = BusyGuard(self);
+    /// (sequential draining), once `ticket` is still the draft's own.
+    async fn run(&self, remote_path: String, ticket: u64) {
         let mut stopped = self.stopped.subscribe();
         // `shutdown` drops the cycle wherever it is — waiting for the gate,
         // or mid-request (the draft stays on disk; `DraftStore::open`
@@ -1347,11 +1207,34 @@ impl WriteBackQueue {
             _ = stopped.wait_for(|s| *s) => {}
             _ = async {
                 let _gate = self.upload_gate.lock().await;
-                self.in_flight.lock().unwrap().insert(remote_path.clone());
+                if !self.claim(&remote_path, ticket).await {
+                    return;
+                }
                 let _guard = RunGuard { queue: self, remote_path: &remote_path };
                 self.process(&remote_path).await;
             } => {}
         }
+    }
+
+    /// Turns `ticket` into a running cycle. `false`: the ticket was taken
+    /// back meanwhile (reopen, rename, delete, shutdown), or its draft is
+    /// gone. Atomic with every draft transition, under the `drafts` lock.
+    async fn claim(&self, remote_path: &str, ticket: u64) -> bool {
+        let drafts = self.drafts.lock().await;
+        let mut tickets = self.tickets.lock().unwrap();
+        if tickets.get(remote_path).map(|t| t.id) != Some(ticket) {
+            return false;
+        }
+        tickets.remove(remote_path);
+        if drafts.state(remote_path) != Some(DraftState::Pending) {
+            self.busy.fetch_sub(1, Ordering::SeqCst);
+            let _ = self
+                .events
+                .send(crate::vfs::VfsEvent::UploadCancelled { remote_path: remote_path.to_string() });
+            return false;
+        }
+        self.in_flight.lock().unwrap().insert(remote_path.to_string());
+        true
     }
 
     /// D5 (conflict check) + upload + D6 (success promotion) / retry, for

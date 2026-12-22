@@ -6,7 +6,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cloudreve_vfs::vfs::{Vfs, VfsEvent, DEFAULT_CACHE_MAX_BYTES};
+use cloudreve_vfs::vfs::{CreatePauseHook, Vfs, VfsEvent, DEFAULT_CACHE_MAX_BYTES};
 use common::{remote_file, uri_of, VfsTestEnv};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -156,4 +156,110 @@ async fn someone_elses_file_is_not_mistaken_for_an_unconfirmed_upload() {
     let VfsEvent::ConflictSaved { conflict_copy, .. } = outcome(&mut rx).await else { panic!("no conflict") };
     assert_eq!(env.remote_entry(&uri_of("known.txt")).unwrap().1, "e-theirs", "their version was overwritten");
     assert_eq!(env.uploaded_content(conflict_copy.rsplit('/').next().unwrap()).as_deref(), Some(&b"mine!"[..]));
+}
+
+/// Saves `first.txt` and holds the queue right after its upload landed:
+/// everything saved from then on waits its turn.
+async fn hold_the_queue(vfs: &Vfs) -> Arc<CreatePauseHook> {
+    let hook = Arc::new(CreatePauseHook::new());
+    vfs.pause_upload_before_settle_for_tests(hook.clone());
+    save_new(vfs, "first.txt", b"first").await;
+    tokio::time::timeout(Duration::from_secs(5), hook.parked.notified()).await.expect("first.txt never uploaded");
+    hook
+}
+
+/// Lets the held upload and all the later ones through, until idle.
+async fn release_the_queue(vfs: &Vfs, hook: Arc<CreatePauseHook>) {
+    let releaser = tokio::spawn(async move {
+        loop {
+            hook.resume.notify_one();
+            hook.parked.notified().await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), vfs.wait_for_writeback_idle()).await.expect("never idle");
+    releaser.abort();
+}
+
+#[tokio::test]
+async fn a_file_renamed_while_waiting_behind_another_upload_is_uploaded() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.set_remote_files(vec![]).await;
+    let (vfs, _rx) = open_vfs(&env);
+    let root = vfs.tree().root();
+    let hook = hold_the_queue(&vfs).await;
+
+    save_new(&vfs, "second.txt", b"waiting").await;
+    // Past the debounce: it now waits for first.txt.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    vfs.rename(root, "second.txt", root, "renamed.txt").await.unwrap();
+    // The old name is taken again at once, by a file still being written.
+    let (_, h) = vfs.create(root, "second.txt").await.unwrap();
+    vfs.write(h, 0, b"half").await.unwrap();
+
+    release_the_queue(&vfs, hook).await;
+    assert_eq!(env.uploaded_content("renamed.txt").as_deref(), Some(&b"waiting"[..]));
+    assert_eq!(env.uploaded_content("second.txt"), None, "uploaded while still being written");
+    vfs.close(h).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_file_reopened_while_waiting_behind_another_upload_is_uploaded_once_saved() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.set_remote_files(vec![]).await;
+    let (vfs, _rx) = open_vfs(&env);
+    let hook = hold_the_queue(&vfs).await;
+
+    save_new(&vfs, "second.txt", b"draft one").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    save_over(&vfs, "second.txt", b"draft two").await;
+
+    release_the_queue(&vfs, hook).await;
+    assert_eq!(env.uploaded_content("second.txt").as_deref(), Some(&b"draft two"[..]));
+    assert_eq!(env.upload_session_count(), 2, "first.txt and one version of second.txt");
+}
+
+/// What the last session left behind is queued at launch, and may be
+/// renamed before its turn comes.
+#[tokio::test]
+async fn a_leftover_draft_renamed_right_after_the_launch_is_uploaded() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.set_remote_files(vec![]).await;
+    {
+        let (vfs, _rx) = open_vfs(&env);
+        vfs.set_debounce_for_tests(Duration::from_secs(3600));
+        save_new(&vfs, "left.txt", b"left over").await;
+        vfs.shutdown();
+    }
+    // The server is down for the whole first cycle of the new session.
+    env.fail_next_upload_sessions(3);
+    let (vfs, _rx) = open_vfs(&env);
+    let root = vfs.tree().root();
+    let _ = vfs.rename(root, "left.txt", root, "kept.txt").await.expect("rename");
+    tokio::time::timeout(Duration::from_secs(10), vfs.wait_for_writeback_idle()).await.expect("never idle");
+    vfs.retry_pending_uploads().await;
+    tokio::time::timeout(Duration::from_secs(10), vfs.wait_for_writeback_idle()).await.expect("never idle");
+    assert_eq!(env.uploaded_content("kept.txt").as_deref(), Some(&b"left over"[..]));
+    assert_eq!(vfs.unsynced_file_count().await, 0);
+}
+
+/// Saving a file again whose upload was given up for now tries again right
+/// away, instead of at the next sweep.
+#[tokio::test]
+async fn saving_a_parked_file_again_uploads_it_without_waiting_for_the_sweep() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.set_remote_files(vec![]).await;
+    env.fail_next_upload_sessions(3);
+    let (vfs, mut rx) = open_vfs(&env); // sweeps stay 30 s apart
+    save_new(&vfs, "notes.txt", b"v1").await;
+    failure(outcome(&mut rx).await);
+    save_over(&vfs, "notes.txt", b"v2").await;
+    let end = outcome(&mut rx).await;
+    assert!(matches!(end, VfsEvent::UploadSucceeded { .. }), "{end:?}");
+    assert_eq!(env.uploaded_content("notes.txt").as_deref(), Some(&b"v2"[..]));
 }

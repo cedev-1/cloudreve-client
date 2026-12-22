@@ -1050,9 +1050,8 @@ async fn a_new_file_can_be_reopened_before_its_upload_lands() {
 
 // ---------------------------------------------------------------------
 // Coordinator review (Task 10 fix round): a draft that ends up stuck
-// `Uploading` in memory with nothing actually processing it any more (e.g.
-// a rename racing a firing debounce timer — see
-// `WriteBackQueue::migrate_armed_timer`'s doc, case (b)) must still be
+// `Uploading` in memory with nothing actually processing it any more (its
+// cycle panicked) must still be
 // recoverable through the SAME hook phase 4 already wires to reconnect
 // (`retry_pending_uploads`), not only at the next full app restart.
 // ---------------------------------------------------------------------
@@ -1368,7 +1367,7 @@ async fn unlinking_a_queued_draft_before_upload_emits_cancelled_and_uploads_noth
 
 /// Renaming a file whose save is still debounced migrates that cycle to the
 /// new path instead of silently vanishing (see
-/// `WriteBackQueue::migrate_armed_timer`'s doc): `UploadRenamed{from, to}`
+/// `WriteBackQueue::follow_rename`'s doc): `UploadRenamed{from, to}`
 /// closes out the OLD cycle, a fresh `UploadQueued` opens a new one under
 /// `to`, and the eventual success carries the NEW path.
 #[tokio::test]
