@@ -29,10 +29,7 @@
 //! run concurrently — e.g. a slow WRITE (its facade handle open for the
 //! duration of that one call) overlapping a RENAME on the same path is
 //! enough to legitimately trip `Vfs::rename`'s `is_subtree_open` guard and
-//! return [`RenameBusyError`](crate::vfs::RenameBusyError)/`JUKEBOX`; the
-//! narrower [`StaleHandleError`](crate::vfs::StaleHandleError) race (a
-//! read overlapping the exact instant its draft's upload removes it) is
-//! possible too, just tighter. What's actually true is narrower than
+//! return [`RenameBusyError`](crate::vfs::RenameBusyError)/`JUKEBOX`. What's actually true is narrower than
 //! "unreachable": there is no DETERMINISTIC way to drive that overlap
 //! through the trait object in a test (it depends on the tokio scheduler
 //! racing two concurrently-dispatched RPCs), so both mappings are pinned by

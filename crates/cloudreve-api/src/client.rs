@@ -143,6 +143,10 @@ pub struct Client {
     pub(crate) config: ClientConfig,
     pub(crate) http_client: HttpClient,
     pub(crate) sse_client: HttpClient,
+    /// For upload chunks: no read timeout, which would also run while the
+    /// chunk is being sent and cut any that takes longer. The caller of
+    /// `upload_chunk_stream` watches the bytes leave instead.
+    pub(crate) upload_client: HttpClient,
     pub(crate) tokens: Arc<RwLock<TokenStore>>,
     pub(crate) purchase_ticket: Arc<RwLock<Option<String>>>,
     on_credential_refreshed: Option<OnCredentialRefreshed>,
@@ -174,10 +178,20 @@ impl Client {
 
         let sse_client = sse_builder.build().expect("Failed to create SSE client");
 
+        let mut upload_builder = HttpClient::builder()
+            .connect_timeout(std::time::Duration::from_secs(config.timeout_seconds));
+
+        if let Some(ref user_agent) = config.user_agent {
+            upload_builder = upload_builder.user_agent(user_agent);
+        }
+
+        let upload_client = upload_builder.build().expect("Failed to create upload client");
+
         Self {
             config,
             http_client,
             sse_client,
+            upload_client,
             tokens: Arc::new(RwLock::new(TokenStore::new())),
             purchase_ticket: Arc::new(RwLock::new(None)),
             on_credential_refreshed: None,

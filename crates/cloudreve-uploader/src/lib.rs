@@ -65,8 +65,13 @@ pub struct UploaderConfig {
     pub retry_base_delay: Duration,
     /// Maximum delay between retries
     pub retry_max_delay: Duration,
-    /// Request timeout for chunk uploads
+    /// Time allowed to connect to a storage provider
     pub request_timeout: Duration,
+    /// How long a chunk being sent may go without a single byte leaving
+    pub stall_timeout: Duration,
+    /// How long the server may take to answer once a chunk is sent, on top
+    /// of what its size calls for (see `chunk::answer_limit`)
+    pub answer_timeout: Duration,
 }
 
 impl Default for UploaderConfig {
@@ -76,9 +81,14 @@ impl Default for UploaderConfig {
             retry_base_delay: Duration::from_secs(1),
             retry_max_delay: Duration::from_secs(30),
             request_timeout: Duration::from_secs(60),
+            stall_timeout: Duration::from_secs(60),
+            answer_timeout: Duration::from_secs(120),
         }
     }
 }
+
+/// Longest wait for a storage provider to assemble the chunks it received.
+const COMPLETE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Parameters for initiating an upload
 #[derive(Debug, Clone)]
@@ -166,6 +176,10 @@ impl Uploader {
             "Starting upload"
         );
 
+        if self.cancel_token.is_cancelled() {
+            return Err(UploadError::Cancelled.into());
+        }
+
         // Try to resume existing session or create new one
         let mut session = match self.get_or_create_session(&params).await? {
             Some(session) => {
@@ -197,14 +211,18 @@ impl Uploader {
         // Create chunk uploader based on policy type
         let chunk_uploader = self.create_chunk_uploader(&session)?;
 
-        // Upload all chunks
+        // Upload all chunks. A token of its own: a failed chunk stops the
+        // others by cancelling it, which must not cancel this uploader's
+        // next `upload`. Dropping this future stops the chunk tasks too.
+        let chunks_token = self.cancel_token.child_token();
+        let _stop_chunks = chunks_token.clone().drop_guard();
         let progress = Arc::new(progress);
         let result = chunk_uploader
             .upload_all(
                 &params.local_path,
                 &mut session,
                 progress,
-                &self.cancel_token,
+                &chunks_token,
             )
             .await;
 
@@ -238,7 +256,7 @@ impl Uploader {
                 }
                 // Clean up session from database
                 self.cleanup_session(&session).await?;
-                Err(e.into())
+                Err(e)
             }
         }
     }
@@ -385,7 +403,13 @@ impl Uploader {
             "Completing upload"
         );
 
-        providers::complete_upload(&self.http_client, &self.cr_client, session).await
+        tokio::select! {
+            done = providers::complete_upload(&self.http_client, &self.cr_client, session) => done,
+            _ = tokio::time::sleep(COMPLETE_TIMEOUT) => {
+                Err(UploadError::CompletionFailed("timed out".to_string()).into())
+            }
+            _ = self.cancel_token.cancelled() => Err(UploadError::Cancelled.into()),
+        }
     }
 
     /// Clean up session from database

@@ -15,10 +15,10 @@ The choice is made when you add the drive and cannot be changed afterwards. To s
 ## What to expect
 
 - **Opening a file** for the first time needs an internet connection. Large files start opening before they are fully downloaded (video and audio players can start right away).
-- **Saving or adding a file** works like on any folder. The upload starts a couple of seconds after the app finishes writing. The menu bar / tray popup shows how many files are waiting to upload.
+- **Saving or adding a file** works like on any folder. The upload starts a couple of seconds after the app finishes writing, or after 30 seconds without a change in a file the app keeps open. The menu bar / tray popup shows how many files are waiting to upload.
 - **Offline**: folders you already browsed and files you already opened stay available. Changes you make are kept and uploaded as soon as the connection is back, also after quitting or restarting the app.
 - **Changes made elsewhere** (web interface, another computer) appear in the folder within a few seconds.
-- **Same file changed in two places**: nothing is overwritten. Your version is uploaded next to the other one as a *conflicted copy*, and you get a notification.
+- **Same file changed in two places**: nothing is overwritten. Your version is uploaded next to the other one as a *conflicted copy*, and you get a notification. The same happens to a file that was being written when the computer lost power, since its end may be missing.
 - **Deleting a file** in the drive folder deletes it from your cloud. The drive has no trash of its own: on macOS, Finder offers *Delete Immediately*; on Linux, the file manager offers to delete permanently (the cloud's own trash still applies if your Cloudreve server has one).
 - **Cache**: opened files are kept in `~/.cloudreve/vfs-cache/` (at most 10 GB, less on a nearly full disk); the oldest are removed first. Files with changes not uploaded yet are never removed.
 - **Finder tags and other file metadata** (macOS) and file-manager view settings are kept on this computer only and are forgotten when the app quits.

@@ -13,7 +13,7 @@ use std::time::Duration;
 use cloudreve_uploader::{
     NoSessionStore, ProgressCallback, ProgressUpdate, UploadParams, Uploader, UploaderConfig,
 };
-use cloudreve_vfs::vfs::{RenameBusyError, StaleHandleError, Vfs, VfsEvent, DEFAULT_CACHE_MAX_BYTES};
+use cloudreve_vfs::vfs::{Vfs, VfsEvent, DEFAULT_CACHE_MAX_BYTES};
 use cloudreve_vfs::writeback::{DraftState, UPLOAD_RETRIES};
 use common::{remote_dir, remote_file, uri_of, VfsTestEnv};
 use tempfile::NamedTempFile;
@@ -1051,9 +1051,8 @@ async fn a_new_file_can_be_reopened_before_its_upload_lands() {
 
 // ---------------------------------------------------------------------
 // Coordinator review (Task 10 fix round): a draft that ends up stuck
-// `Uploading` in memory with nothing actually processing it any more (e.g.
-// a rename racing a firing debounce timer — see
-// `WriteBackQueue::migrate_armed_timer`'s doc, case (b)) must still be
+// `Uploading` in memory with nothing actually processing it any more (its
+// cycle panicked) must still be
 // recoverable through the SAME hook phase 4 already wires to reconnect
 // (`retry_pending_uploads`), not only at the next full app restart.
 // ---------------------------------------------------------------------
@@ -1177,17 +1176,13 @@ async fn a_write_during_an_inflight_upload_is_never_lost() {
 }
 
 // ---------------------------------------------------------------------
-// Final review, finding 2 (important): a handle opened while a draft
-// existed carries no download URL and a frozen pre-upload size. Once the
-// upload succeeds and removes the draft, such a handle's reads used to fall
-// through to the block cache — silently serving stale materialization-era
-// blocks (or empty reads for created files). Ruling shipped: purge the
-// file's block-cache entry on upload success, and make the no-draft+no-URL
-// read fail loudly with a distinct error — loud beats silently-stale.
+// A handle opened while a draft existed reads that draft. It must go on
+// doing so after the upload: the block cache holds the pre-edit bytes (or
+// nothing, for a created file), and the handle knows no newer version.
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_handle_kept_open_across_its_upload_fails_loudly() {
+async fn a_handle_kept_open_across_its_upload_still_reads_the_edited_file() {
     let env = VfsTestEnv::new().await;
     env.expect_uploads().await;
     let original: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
@@ -1212,37 +1207,26 @@ async fn a_handle_kept_open_across_its_upload_fails_loudly() {
     assert_eq!(during.as_ref(), b"PATCHED!!!", "a drafted handle reads the draft");
 
     // h2 still open: this close does not arm (`two_handles.rs`). The draft
-    // is uploaded and removed under h2 anyway by a retry sweep (reconnect,
-    // parked retry), which queues `Pending` drafts whatever is open.
+    // is uploaded under h2 anyway by a retry sweep (reconnect, parked
+    // retry), which queues `Pending` drafts whatever is open.
     vfs.close(h1).await.unwrap();
     vfs.set_draft_state_for_tests(&uri_of("held.bin"), DraftState::Pending).await.unwrap();
     vfs.retry_pending_uploads().await;
     vfs.wait_for_writeback_idle().await;
 
-    // The draft is gone and h2's frozen view cannot be served honestly any
-    // more: the read must fail loudly with the distinct stale-handle error,
-    // never silently serve the pre-edit bytes still cached under e1.
-    let read = vfs.read(h2, 100, 10).await;
-    let err = read.expect_err(
-        "a read on a handle that outlived its draft's upload must fail loudly, \
-         not serve stale pre-edit blocks",
-    );
-    assert!(
-        err.downcast_ref::<StaleHandleError>().is_some(),
-        "the failure must be the distinct stale-handle error (frontends map it \
-         to EIO/ESTALE), got: {err:#}"
-    );
-    vfs.close(h2).await.unwrap(); // closing the stale handle stays clean
+    // Never the pre-edit bytes once cached under e1.
+    let read = vfs.read(h2, 100, 10).await.expect("the file is still open");
+    assert_eq!(read.as_ref(), b"PATCHED!!!");
+    assert_eq!(vfs.unsynced_file_count().await, 0, "everything is on the server");
+    vfs.close(h2).await.unwrap();
+    assert_eq!(vfs.draft_state_for_tests(&uri_of("held.bin")).await, None, "the last close drops the draft");
+    vfs.wait_for_writeback_idle().await;
+    assert_eq!(env.upload_session_count(), 1, "nothing was written since");
 }
 
 /// Finding 2's purge, observed through the facade: after an upload lands,
 /// a FRESH open must genuinely refetch the file — never serve the
-/// pre-upload blocks the materialization warmed the cache with. The mock's
-/// listing etag deliberately does NOT change across the upload, mirroring
-/// the real-world window where the listing hasn't caught up with the new
-/// entity yet (D6's etag refresh is explicitly best-effort): the fresh
-/// open then keys the OLD etag, so `read_block`'s etag-mismatch
-/// self-invalidation cannot help — only the success-path purge does.
+/// pre-upload blocks the materialization warmed the cache with.
 #[tokio::test]
 async fn a_fresh_open_after_upload_serves_the_uploaded_content_not_stale_blocks() {
     let env = VfsTestEnv::new().await;
@@ -1267,8 +1251,6 @@ async fn a_fresh_open_after_upload_serves_the_uploaded_content_not_stale_blocks(
     let mut edited = original.clone();
     edited[100..110].copy_from_slice(b"PATCHED!!!");
     assert_eq!(env.uploaded_content("refetch.bin"), Some(edited.clone()));
-    // The "server" now stores what was uploaded — same etag in the listing.
-    env.serve_file_content("refetch.bin", &edited).await;
 
     let h2 = vfs.open(node).await.unwrap();
     let back = vfs.read(h2, 0, edited.len() as u32).await.unwrap();
@@ -1276,7 +1258,7 @@ async fn a_fresh_open_after_upload_serves_the_uploaded_content_not_stale_blocks(
         back.as_ref(),
         &edited[..],
         "a fresh open after the upload must refetch the uploaded content, not \
-         serve the pre-upload blocks still cached under the unchanged etag"
+         serve the pre-upload blocks"
     );
 }
 
@@ -1376,7 +1358,7 @@ async fn unlinking_a_queued_draft_before_upload_emits_cancelled_and_uploads_noth
 
 /// Renaming a file whose save is still debounced migrates that cycle to the
 /// new path instead of silently vanishing (see
-/// `WriteBackQueue::migrate_armed_timer`'s doc): `UploadRenamed{from, to}`
+/// `WriteBackQueue::follow_rename`'s doc): `UploadRenamed{from, to}`
 /// closes out the OLD cycle, a fresh `UploadQueued` opens a new one under
 /// `to`, and the eventual success carries the NEW path.
 #[tokio::test]
@@ -1686,31 +1668,12 @@ async fn a_panic_during_upload_does_not_leak_in_flight_tracking() {
     );
 }
 
-/// R3 (phase 4 task 3, routed from the task 2 re-review): the plain
-/// (non-conflict) upload path in `WriteBackQueue::process` used to have no
-/// terminal/adaptive handling for Cloudreve's `ObjectExisted` (40004) at
-/// all — R1 and R2 closed the two known doors into "a plain upload runs
-/// overwrite=false against a uri that already exists", but a THIRD,
-/// residual door stays open even with both fixed: the destination gets
-/// created remotely by someone else inside the listing-TTL window between
-/// `Vfs::create`'s own EEXIST check (which only sees a locally-cached,
-/// possibly stale listing) and the eventual, debounced upload. This test
-/// exercises exactly that residual door, independent of R1/R2's rename
-/// machinery entirely: `create()` sees nothing at the name (empty local
-/// listing), the draft begins with an empty `base_etag` (D5's conflict
-/// check never even runs for it), and only AFTER `close()` arms the
-/// debounce does the mock's listing start reporting a real file already at
-/// that exact name — simulating the server-side race. Before this fix, the
-/// eventual upload's `overwrite=false` request was refused with 40004,
-/// exhausted its full transient-retry budget retrying the IDENTICAL
-/// request, and parked the draft `Pending` with `UploadFailed{will_retry:
-/// true}` — forever, since nothing about the identical retry could ever
-/// succeed. The fix (controller ruling: prefer landing the bytes) re-runs
-/// the adoption logic inline: resolves what's ACTUALLY at the path now,
-/// adopts its etag, and retries once as an ordinary overwrite-in-place —
-/// the bytes land, `UploadSucceeded` fires, in bounded time.
+/// Someone else puts a file under the same name on the server between
+/// `create` finding the name free and this draft's upload. Theirs is not
+/// ours to replace: the draft goes up next to it as a conflict copy, once,
+/// without retrying a request that can only be refused again.
 #[tokio::test]
-async fn a_residual_40004_on_a_plain_upload_settles_via_adoption_not_endless_retry() {
+async fn a_file_created_on_both_sides_keeps_both_versions() {
     let env = VfsTestEnv::new().await;
     env.expect_uploads().await;
     env.set_remote_files(vec![]).await; // nothing at all when `create()` runs.
@@ -1725,42 +1688,30 @@ async fn a_residual_40004_on_a_plain_upload_settles_via_adoption_not_endless_ret
     let (_node, h) = vfs.create(root, "raced.txt").await.unwrap();
     let local_bytes = b"local draft bytes".to_vec();
     vfs.write(h, 0, &local_bytes).await.unwrap();
-    vfs.close(h).await.unwrap(); // Pending, debounce armed, base_etag == "".
-
-    // The residual race: the server gets a same-named file from somewhere
-    // else (another client, another device) in the window before this
-    // draft's own upload attempt runs.
-    env.set_remote_files(vec![remote_file("raced.txt", 5, "server-side-etag")]).await;
+    // Same size on purpose: only the content tells the two apart.
+    env.add_remote_file("raced.txt", b"their other bytes".to_vec(), "server-side-etag").await;
+    vfs.close(h).await.unwrap();
 
     let events = collect_events(&mut rx, 2).await;
-    match &events[..] {
-        [VfsEvent::UploadQueued { remote_path: q }, terminal] => {
-            assert!(q.ends_with("raced.txt"));
-            assert!(
-                matches!(terminal, VfsEvent::UploadSucceeded { .. }),
-                "a residual 40004 on a plain upload must settle via adoption (UploadSucceeded), \
-                 never park as UploadFailed{{will_retry:true}} to retry an identical doomed \
-                 request forever — got: {terminal:?}"
-            );
+    let copy = match &events[..] {
+        [VfsEvent::UploadQueued { .. }, VfsEvent::ConflictSaved { original, conflict_copy }] => {
+            assert_eq!(original, &uri_of("raced.txt"));
+            conflict_copy.clone()
         }
-        other => panic!("expected [Queued, Succeeded], got {other:?}"),
-    }
-
+        other => panic!("expected [Queued, ConflictSaved], got {other:?}"),
+    };
     vfs.wait_for_writeback_idle().await;
-    assert_eq!(
-        env.uploaded_content("raced.txt"),
-        Some(local_bytes),
-        "the draft's real bytes must actually land on the server, adopted onto the \
-         destination's current identity"
-    );
+    assert_eq!(env.uploaded_content(copy.rsplit('/').next().unwrap()), Some(local_bytes));
+    assert_eq!(env.uploaded_content("raced.txt"), None, "their file was overwritten");
+    assert_eq!(env.remote_entry(&uri_of("raced.txt")), Some((17, "server-side-etag".to_string())));
+    assert_eq!(env.upload_session_count(), 2, "one refused, one for the copy");
+    assert_eq!(vfs.unsynced_file_count().await, 0);
 }
 
-/// R3's disclosed fallback: when the 40004 destination resolves to a
-/// DIRECTORY, adoption is unsound (this facade never deletes a directory
-/// to make room for a file), so the controller ruling's fallback applies —
-/// a single terminal `UploadFailed{will_retry:false}`, never a retry of the
-/// identical doomed request, and never adoption either (which would be
-/// nonsensical for a directory).
+/// When a FOLDER took the name instead (this facade never deletes a
+/// directory to make room for a file): a single terminal
+/// `UploadFailed{will_retry:false}`, never a retry of the identical doomed
+/// request.
 #[tokio::test]
 async fn a_residual_40004_against_a_directory_settles_as_a_terminal_failure() {
     let env = VfsTestEnv::new().await;
@@ -1787,8 +1738,8 @@ async fn a_residual_40004_against_a_directory_settles_as_a_terminal_failure() {
             assert!(remote_path.ends_with("raced-dir"));
             assert!(
                 !will_retry,
-                "adoption is unsound against a directory — this must be the controller ruling's \
-                 disclosed terminal fallback, not an endless identical-request retry loop"
+                "a retry can only be refused again: this must not be an endless \
+                 identical-request loop"
             );
         }
         other => panic!("expected [Queued, Failed{{will_retry:false}}], got {other:?}"),
@@ -1841,28 +1792,29 @@ async fn deleting_a_new_file_while_its_upload_runs_leaves_nothing_on_the_server(
         matches!(&events[..], [VfsEvent::UploadQueued { .. }, VfsEvent::UploadCancelled { .. }]),
         "the cycle must end as cancelled, not succeeded: {events:?}"
     );
-    assert!(
-        env.last_deleted_uris().iter().any(|u| u == &uri),
-        "whatever the running upload created must be deleted again; deleted: {:?}",
-        env.last_deleted_uris()
-    );
+    assert_eq!(env.remote_entry(&uri), None, "the running upload brought the file back");
     assert!(vfs.lookup(root, "draft.txt").await.unwrap().is_none());
 }
 
-/// Rename a brand-new file while its upload is running: the running upload
-/// targets the OLD name and cannot be redirected. Accepting the rename left
-/// a stray copy under the old name on the server and the moved draft
-/// stranded (`Uploading`, no timer). The rename waits up to `BUSY_GRACE`
-/// for the upload to land, then is refused as busy (NFS turns that into a
-/// transparent client-side retry); it succeeds once the upload is done,
-/// leaving only the new name.
+/// Waits until the upload of `name` reached the server's door.
+async fn upload_started(env: &VfsTestEnv, name: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while env.uploaded_content(name).is_none() {
+        assert!(std::time::Instant::now() < deadline, "the upload of {name} never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Rename a brand-new file while a long upload of it runs: the upload is
+/// stopped and starts over under the new name. The old name never appears
+/// on the server.
 #[tokio::test]
-async fn renaming_a_file_while_a_long_upload_runs_is_busy_then_succeeds() {
+async fn renaming_a_file_while_a_long_upload_runs_uploads_it_under_the_new_name() {
     let env = VfsTestEnv::new().await;
     env.expect_uploads().await;
     env.expect_namespace_ops().await;
     env.set_remote_files(vec![]).await;
-    // Longer than `BUSY_GRACE`: the rename gives up waiting.
+    // 3 chunks: far longer than a rename may wait.
     env.slow_down_chunk_uploads(Duration::from_millis(3000));
 
     let (vfs, _rx) =
@@ -1874,31 +1826,90 @@ async fn renaming_a_file_while_a_long_upload_runs_is_busy_then_succeeds() {
     let (_node, h) = vfs.create(root, "Untitled.txt").await.unwrap();
     vfs.write(h, 0, b"meeting notes").await.unwrap();
     vfs.close(h).await.unwrap();
+    upload_started(&env, "Untitled.txt").await;
+    env.slow_down_chunk_uploads(Duration::ZERO);
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while env.uploaded_content("Untitled.txt").is_none() {
-        assert!(std::time::Instant::now() < deadline, "the upload never started");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    // The mock does not list what it received: list it like the real
-    // server does once the upload completes.
-    env.set_remote_files(vec![remote_file("Untitled.txt", 13, "e-up")]).await;
-
-    let err = vfs
-        .rename(root, "Untitled.txt", root, "Meeting.txt")
-        .await
-        .expect_err("a rename racing the running upload must be refused");
-    assert!(err.downcast_ref::<RenameBusyError>().is_some(), "unexpected error: {err:#}");
-
-    vfs.wait_for_writeback_idle().await;
-    vfs.rename(root, "Untitled.txt", root, "Meeting.txt")
-        .await
-        .expect("once the upload is done the rename goes through");
+    vfs.rename(root, "Untitled.txt", root, "Meeting.txt").await.expect("the rename must not fail");
     vfs.wait_for_writeback_idle().await;
 
+    assert_eq!(env.uploaded_content("Meeting.txt").as_deref(), Some(&b"meeting notes"[..]));
+    assert_eq!(env.remote_entry(&uri_of("Untitled.txt")), None, "a stray copy under the old name");
     assert!(vfs.lookup(root, "Untitled.txt").await.unwrap().is_none());
     assert!(vfs.lookup(root, "Meeting.txt").await.unwrap().is_some());
-    assert_eq!(env.last_rename().map(|(_, to)| to), Some("Meeting.txt".to_string()));
+}
+
+/// Save again while the first save is still uploading, the way editors do
+/// (a temporary file renamed over the document): the second save used to be
+/// refused as busy, and the app reported that it could not save.
+#[tokio::test]
+async fn a_second_save_during_a_long_upload_of_the_first_replaces_it() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.add_remote_file("doc.txt", b"original".to_vec(), "e1").await;
+    env.slow_down_chunk_uploads(Duration::from_millis(3000));
+
+    let (vfs, mut rx) =
+        Vfs::new(env.client(), common::REMOTE_BASE.into(), env.cache_dir(), DEFAULT_CACHE_MAX_BYTES)
+            .unwrap();
+    vfs.set_debounce_for_tests(Duration::from_millis(20));
+    let root = vfs.tree().root();
+    let save = |content: &'static [u8]| {
+        let vfs = &vfs;
+        async move {
+            let (_node, h) = vfs.create(root, ".doc.txt.tmp").await.unwrap();
+            vfs.write(h, 0, content).await.unwrap();
+            vfs.close(h).await.unwrap();
+            vfs.rename(root, ".doc.txt.tmp", root, "doc.txt").await
+        }
+    };
+    save(b"the first save").await.expect("first save");
+    upload_started(&env, "doc.txt").await;
+    save(b"the second save").await.expect("second save, during the first one's upload");
+    env.slow_down_chunk_uploads(Duration::ZERO);
+    vfs.wait_for_writeback_idle().await;
+
+    assert_eq!(env.uploaded_content("doc.txt").as_deref(), Some(&b"the second save"[..]));
+    assert_eq!(env.remote_entry(&uri_of("doc.txt")).unwrap().0, 15);
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(event, VfsEvent::ConflictSaved { .. }), "a save conflicted with the previous one: {event:?}");
+    }
+}
+
+/// The upload being replaced lands at the very moment it is stopped: the
+/// server has the first save, and the second must not take it for someone
+/// else's edit.
+#[tokio::test]
+async fn a_second_save_after_an_upload_stopped_too_late_is_no_conflict() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.add_remote_file("doc.txt", b"original".to_vec(), "e1").await;
+    // One chunk: the server has it all long before it answers.
+    env.slow_down_chunk_uploads(Duration::from_millis(3000));
+    let (vfs, mut rx) =
+        Vfs::new(env.client(), common::REMOTE_BASE.into(), env.cache_dir(), DEFAULT_CACHE_MAX_BYTES)
+            .unwrap();
+    vfs.set_debounce_for_tests(Duration::from_millis(20));
+    let root = vfs.tree().root();
+    let node = vfs.lookup(root, "doc.txt").await.unwrap().unwrap().0;
+    let h = vfs.open(node).await.unwrap();
+    vfs.truncate(h, 0).await.unwrap();
+    vfs.write(h, 0, b"one").await.unwrap();
+    vfs.close(h).await.unwrap();
+    upload_started(&env, "doc.txt").await;
+
+    let (_node, h) = vfs.create(root, ".doc.txt.tmp").await.unwrap();
+    vfs.write(h, 0, b"two").await.unwrap();
+    vfs.close(h).await.unwrap();
+    env.slow_down_chunk_uploads(Duration::ZERO);
+    vfs.rename(root, ".doc.txt.tmp", root, "doc.txt").await.expect("second save");
+    vfs.wait_for_writeback_idle().await;
+
+    assert_eq!(env.uploaded_content("doc.txt").as_deref(), Some(&b"two"[..]));
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(event, VfsEvent::ConflictSaved { .. }), "false conflict: {event:?}");
+    }
 }
 
 /// A save fails because the server had a hiccup (5xx, a short network
@@ -1946,7 +1957,7 @@ async fn a_failed_upload_is_retried_on_its_own_later() {
 }
 
 /// The common case of the race above: a small file's upload lands within
-/// `BUSY_GRACE`, so the rename just waits for it and succeeds — the app
+/// `UPLOAD_GRACE`, so the rename just waits for it and succeeds — the app
 /// never sees an error, and the server ends up with the new name only.
 #[tokio::test]
 async fn renaming_a_file_during_a_short_upload_waits_and_succeeds() {
@@ -1954,7 +1965,7 @@ async fn renaming_a_file_during_a_short_upload_waits_and_succeeds() {
     env.expect_uploads().await;
     env.expect_namespace_ops().await;
     env.set_remote_files(vec![]).await;
-    env.slow_down_chunk_uploads(Duration::from_millis(300));
+    env.slow_down_chunk_uploads(Duration::from_millis(100));
 
     let (vfs, _rx) =
         Vfs::new(env.client(), common::REMOTE_BASE.into(), env.cache_dir(), DEFAULT_CACHE_MAX_BYTES)
@@ -1966,12 +1977,7 @@ async fn renaming_a_file_during_a_short_upload_waits_and_succeeds() {
     vfs.write(h, 0, b"meeting notes").await.unwrap();
     vfs.close(h).await.unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while env.uploaded_content("Untitled.txt").is_none() {
-        assert!(std::time::Instant::now() < deadline, "the upload never started");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    env.set_remote_files(vec![remote_file("Untitled.txt", 13, "e-up")]).await;
+    upload_started(&env, "Untitled.txt").await;
 
     vfs.rename(root, "Untitled.txt", root, "Meeting.txt")
         .await

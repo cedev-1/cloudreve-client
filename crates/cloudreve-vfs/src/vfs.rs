@@ -86,6 +86,10 @@ const USER_AGENT: &str = concat!("cloudreve-desktop/", env!("CARGO_PKG_VERSION")
 /// `Vfs::settle_closed`. Under NFS's 3 s soft timeout.
 pub const BUSY_GRACE: Duration = Duration::from_millis(1500);
 
+/// How long, out of [`BUSY_GRACE`], a rename lets a running upload of its
+/// source or destination land before stopping it — see `Vfs::settle_upload`.
+pub const UPLOAD_GRACE: Duration = Duration::from_millis(700);
+
 /// Largest one local-only junk file may grow (see `crate::junk`). A
 /// `.DS_Store` reaches a few hundred KiB in a big folder; an AppleDouble
 /// sidecar carrying a resource fork or a Finder thumbnail a few MB.
@@ -163,9 +167,10 @@ struct OpenFile {
     ///
     /// Stays `None` for a handle opened on a draft (or a file just
     /// `create`d): it reads exclusively from the draft (see `Vfs::read`).
-    /// Should such a handle OUTLIVE its draft (the upload landed and removed
-    /// it), reads fail loudly with [`StaleHandleError`] rather than falling
-    /// through to the (purged) block cache — see `Vfs::read`.
+    /// An upload that lands keeps the draft while a handle is open; should
+    /// such a handle OUTLIVE its draft all the same, reads fail loudly with
+    /// [`StaleHandleError`] rather than falling through to the (purged)
+    /// block cache — see `Vfs::read`.
     download_url: RwLock<Option<String>>,
     /// Opened while a draft existed (or created here): its bytes were the
     /// draft's, never the server's — see the stale-handle check in `read`.
@@ -203,7 +208,7 @@ impl std::error::Error for ContentMismatchError {}
 /// tests) nothing at all. Emitted by `writeback::WriteBackQueue` (see
 /// `Vfs::close`/`open`'s hooks into it) and, for `UploadCancelled`/
 /// `UploadRenamed`, directly by `Vfs::open`/`Vfs::unlink` and
-/// `WriteBackQueue::migrate_armed_timer` — see each variant's doc for its
+/// `WriteBackQueue::follow_rename` — see each variant's doc for its
 /// exact emission site(s).
 ///
 /// RECONSTRUCTION-COMPLETE STATE MACHINE (phase-4 obligation carried from
@@ -213,20 +218,19 @@ impl std::error::Error for ContentMismatchError {}
 /// - [`VfsEvent::UploadSucceeded`] — the upload landed in place.
 /// - [`VfsEvent::UploadFailed`] — every attempt in this cycle was
 ///   exhausted; the draft is parked `Pending` again, picked back up only by
-///   an explicit `retry_pending_uploads` (or app restart) — which starts a
+///   a later write, retry sweep, `retry_pending_uploads` or app restart — which starts a
 ///   brand new `UploadQueued`/terminal cycle of its own, not a continuation
 ///   of this one. (No separate "this one will never retry" variant exists:
 ///   this event itself is always this cycle's terminal outcome, regardless
 ///   of its `will_retry` field — that field describes whether the DRAFT
 ///   overall will be retried later, not whether THIS event has a
 ///   successor.)
-/// - [`VfsEvent::UploadCancelled`] — the debounce timer armed for this
-///   cycle was stopped before it ever fired: a reopen-for-write within the
-///   window (`Vfs::open`), or `Vfs::unlink` dropping the queued draft
-///   outright. Nothing was ever uploaded for this cycle.
+/// - [`VfsEvent::UploadCancelled`] — this cycle was stopped before its
+///   upload began: a reopen (`Vfs::open`), or `Vfs::unlink` dropping the
+///   queued draft outright. Nothing was ever uploaded for this cycle.
 /// - [`VfsEvent::UploadRenamed`] — `Vfs::rename` migrated this cycle's
-///   still-armed timer to a new path
-///   (`WriteBackQueue::migrate_armed_timer`) before it fired. The lifecycle
+///   queued upload to a new path (`WriteBackQueue::follow_rename`) before
+///   it began. The lifecycle
 ///   continues uninterrupted under the NEW path: a fresh
 ///   `UploadQueued { remote_path: to }` follows immediately, itself
 ///   guaranteed one of these same terminal outcomes.
@@ -235,19 +239,6 @@ impl std::error::Error for ContentMismatchError {}
 ///   original draft is settled the same way `UploadSucceeded` settles one
 ///   (removed, or kept and re-armed — a fresh `UploadQueued` — if written
 ///   again mid-flight; see `WriteBackQueue::settle_uploaded_draft`).
-///
-/// KNOWN GAP (pre-existing, narrower than the three sites above): a draft
-/// queued via `retry_pending_uploads`/the startup resume
-/// (`WriteBackQueue::enqueue_immediate`, which spawns its upload
-/// immediately with no debounce timer for `cancel`/`migrate_armed_timer` to
-/// find) that gets unlinked or renamed in the brief scheduling window
-/// between being spawned and `process` actually running gets NO terminal
-/// event for that cycle: `cancel` finds nothing armed to stop, and
-/// `process` finds its draft already gone and returns silently (no event).
-/// Never observed to matter in practice (the window is a few microseconds
-/// of tokio scheduling, not a debounce-length one), and closing it fully
-/// would need synchronizing `enqueue_immediate`'s spawn against
-/// `unlink`/`rename`'s own per-path locks — out of scope for this task.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VfsEvent {
     UploadQueued { remote_path: String },
@@ -259,7 +250,7 @@ pub enum VfsEvent {
     /// own doc for the full terminal-state contract.
     UploadCancelled { remote_path: String },
     /// A queued upload's still-armed debounce timer was migrated to a new
-    /// path by `Vfs::rename` (via `WriteBackQueue::migrate_armed_timer`)
+    /// path by `Vfs::rename` (via `WriteBackQueue::follow_rename`)
     /// before it fired. The lifecycle continues under `to`: expect a fresh
     /// `UploadQueued { remote_path: to }` immediately after this event.
     UploadRenamed { from: String, to: String },
@@ -907,6 +898,7 @@ impl Vfs {
             tree.clone(),
             drafts.clone(),
             cache.clone(),
+            http.clone(),
             events_tx.clone(),
         );
         // Re-enqueue them for an immediate upload attempt now, before this
@@ -1117,6 +1109,8 @@ impl Vfs {
             return Ok(FileHandle(handle_id));
         }
 
+        // From before the draft is looked for: see `open_handles`.
+        let counted = self.write_queue.handle_opened(&attr.remote_path);
         self.cache.lock().await.retain(&key);
 
         // A path with an active draft is always read straight from that
@@ -1164,11 +1158,15 @@ impl Vfs {
                         .send(VfsEvent::UploadCancelled { remote_path: attr.remote_path.clone() });
                     if let Err(err) = drafts.set_state(&attr.remote_path, DraftState::Editing) {
                         // No handle is registered: give back the retain
-                        // taken above, or the entry stays pinned forever.
+                        // taken above, or the entry stays pinned forever,
+                        // and queue the draft again, or no close ever would.
+                        let _ = drafts.set_state(&attr.remote_path, DraftState::Pending);
                         drop(drafts);
+                        self.write_queue.arm(attr.remote_path.clone());
                         self.cache.lock().await.release(&key);
                         return Err(err);
                     }
+                    self.write_queue.watch_idle();
                 }
             }
         }
@@ -1191,6 +1189,7 @@ impl Vfs {
 
         let handle_id = self.next_handle.fetch_add(1, Ordering::SeqCst);
         self.open_files.write().await.insert(handle_id, open_file);
+        counted.keep();
         Ok(FileHandle(handle_id))
     }
 
@@ -1460,13 +1459,21 @@ impl Vfs {
         // Another handle still open on the file (FUSE: one per open(2))
         // may still write: arming now would upload and remove the draft
         // under it, and its next write would start a fresh draft from the
-        // server's copy. The last handle to close arms.
-        let other_open =
-            self.open_files.read().await.values().any(|o| o.key.remote_path == of.key.remote_path);
-        if other_open {
+        // server's copy. The last handle to close arms. Looked at under the
+        // `drafts` lock, so an open or a finishing upload sees either this
+        // handle or what is decided here.
+        self.write_queue.handle_closed(&of.key.remote_path);
+        let mut drafts = self.drafts.lock().await;
+        if self.write_queue.has_handles(&of.key.remote_path) {
             return Ok(());
         }
-        let mut drafts = self.drafts.lock().await;
+        if drafts.is_uploaded(&of.key.remote_path) {
+            // Kept only for the handles; the server has it all.
+            if let Err(err) = drafts.remove(&of.key.remote_path) {
+                tracing::warn!(remote_path = %of.key.remote_path, err = %format!("{err:#}"), "vfs: failed to remove an uploaded draft");
+            }
+            return Ok(());
+        }
         if let Some(DraftState::Editing) = drafts.state(&of.key.remote_path) {
             // `set_state` flips the state in memory even when persisting it
             // fails (disk full): arm regardless, or the draft would sit
@@ -1500,6 +1507,16 @@ impl Vfs {
     /// afterwards, only the server side is cut.
     pub fn shutdown(&self) {
         self.write_queue.shutdown();
+        // Files still open: flush what was written, or the computer turned
+        // off right after would leave the next launch doubting it
+        // (`Entry::incomplete`). Best-effort, this cannot wait for the lock.
+        if let Ok(mut drafts) = self.drafts.try_lock() {
+            for path in drafts.editing() {
+                if let Err(err) = drafts.set_state(&path, DraftState::Pending) {
+                    tracing::warn!(remote_path = %path, err = %format!("{err:#}"), "vfs: failed to flush an open draft at shutdown");
+                }
+            }
+        }
         self.stop_nudging_now();
     }
 
@@ -1544,6 +1561,12 @@ impl Vfs {
         self.write_queue.set_retry_backoff_for_tests(backoff);
     }
 
+    /// Test-only: overrides `writeback::IDLE_FLUSH`. Same reasoning as
+    /// `set_debounce_for_tests`.
+    pub fn set_idle_flush_for_tests(&self, idle: Duration) {
+        self.write_queue.set_idle_flush_for_tests(idle);
+    }
+
     /// Test-only: overrides how long a draft parked by failed attempts
     /// waits before it is retried on its own. Same reasoning as
     /// `set_debounce_for_tests`.
@@ -1554,12 +1577,7 @@ impl Vfs {
     /// Test-only: forces a draft's state directly, bypassing every normal
     /// transition path (`close`'s arm, `open`'s cancel, `process`'s own
     /// transitions). Same non-`#[cfg(test)]` reasoning as the two methods
-    /// above. Exists specifically to reproduce, without depending on the
-    /// actual microsecond scheduling race, the END STATE a cycle stranded
-    /// by a rename racing a firing debounce timer leaves behind — see
-    /// `WriteBackQueue::migrate_armed_timer`'s doc, case (b) — so the
-    /// recovery path (`retry_pending_uploads`) can be pinned by a
-    /// deterministic test.
+    /// above. Reproduces the state a cycle that died midway leaves behind.
     pub async fn set_draft_state_for_tests(&self, remote_path: &str, state: DraftState) -> Result<()> {
         self.drafts.lock().await.set_state(remote_path, state)
     }
@@ -1700,7 +1718,13 @@ impl Vfs {
         // Empty base_etag: this path has no remote counterpart yet, so the
         // eventual upload (Task 8, D5) must never run the conflict check —
         // there is nothing on the server to conflict with.
-        self.drafts.lock().await.begin(&attr.remote_path, "", DraftInit::Empty)?;
+        let counted = self.write_queue.handle_opened(&attr.remote_path);
+        let begun = self.drafts.lock().await.begin(&attr.remote_path, "", DraftInit::Empty);
+        if let Err(err) = begun {
+            self.tree.forget_local_entry(parent, name).await;
+            return Err(err);
+        }
+        self.write_queue.watch_idle();
 
         // Test-only pause point — see `CreatePauseHook`'s doc. A no-op
         // (`create_pause_hook` is `None`) on every real call.
@@ -1715,6 +1739,7 @@ impl Vfs {
         let open_file = Arc::new(OpenFile { key, size: 0, download_url: RwLock::new(None), opened_on_draft: true });
         let handle_id = self.next_handle.fetch_add(1, Ordering::SeqCst);
         self.open_files.write().await.insert(handle_id, open_file);
+        counted.keep();
         Ok((node, FileHandle(handle_id)))
     }
 
@@ -1791,8 +1816,8 @@ impl Vfs {
     }
 
     /// Removes a file or folder. A drafted file's local edits (and any
-    /// armed/queued upload) are discarded outright — deleting the file
-    /// makes any pending write moot. If the draft's `base_etag` is empty
+    /// queued or running upload) go with it, once the server deleted the
+    /// file: if it refuses, they are kept and still uploaded. If the draft's `base_etag` is empty
     /// (`create`'s brand-new-file case), the file never existed remotely and
     /// `delete_files` is skipped entirely: there is nothing on the server to
     /// remove.
@@ -1888,53 +1913,48 @@ impl Vfs {
             return Err(anyhow::Error::new(UnlinkBusyError { remote_path }));
         }
 
-        // `cancel` is a harmless no-op if nothing is currently armed for
-        // this path (draft still `Editing`, or an upload already
-        // `Uploading` — the latter simply finds its draft gone mid-flight,
-        // a case `WriteBackQueue::process` already handles gracefully).
-        let dropped_base_etag = {
-            let mut drafts = self.drafts.lock().await;
-            match drafts.base_etag(&remote_path) {
-                Some(base_etag) => {
-                    // Closes out this cycle's `UploadQueued` (see
-                    // `VfsEvent`'s state-machine doc) whenever there really
-                    // was a still-armed debounce timer to stop — a draft
-                    // still `Editing` (never closed, never queued) or one
-                    // already `Uploading` correctly emits nothing here: the
-                    // former was never queued at all, the latter's own
-                    // in-flight cycle settles on its own terms (see
-                    // `WriteBackQueue::process`'s "draft vanished mid-flight"
-                    // handling).
-                    if self.write_queue.cancel(&remote_path) {
-                        let _ = self
-                            .events
-                            .send(VfsEvent::UploadCancelled { remote_path: remote_path.clone() });
-                    } else {
-                        // An upload already running keeps going (its bytes
-                        // may be on the server already); it undoes itself
-                        // when it ends — see `discard_in_flight`.
-                        self.write_queue.discard_in_flight(&remote_path);
-                    }
-                    drafts.remove(&remote_path)?;
-                    Some(base_etag)
-                }
-                None => None,
-            }
-        };
+        // No upload of it may start from here on, and a running one stops:
+        // its bytes would bring the file back.
+        let _hold = self.write_queue.hold(&[&remote_path]);
+        let still_uploading = !attr.is_dir
+            && self.write_queue.supersede(&remote_path)
+            && !self.settle_upload(&remote_path).await
+            // Could not be stopped in time: it undoes itself when it ends.
+            && self.write_queue.discard_in_flight(&remote_path);
 
-        if dropped_base_etag.as_deref() == Some("") {
+        // Never uploaded: nothing on the server to delete.
+        if self.drafts.lock().await.base_etag(&remote_path).as_deref() == Some("") {
+            self.drop_draft(&remote_path).await;
             self.tree.invalidate_path(&remote_path).await;
             return Ok(());
         }
 
-        self.client
+        // The draft goes only once the server deleted the file: if it
+        // refuses, the file is still there and so are its unsent edits.
+        let deleted = self
+            .client
             .delete_files(&DeleteFileService {
                 uris: vec![remote_path.clone()],
                 unlink: None,
                 skip_soft_delete: None,
             })
             .await
-            .context("failed to delete")?;
+            .context("failed to delete");
+        if let Err(err) = deleted {
+            // Refused because it is already gone: deleted elsewhere.
+            let gone = !attr.is_dir && matches!(self.write_queue.server_file(&remote_path).await, Ok(None));
+            if gone {
+                self.drop_draft(&remote_path).await;
+                self.tree.invalidate_path(&remote_path).await;
+                return Ok(());
+            }
+            if still_uploading {
+                self.write_queue.keep_in_flight(&remote_path);
+            }
+            self.write_queue.requeue_if_stranded(&remote_path).await;
+            return Err(err);
+        }
+        self.drop_draft(&remote_path).await;
 
         if attr.is_dir {
             // The folder's local-only junk (see `crate::junk`) went with it.
@@ -1948,15 +1968,25 @@ impl Vfs {
         Ok(())
     }
 
+    /// Forgets the draft of a file that no longer exists, and its queued
+    /// upload. `UploadCancelled` closes the cycle if there was one; a
+    /// running one ends on its own terms (see `discard_in_flight`).
+    async fn drop_draft(&self, remote_path: &str) {
+        let mut drafts = self.drafts.lock().await;
+        if drafts.state(remote_path).is_none() {
+            return;
+        }
+        if self.write_queue.cancel(remote_path) {
+            let _ = self.events.send(VfsEvent::UploadCancelled { remote_path: remote_path.to_string() });
+        }
+        if let Err(err) = drafts.remove(remote_path) {
+            tracing::warn!(remote_path, err = %format!("{err:#}"), "vfs: failed to remove the draft of a deleted file");
+        }
+    }
+
     /// Renames/moves an entry. Same-directory name changes call
     /// `rename_file`; a directory change calls `move_files`; a directory
-    /// change THAT ALSO changes the leaf name calls both, in that order —
-    /// `move_files` first (relocating the entry while it still has its old
-    /// name), then `rename_file` targeting the entry's now-current uri
-    /// (parent changed, name hasn't yet). Operating on the entry's actual
-    /// current uri at each step, rather than computing both target paths up
-    /// front, is what makes the two-call sequence correct regardless of
-    /// which the server processes first.
+    /// change THAT ALSO changes the leaf name calls both — see `relocate`.
     ///
     /// A draft with an empty `base_etag` (`create`'s brand-new-file case)
     /// has no remote counterpart at all: both API calls are skipped
@@ -2047,7 +2077,7 @@ impl Vfs {
         new_parent: NodeId,
         new_name: &str,
     ) -> Result<()> {
-        let (_id, attr) = self
+        let (source_id, attr) = self
             .lookup(parent, name)
             .await?
             .with_context(|| format!("rename: no such entry {name:?}"))?;
@@ -2146,14 +2176,13 @@ impl Vfs {
             return Err(anyhow::Error::new(RenameBusyError { remote_path: new_path }));
         }
         // An upload of the destination's draft already in flight would land
-        // its bytes over whatever this rename puts there: wait it out.
+        // its bytes over whatever this rename puts there, and one of the
+        // source targets `old_path`: let it land or stop it, and keep new
+        // ones from starting on either name until this rename is over.
+        let _hold = self.write_queue.hold(&[&old_path, &new_path]);
         if !self.settle_upload(&new_path).await {
             return Err(anyhow::Error::new(RenameBusyError { remote_path: new_path }));
         }
-        // Same for the source: a running upload targets `old_path` and
-        // cannot be redirected — accepting the rename would leave a stray
-        // copy under the old name and strand the moved draft. Busy until
-        // it lands (NFS: a transparent JUKEBOX retry by the client).
         if !self.settle_upload(&old_path).await {
             return Err(anyhow::Error::new(RenameBusyError { remote_path: old_path }));
         }
@@ -2180,7 +2209,15 @@ impl Vfs {
         // far more destructive than this call should ever do on a caller's
         // behalf, so `dest_remote` itself always filters a directory out
         // below, whatever the source turns out to be.
-        let dest_lookup = self.remote_destination_if_exists(new_parent, new_name).await?;
+        //
+        // Nor the source itself, found again under the other Unicode form
+        // of its name (`tree::to_nfc`): there is nothing to replace then,
+        // and making room for it would remove the only copy.
+        let dest_lookup = self
+            .remote_destination_if_exists(new_parent, new_name)
+            .await?
+            .filter(|(dest_id, _)| *dest_id != source_id)
+            .map(|(_, attr)| attr);
 
         // R1 (phase 4 task 3, routed from the task 2 re-review): a
         // DRAFTED-source FILE (`!existed_remotely` — a directory can never
@@ -2210,68 +2247,44 @@ impl Vfs {
             // REMOTE-SOURCE bridge: the real Cloudreve server refuses
             // `rename_file`/`move_files` onto an existing sibling name
             // outright (`ErrFileExisted`/`ObjectExisted`, 40004 — see
-            // `tests/common/mod.rs`'s mock, fixed to match) whereas POSIX
-            // `rename(2)` and NFSv3 `RENAME` both require silent replace.
-            // Bridged here, under the SAME locks already held for the whole
-            // rest of this call (`open_lock_for` on both paths, and
-            // `namespace_lock.write()` if the source is a directory): delete
-            // the existing destination FIRST, then perform the ordinary
-            // rename/move exactly as before this fix.
+            // `tests/common/mod.rs`'s mock) whereas POSIX `rename(2)` and
+            // NFSv3 `RENAME` both require silent replace. Bridged here, under
+            // the SAME locks already held for the whole rest of this call.
             //
-            // CRASH-WINDOW DISCLOSURE: this facade has no cross-call
-            // transaction. If the process dies between the delete below and
-            // the rename/move call actually landing, `new_path` briefly (or
-            // permanently, absent a retry) resolves to NOTHING on the
-            // server — neither the destination's old content nor the
-            // source's new content. No byte loss for either side: the
-            // destination's old bytes were the ones this whole operation
-            // was asked to discard (ordinary overwrite-on-rename semantics,
-            // not data the caller wanted kept), and the source's bytes are
-            // still fully intact and readable under `old_path` (untouched
-            // by the delete call, which only ever names `new_path`) — a
-            // retried rename after restart completes it. The failure mode
-            // is a lagging NAME, never lost DATA.
-            if let Some(dest_attr) = &dest_remote {
-                self.client
+            // The existing destination is moved aside, not deleted, until
+            // the source took its place: every one of these calls can fail,
+            // and the destination may be the only file the user has left. A
+            // crash in between leaves it on the server under its aside name
+            // (see `aside_name`).
+            let aside = match &dest_remote {
+                Some(dest) => Some(self.move_aside(&dest.remote_path).await?),
+                None => None,
+            };
+            let relocated =
+                self.relocate(&old_path, parent, name, new_parent, &new_parent_attr.remote_path, new_name).await;
+            if let Err(err) = relocated {
+                if let (Some(aside), Some(dest)) = (&aside, &dest_remote) {
+                    // Its own spelling, not `new_name`'s (see `tree::to_nfc`).
+                    let dest_name = dest.remote_path.rsplit('/').next().unwrap_or(new_name);
+                    self.undo_step(self.rename_remote(aside, dest_name).await, aside);
+                }
+                // Whatever the server did before failing: look again.
+                self.tree.invalidate_path(&old_path).await;
+                self.tree.invalidate_path(&new_path).await;
+                return Err(err);
+            }
+            if let Some(aside) = aside {
+                let deleted = self
+                    .client
                     .delete_files(&DeleteFileService {
-                        uris: vec![dest_attr.remote_path.clone()],
+                        uris: vec![aside.clone()],
                         unlink: None,
                         skip_soft_delete: None,
                     })
-                    .await
-                    .context("failed to delete the rename destination")?;
-            }
-
-            let same_dir = parent == new_parent;
-            if same_dir {
-                self.client
-                    .rename_file(&RenameFileService {
-                        uri: old_path.clone(),
-                        new_name: new_name.to_string(),
-                    })
-                    .await
-                    .context("failed to rename")?;
-            } else {
-                self.client
-                    .move_files(&MoveFileService {
-                        uris: vec![old_path.clone()],
-                        dst: new_parent_attr.remote_path.clone(),
-                        copy: None,
-                    })
-                    .await
-                    .context("failed to move")?;
-                if name != new_name {
-                    // The entry now lives under the new parent, still under
-                    // its OLD name — operate on its current uri, not the
-                    // pre-move one.
-                    let moved_path = format!("{}/{name}", new_parent_attr.remote_path);
-                    self.client
-                        .rename_file(&RenameFileService {
-                            uri: moved_path,
-                            new_name: new_name.to_string(),
-                        })
-                        .await
-                        .context("failed to rename after move")?;
+                    .await;
+                if let Err(err) = deleted {
+                    // The rename itself is done: report it as such.
+                    tracing::warn!(remote_path = %aside, err = %format!("{err:#}"), "vfs: failed to delete a replaced file, left under its temporary name");
                 }
             }
         }
@@ -2289,10 +2302,13 @@ impl Vfs {
         // 40004 loop). Without this, the migrated draft would keep its
         // EMPTY `base_etag` and its eventual upload would run
         // `overwrite=false` against a uri that ALREADY exists remotely —
-        // refused with 40004, treated as a plain transient failure (not a
-        // conflict — see `WriteBackQueue::process`'s conflict-copy gate,
-        // which only fires for a non-empty `base_etag`), parking the draft
-        // to retry the IDENTICAL doomed request forever.
+        // refused with 40004, and saved as a conflict copy of the very file
+        // the user asked to replace.
+        //
+        // The destination may itself hold unsaved edits, based on an older
+        // version than the server's current one: this rename replaces those
+        // edits, so it inherits their base. Adopting the current etag would
+        // hide the conflict and overwrite the other version.
         //
         // Computed BEFORE the `rename` call below (not as a separate
         // `set_base_etag` call afterward) and passed into it directly:
@@ -2300,17 +2316,19 @@ impl Vfs {
         // path and the adopted etag TOGETHER, so there is no window in
         // which a crash (or a cancelled future) could land one without the
         // other — see that method's own doc.
-        let adopted_etag =
-            if !existed_remotely { dest_remote.as_ref().map(|attr| attr.etag.clone()) } else { None };
+        let adopted_etag = match &dest_remote {
+            Some(dest) if !existed_remotely => {
+                Some(self.drafts.lock().await.base_etag(&new_path).unwrap_or_else(|| dest.etag.clone()))
+            }
+            _ => None,
+        };
 
         // The destination's own draft is replaced by this rename, exactly
         // like the file it belongs to. A drafted source overwrites it in
         // `DraftStore::rename` below; a remote source must drop it here, or
-        // it would keep overlaying its bytes on the renamed file and upload
-        // them over it (a never-uploaded draft adopts the now-existing
-        // remote file on its 40004). Its armed timer closes its cycle with
-        // `UploadCancelled`. An upload already in flight was refused as
-        // busy above.
+        // it would keep overlaying its bytes on the renamed file, then
+        // upload them next to it. Its queued upload closes its cycle with
+        // `UploadCancelled`. A running one was stopped above.
         {
             let mut drafts = self.drafts.lock().await;
             if drafts.state(&new_path).is_some() {
@@ -2333,10 +2351,7 @@ impl Vfs {
             }
         };
         if had_draft {
-            // A no-op unless a debounce timer was actually armed for the
-            // old path (see `migrate_armed_timer`'s doc) — a draft still
-            // `Editing` or already `Uploading` has nothing to migrate here.
-            self.write_queue.migrate_armed_timer(&old_path, new_path.clone());
+            self.write_queue.follow_rename(&old_path, &new_path).await;
         }
 
         // The entry keeps its NodeId under the new name (see
@@ -2412,7 +2427,10 @@ impl Vfs {
             return Ok(data.len() as u32);
         }
         self.ensure_drafted(&of).await?;
-        self.drafts.lock().await.write(&of.key.remote_path, offset, data)?;
+        let mut drafts = self.drafts.lock().await;
+        drafts.write(&of.key.remote_path, offset, data)?;
+        self.unpark(&mut drafts, &of.key.remote_path);
+        self.write_queue.watch_idle();
         Ok(data.len() as u32)
     }
 
@@ -2441,12 +2459,16 @@ impl Vfs {
                 self.refuse_if_draft_outlived(&of)?;
                 if size == 0 {
                     self.drafts.lock().await.begin(&of.key.remote_path, &of.key.etag, DraftInit::Empty)?;
+                    self.write_queue.watch_idle();
                     return Ok(()); // an `Empty` draft already IS size 0.
                 }
                 self.materialize(&of).await?;
             }
         }
-        self.drafts.lock().await.truncate(&of.key.remote_path, size)?;
+        let mut drafts = self.drafts.lock().await;
+        drafts.truncate(&of.key.remote_path, size)?;
+        self.unpark(&mut drafts, &of.key.remote_path);
+        self.write_queue.watch_idle();
         Ok(())
     }
 
@@ -2462,6 +2484,17 @@ impl Vfs {
     pub(crate) async fn has_draft_of(&self, node: NodeId) -> bool {
         let Ok(Some(attr)) = self.tree.getattr(node).await else { return false };
         self.drafts.lock().await.state(&attr.remote_path).is_some()
+    }
+
+    /// A draft parked after failed uploads was just written again: back to
+    /// `Editing`, so that closing the file queues it at once rather than at
+    /// the next retry sweep, up to ten minutes away.
+    fn unpark(&self, drafts: &mut DraftStore, remote_path: &str) {
+        if drafts.state(remote_path) == Some(DraftState::Pending) && self.write_queue.is_unscheduled(remote_path) {
+            if let Err(err) = drafts.set_state(remote_path, DraftState::Editing) {
+                tracing::warn!(remote_path, err = %format!("{err:#}"), "vfs: failed to persist a draft's editing state");
+            }
+        }
     }
 
     /// Lists a directory the way frontends must from phase 3 on: the real
@@ -2723,19 +2756,23 @@ impl Vfs {
         }
     }
 
-    /// Whether no upload of `remote_path` is running, after waiting up to
-    /// [`BUSY_GRACE`] for one to land (a small file's upload usually
-    /// does) — see `rename`'s upload guards.
+    /// Gets the running upload of `remote_path` out of the way: a small
+    /// file's usually lands within [`UPLOAD_GRACE`]; a longer one is stopped
+    /// and starts over later, under the name the draft then has. `false` if
+    /// it is still there after [`BUSY_GRACE`] (a server slow to answer): the
+    /// caller answers busy, and a second try finds it gone.
     async fn settle_upload(&self, remote_path: &str) -> bool {
-        let deadline = tokio::time::Instant::now() + BUSY_GRACE;
+        let started = tokio::time::Instant::now();
+        let mut stopping = false;
         loop {
-            let uploading = self.write_queue.is_in_flight(remote_path)
-                || matches!(self.drafts.lock().await.state(remote_path), Some(DraftState::Uploading));
-            if !uploading {
+            if !self.write_queue.is_in_flight(remote_path) {
                 return true;
             }
-            if tokio::time::Instant::now() >= deadline {
+            if started.elapsed() >= BUSY_GRACE {
                 return false;
+            }
+            if !stopping && started.elapsed() >= UPLOAD_GRACE {
+                stopping = self.write_queue.supersede(remote_path);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2773,15 +2810,106 @@ impl Vfs {
         &self,
         parent: NodeId,
         name: &str,
-    ) -> Result<Option<NodeAttr>> {
-        let Some((_id, attr)) = self.lookup(parent, name).await? else {
+    ) -> Result<Option<(NodeId, NodeAttr)>> {
+        let Some((id, attr)) = self.lookup(parent, name).await? else {
             return Ok(None);
         };
         let only_a_local_draft = matches!(
             self.drafts.lock().await.base_etag(&attr.remote_path),
             Some(base_etag) if base_etag.is_empty()
         );
-        Ok((!only_a_local_draft).then_some(attr))
+        Ok((!only_a_local_draft).then_some((id, attr)))
+    }
+
+    /// Moves the entry at `old_path` (named `name`, in `parent`) to
+    /// `new_name` in `new_parent`, whose uri is `new_dir`. The destination
+    /// name must be free. The server renames and moves in separate calls:
+    /// on failure the ones already done are undone, so the entry is back
+    /// where it was.
+    ///
+    /// Changing both folder and name goes through an intermediate place,
+    /// which must be free too: its own name in the new folder, else its new
+    /// name in the old folder, else a name nobody has.
+    async fn relocate(
+        &self,
+        old_path: &str,
+        parent: NodeId,
+        name: &str,
+        new_parent: NodeId,
+        new_dir: &str,
+        new_name: &str,
+    ) -> Result<()> {
+        if parent == new_parent {
+            return self.rename_remote(old_path, new_name).await;
+        }
+        if name == new_name {
+            return self.move_remote(old_path, new_dir).await;
+        }
+        let old_dir = old_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let via = if self.lookup(new_parent, name).await?.is_none() {
+            name.to_string()
+        } else if self.lookup(parent, new_name).await?.is_none() {
+            new_name.to_string()
+        } else {
+            aside_name(name)
+        };
+        let renamed_here = format!("{old_dir}/{via}");
+        let moved = format!("{new_dir}/{via}");
+
+        if via != name {
+            self.rename_remote(old_path, &via).await?;
+        }
+        let mut result = self.move_remote(&renamed_here, new_dir).await;
+        if result.is_ok() && via != new_name {
+            result = self.rename_remote(&moved, new_name).await;
+            if result.is_err() {
+                self.undo_step(self.move_remote(&moved, old_dir).await, &moved);
+            }
+        }
+        if result.is_err() && via != name {
+            self.undo_step(self.rename_remote(&renamed_here, name).await, &renamed_here);
+        }
+        result
+    }
+
+    async fn rename_remote(&self, uri: &str, new_name: &str) -> Result<()> {
+        self.client
+            .rename_file(&RenameFileService { uri: uri.to_string(), new_name: new_name.to_string() })
+            .await
+            .map(|_| ())
+            .context("failed to rename")
+    }
+
+    async fn move_remote(&self, uri: &str, new_dir: &str) -> Result<()> {
+        self.client
+            .move_files(&MoveFileService { uris: vec![uri.to_string()], dst: new_dir.to_string(), copy: None })
+            .await
+            .map(|_| ())
+            .context("failed to move")
+    }
+
+    /// Gives the file at `uri` a temporary name in its own folder, to make
+    /// room for the one replacing it; returns its new uri.
+    async fn move_aside(&self, uri: &str) -> Result<String> {
+        let (dir, name) = uri.rsplit_once('/').context("a file uri without a folder")?;
+        let aside = aside_name(name);
+        let aside_uri = format!("{dir}/{aside}");
+        if let Err(err) = self.rename_remote(uri, &aside).await {
+            // A lost answer: the server may have done it all the same.
+            if !matches!(self.write_queue.server_file(uri).await, Ok(Some(_))) {
+                self.undo_step(self.rename_remote(&aside_uri, name).await, &aside_uri);
+            }
+            return Err(err).context("failed to move the rename destination aside");
+        }
+        Ok(aside_uri)
+    }
+
+    /// Logs a step of a failed rename that could not be undone: nothing is
+    /// lost, but the file is not where the user left it.
+    fn undo_step(&self, undone: Result<()>, at: &str) {
+        if let Err(err) = undone {
+            tracing::warn!(drive = %self.drive_label(), remote_path = at, err = %format!("{err:#}"), "vfs: failed to put a file back after a failed rename");
+        }
     }
 
     /// D2's materialization: pulls the whole file's current content through
@@ -3117,6 +3245,24 @@ fn content_range_matches(header: &str, start: u64, end: u64, size: u64) -> bool 
     range.trim() == format!("{start}-{end}") && (total.trim() == "*" || total.trim() == size.to_string())
 }
 
+/// A name for `name`'s file while another takes its place: free in any
+/// folder, and still telling which file it is should it be left behind.
+fn aside_name(name: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let unique = nanos.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.len() <= 16 => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    // Servers limit names to 255 bytes; a character takes at most four.
+    let stem: String = stem.chars().take(50).collect();
+    format!("{stem} (replaced {unique:x}){ext}")
+}
+
 /// `url` without its query and fragment (the signature of a signed
 /// download url) — what logs and errors may show.
 fn redact_url(url: &str) -> &str {
@@ -3129,7 +3275,7 @@ fn redact_url(url: &str) -> &str {
 /// take the first url, then rewrite its origin to this client's configured
 /// base — the server may answer with its own internal `SiteURL` rather
 /// than the host the client actually talked to.
-async fn fetch_download_url(client: &cloudreve_api::Client, key: &FileKey) -> Result<String> {
+pub(crate) async fn fetch_download_url(client: &cloudreve_api::Client, key: &FileKey) -> Result<String> {
     let mut request = FileURLService { uris: vec![key.remote_path.clone()], ..Default::default() };
     if !key.etag.is_empty() {
         request.entity = Some(key.etag.clone());

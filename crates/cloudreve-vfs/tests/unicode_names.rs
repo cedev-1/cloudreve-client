@@ -141,3 +141,22 @@ async fn when_both_spellings_exist_each_name_opens_its_own_file() {
     let (_, nfd) = vfs.lookup(root, CAFE_NFD).await.unwrap().unwrap();
     assert_eq!(nfd.etag, "from-mac");
 }
+
+/// Renaming a file to the other form of its own name finds the file itself
+/// at the destination: it must not be removed to make room for itself.
+#[tokio::test]
+async fn renaming_a_file_to_the_other_form_of_its_name_keeps_it() {
+    for (stored, wanted) in [(CAFE_NFD, CAFE_NFC), (CAFE_NFC, CAFE_NFD)] {
+        let env = VfsTestEnv::new().await;
+        env.expect_namespace_ops().await;
+        env.set_remote_files(vec![remote_file(stored, 3, "e1")]).await;
+        let vfs = vfs_for(&env).await;
+        let root = vfs.tree().root();
+
+        vfs.rename(root, stored, root, wanted).await.expect("rename");
+        assert_eq!(env.delete_call_count(), 0, "{stored:?} -> {wanted:?}: the file was deleted");
+        let listing = vfs.readdir(root).await.unwrap();
+        assert_eq!(listing.len(), 1, "{stored:?} -> {wanted:?}");
+        assert_eq!(listing[0].1.etag, "e1");
+    }
+}

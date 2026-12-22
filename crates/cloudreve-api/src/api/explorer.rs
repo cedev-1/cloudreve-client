@@ -194,7 +194,9 @@ pub trait ExplorerApi {
         data: Bytes,
     ) -> ApiResult<()>;
 
-    /// Upload chunk using streaming body (for large chunks)
+    /// Upload chunk using streaming body (for large chunks). Never times
+    /// out by itself once connected: the caller must give up when `body`
+    /// stops being read, or the answer does not come.
     async fn upload_chunk_stream(
         &self,
         session_id: &str,
@@ -608,7 +610,7 @@ impl ExplorerApi for Client {
         let token = self.get_access_token().await?;
 
         let response = self
-            .http_client
+            .upload_client
             .post(&url)
             .header("Authorization", format!("Bearer {}", token))
             .header("Content-Type", "application/octet-stream")
@@ -617,7 +619,17 @@ impl ExplorerApi for Client {
             .send()
             .await?;
 
-        let api_response: crate::error::ApiResponse<()> = response.json().await?;
+        let status = response.status();
+        let text = response.text().await?;
+        let api_response: crate::error::ApiResponse<()> = match serde_json::from_str(&text) {
+            Ok(parsed) => parsed,
+            // Not Cloudreve's answer but one of a proxy in front of it (413
+            // from its body size limit, 502...): the status is the cause.
+            Err(_) if !status.is_success() => {
+                return Err(crate::error::ApiError::Other(format!("HTTP {status}")));
+            }
+            Err(err) => return Err(err.into()),
+        };
 
         if api_response.code != 0 {
             return Err(crate::error::ApiError::from_response(api_response));

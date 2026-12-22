@@ -31,7 +31,6 @@ async fn copy_photos_in(n: usize) -> Cost {
     env.expect_namespace_ops().await;
     env.set_remote_files(vec![remote_dir("Album")]).await;
     env.set_remote_files_at("Album", vec![]).await;
-    env.list_uploaded_files();
     let (vfs, _events) =
         Vfs::new(env.client(), REMOTE_BASE.into(), env.cache_dir(), DEFAULT_CACHE_MAX_BYTES).unwrap();
     // Held back while the files are created, so only the uploads are timed.

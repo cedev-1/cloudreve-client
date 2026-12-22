@@ -28,8 +28,8 @@ use crate::vfs::{
 pub enum FrontendErrno {
     /// No such file or directory.
     NotFound,
-    /// [`StaleHandleError`]: the handle's draft was uploaded and removed
-    /// while the handle stayed open.
+    /// [`StaleHandleError`]: the handle's draft is gone while the handle
+    /// stayed open (an upload that lands keeps it, so not expected).
     Stale,
     /// The facade's EEXIST-marker create error: an entry already exists
     /// under that name.

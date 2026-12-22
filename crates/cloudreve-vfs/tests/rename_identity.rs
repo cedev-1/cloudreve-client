@@ -292,22 +292,27 @@ async fn renaming_over_a_file_still_waiting_for_its_upload_discards_its_draft() 
 }
 
 /// While the destination's draft is uploading, its bytes are on their way
-/// to the very name the rename targets: the rename waits (EBUSY, which NFS
-/// answers as JUKEBOX and the client retries) instead of racing it.
+/// to the very name the rename targets: that upload is stopped, or its
+/// bytes would replace the file just renamed there.
 #[tokio::test]
-async fn renaming_over_a_file_whose_upload_is_in_flight_is_busy() {
+async fn renaming_over_a_file_whose_upload_is_in_flight_replaces_it() {
     let env = VfsTestEnv::new().await;
     env.add_remote_file("a.txt", b"from the server".to_vec(), "e1").await;
     let vfs = new_vfs(&env).await;
     let root = vfs.tree().root();
+    env.slow_down_chunk_uploads(Duration::from_secs(3)); // two chunks
     let (_, h) = vfs.create(root, "b.txt").await.unwrap();
     vfs.write(h, 0, b"uploading").await.unwrap();
     vfs.close(h).await.unwrap();
-    vfs.set_draft_state_for_tests(&common::uri_of("b.txt"), cloudreve_vfs::writeback::DraftState::Uploading)
-        .await
-        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while env.uploaded_content("b.txt").is_none() {
+        assert!(std::time::Instant::now() < deadline, "the upload never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    env.slow_down_chunk_uploads(Duration::ZERO);
 
-    let err = vfs.rename(root, "a.txt", root, "b.txt").await.unwrap_err();
-    assert!(err.downcast_ref::<cloudreve_vfs::vfs::RenameBusyError>().is_some(), "{err:#}");
-    assert_eq!(env.rename_call_count(), 0);
+    vfs.rename(root, "a.txt", root, "b.txt").await.unwrap();
+    vfs.wait_for_writeback_idle().await;
+    assert_eq!(env.remote_entry(&common::uri_of("b.txt")), Some((15, "e1".to_string())));
+    assert_eq!(env.remote_entry(&common::uri_of("a.txt")), None);
 }

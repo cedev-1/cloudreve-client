@@ -20,3 +20,7 @@ base64 = "0.22"
 aes = "0.8"
 ctr = "0.9"
 tokio-util = { version = "0.7", features = ["io"] }
+
+[dev-dependencies]
+wiremock = "0.6"
+tempfile = "3.8"
