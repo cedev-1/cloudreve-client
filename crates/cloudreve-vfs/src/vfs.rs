@@ -2149,8 +2149,9 @@ impl Vfs {
     /// Callers should also expect this call to sometimes BLOCK rather than
     /// answer immediately, even outside the EBUSY path: `open_locks` (the
     /// per-path lock this call and `open`/`create` all share) can be held
-    /// across a network hop, not just an in-memory check. `open` holds its
-    /// lock across one `fetch_download_url` HTTP round-trip; `create`'s
+    /// across a network hop, not just an in-memory check. `open` asks the
+    /// server for nothing itself, but may list the parent of a file reported
+    /// changed (`VfsTree::getattr`); `create`'s
     /// EEXIST `lookup` can itself trigger a fresh directory listing if the
     /// parent's cached one has expired. A `rename` arriving while either is
     /// in flight for the same path simply waits for it to finish before its

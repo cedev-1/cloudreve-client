@@ -119,7 +119,8 @@
 //!   and a plain rename instead would destroy one of them.
 //! - `flush` (sent at every `close(2)`) is a no-op success: every write is
 //!   already in the draft's file before `write` returns, which survives a
-//!   crash of the app. Surviving a power cut is what `fsync` asks for.
+//!   crash of the app. Surviving a power cut is what `fsync` asks for, and
+//!   what the last `release` does (`Vfs::close`).
 //! - `.`/`..` are NOT synthesized in `readdir`, matching `nfs.rs`'s
 //!   `readdirplus` (`VfsReadDirIter` iterates the facade's listing only).
 //!   The facade tracks no "parent NodeId" for an arbitrary directory (only

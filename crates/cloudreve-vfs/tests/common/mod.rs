@@ -1094,9 +1094,9 @@ impl VfsTestEnv {
 
     /// Makes the next `n` `POST /api/v4/file/url` (signed download-URL)
     /// requests answer with a server error instead of a URL — simulates
-    /// being offline for exactly the fetch `Vfs::open` performs, so tests
-    /// can exercise `open`'s failure path (e.g. a reopen attempted while
-    /// offline).
+    /// being offline for exactly the fetch the first `Vfs::read` that has to
+    /// download something performs. `Vfs::open` asks for no URL: a test may
+    /// also check that it goes through all the same.
     pub fn fail_next_file_url_requests(&self, n: usize) {
         self.file_url_failures_remaining.fetch_add(n, Ordering::SeqCst);
     }
