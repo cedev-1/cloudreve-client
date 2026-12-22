@@ -70,8 +70,8 @@ requests run as tasks, so one slow download never blocks the mount.
 ```
 write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
            ^                                                    |
-           |                         success: draft removed  <--+
-           +-- reopen within the debounce cancels the upload    |
+           |            confirmed by the server: draft removed <--+
+           +-- reopen before the upload starts cancels it       |
                                      failure: Pending, retried <-+
 ```
 
@@ -79,21 +79,35 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
   `draft.json` (path, base etag, state). Partial writes to an existing file
   first materialize its current content.
 - On restart, every draft is queued again (`Editing` and `Uploading` are
-  demoted to `Pending`): nothing written is lost by quitting or crashing.
+  demoted to `Pending`): nothing written is lost by quitting or crashing. A
+  draft that cannot be read back is moved to `drafts/quarantine/`, never
+  deleted. One that was being written when the machine lost power may lack
+  bytes: it goes up as a conflicted copy, never over the cloud version.
+- A file kept open is uploaded once left alone for `IDLE_FLUSH` (30 s); its
+  draft then stays until the last handle closes, so the app goes on reading
+  and writing it, and later writes are uploaded in turn.
 - Before uploading, the server's current etag is compared to the draft's base
   etag. If someone else changed the file, the draft is uploaded as a
   *conflicted copy* next to it (`ConflictSaved` event, notification). Nothing
-  is ever overwritten.
+  is ever overwritten. Same for a new file whose name was taken on the server
+  meanwhile.
+- After an upload the server must report the file with the size that was
+  sent; otherwise, or if it cannot be asked (3 tries), the upload counts as
+  failed and the draft stays. The next cycle compares the server's file with
+  the draft and drops the draft without sending it again if they are equal.
 - That check, and reading the new etag after an upload, ask the server about
   the one file (`GET /file/info`), never re-list its folder: copying n files
   into a folder would otherwise cost n listings of up to n entries.
 - Failed uploads (3 attempts) are parked and retried on their own after 30 s,
   then with a doubling delay capped at 10 min, and on every server reconnect.
-- Deleting a file whose upload is running lets the upload finish, then deletes
-  what it created (the file never comes back). Renaming it waits up to
-  `BUSY_GRACE` (1.5 s) for the upload, then answers busy.
-- `rename` onto an existing file (every editor's atomic save) deletes the
-  destination then renames; a draft follows its file.
+- Deleting a file stops its running upload, and drops its draft only once the
+  server deleted it. Renaming it, or saving over it, gives the upload
+  `UPLOAD_GRACE` (0.7 s) to land, then stops it; it starts over under the new
+  name. Busy is answered only if it cannot be stopped within `BUSY_GRACE`.
+- `rename` onto an existing file (every editor's atomic save): the server has
+  no such call, so the destination is renamed aside (`name (replaced ...)`),
+  the source takes its place, then the old one is deleted. A step that fails
+  is undone. A draft follows its file.
 
 ## Names and metadata
 

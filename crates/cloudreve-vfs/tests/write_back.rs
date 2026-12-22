@@ -13,7 +13,7 @@ use std::time::Duration;
 use cloudreve_uploader::{
     NoSessionStore, ProgressCallback, ProgressUpdate, UploadParams, Uploader, UploaderConfig,
 };
-use cloudreve_vfs::vfs::{StaleHandleError, Vfs, VfsEvent, DEFAULT_CACHE_MAX_BYTES};
+use cloudreve_vfs::vfs::{Vfs, VfsEvent, DEFAULT_CACHE_MAX_BYTES};
 use cloudreve_vfs::writeback::{DraftState, UPLOAD_RETRIES};
 use common::{remote_dir, remote_file, uri_of, VfsTestEnv};
 use tempfile::NamedTempFile;
@@ -1175,17 +1175,13 @@ async fn a_write_during_an_inflight_upload_is_never_lost() {
 }
 
 // ---------------------------------------------------------------------
-// Final review, finding 2 (important): a handle opened while a draft
-// existed carries no download URL and a frozen pre-upload size. Once the
-// upload succeeds and removes the draft, such a handle's reads used to fall
-// through to the block cache — silently serving stale materialization-era
-// blocks (or empty reads for created files). Ruling shipped: purge the
-// file's block-cache entry on upload success, and make the no-draft+no-URL
-// read fail loudly with a distinct error — loud beats silently-stale.
+// A handle opened while a draft existed reads that draft. It must go on
+// doing so after the upload: the block cache holds the pre-edit bytes (or
+// nothing, for a created file), and the handle knows no newer version.
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_handle_kept_open_across_its_upload_fails_loudly() {
+async fn a_handle_kept_open_across_its_upload_still_reads_the_edited_file() {
     let env = VfsTestEnv::new().await;
     env.expect_uploads().await;
     let original: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
@@ -1210,27 +1206,21 @@ async fn a_handle_kept_open_across_its_upload_fails_loudly() {
     assert_eq!(during.as_ref(), b"PATCHED!!!", "a drafted handle reads the draft");
 
     // h2 still open: this close does not arm (`two_handles.rs`). The draft
-    // is uploaded and removed under h2 anyway by a retry sweep (reconnect,
-    // parked retry), which queues `Pending` drafts whatever is open.
+    // is uploaded under h2 anyway by a retry sweep (reconnect, parked
+    // retry), which queues `Pending` drafts whatever is open.
     vfs.close(h1).await.unwrap();
     vfs.set_draft_state_for_tests(&uri_of("held.bin"), DraftState::Pending).await.unwrap();
     vfs.retry_pending_uploads().await;
     vfs.wait_for_writeback_idle().await;
 
-    // The draft is gone and h2's frozen view cannot be served honestly any
-    // more: the read must fail loudly with the distinct stale-handle error,
-    // never silently serve the pre-edit bytes still cached under e1.
-    let read = vfs.read(h2, 100, 10).await;
-    let err = read.expect_err(
-        "a read on a handle that outlived its draft's upload must fail loudly, \
-         not serve stale pre-edit blocks",
-    );
-    assert!(
-        err.downcast_ref::<StaleHandleError>().is_some(),
-        "the failure must be the distinct stale-handle error (frontends map it \
-         to EIO/ESTALE), got: {err:#}"
-    );
-    vfs.close(h2).await.unwrap(); // closing the stale handle stays clean
+    // Never the pre-edit bytes once cached under e1.
+    let read = vfs.read(h2, 100, 10).await.expect("the file is still open");
+    assert_eq!(read.as_ref(), b"PATCHED!!!");
+    assert_eq!(vfs.unsynced_file_count().await, 0, "everything is on the server");
+    vfs.close(h2).await.unwrap();
+    assert_eq!(vfs.draft_state_for_tests(&uri_of("held.bin")).await, None, "the last close drops the draft");
+    vfs.wait_for_writeback_idle().await;
+    assert_eq!(env.upload_session_count(), 1, "nothing was written since");
 }
 
 /// Finding 2's purge, observed through the facade: after an upload lands,

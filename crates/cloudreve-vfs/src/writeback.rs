@@ -38,6 +38,12 @@ use tokio::sync::{mpsc, Mutex as TokioMutex};
 /// owned by this module.
 pub const WRITEBACK_DEBOUNCE: Duration = Duration::from_secs(2);
 
+/// How long a file held open must go without a write before its edits are
+/// uploaded anyway. Closing it is what normally queues them, but some apps
+/// keep their document open for days. Long enough that a save in progress is
+/// rarely cut in two; if it is, the rest goes up after it.
+pub const IDLE_FLUSH: Duration = Duration::from_secs(30);
+
 /// Where a draft is in its life. `Editing`: locally modified, not yet
 /// queued. `Pending`: queued for upload, not yet in flight. `Uploading`: an
 /// upload attempt is currently in progress. See `DraftStore::open` for why
@@ -80,6 +86,24 @@ struct DraftMeta {
     /// The boot (`boot_id`) this was written under.
     #[serde(default)]
     boot_id: Option<String>,
+    /// See `Entry::uploaded`.
+    #[serde(default)]
+    uploaded: Option<DataStamp>,
+}
+
+/// Tells whether a draft's `data` file was touched since.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct DataStamp {
+    len: u64,
+    mtime_secs: i64,
+    mtime_nanos: i64,
+}
+
+impl DataStamp {
+    fn of(data: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self { len: data.len(), mtime_secs: data.mtime(), mtime_nanos: data.mtime_nsec() }
+    }
 }
 
 /// In-memory state for one draft. Mirrors `DraftMeta` plus `write_seq` —
@@ -120,6 +144,16 @@ struct Entry {
     /// `load_draft`). Such a draft never replaces the server's version: it
     /// goes up as a conflict copy.
     incomplete: bool,
+    /// The content is on the server; the draft only stays because a handle
+    /// is still open on the file, which goes on reading and writing it. The
+    /// next write clears this, the last close removes the draft.
+    uploaded: Option<DataStamp>,
+    /// Its content went up as a conflict copy while a handle was open: it
+    /// conflicts for good, so it is not uploaded again until that handle
+    /// closes — each idle flush would add one more copy.
+    diverged: bool,
+    /// When the content last changed, for [`IDLE_FLUSH`].
+    last_write: std::time::Instant,
 }
 
 /// A draft's content as one upload sends it.
@@ -326,6 +360,9 @@ impl DraftStore {
             attempted: false,
             unsynced: true, // about to be written
             incomplete: false,
+            uploaded: None,
+            diverged: false,
+            last_write: std::time::Instant::now(),
         };
         // The content first, as in `set_state`: what was just downloaded
         // is most of what this draft will upload.
@@ -432,11 +469,14 @@ impl DraftStore {
             .ok_or_else(|| anyhow::anyhow!("no draft open for {remote_path}"))?;
         if !entry.unsynced {
             entry.unsynced = true;
+            let uploaded = entry.uploaded.take();
             if let Err(err) = write_meta(&self.root, hash, entry, Some(&self.syncer)) {
                 entry.unsynced = false;
+                entry.uploaded = uploaded;
                 return Err(err);
             }
         }
+        entry.last_write = std::time::Instant::now();
         Ok(())
     }
 
@@ -538,6 +578,51 @@ impl DraftStore {
     /// See `Entry::incomplete`.
     pub fn incomplete(&self, remote_path: &str) -> bool {
         self.entries.get(&hash16(remote_path)).is_some_and(|e| e.incomplete)
+    }
+
+    /// See `Entry::uploaded`.
+    pub fn is_uploaded(&self, remote_path: &str) -> bool {
+        self.entries.get(&hash16(remote_path)).is_some_and(|e| e.uploaded.is_some())
+    }
+
+    /// Back to `Editing` after an upload, because a handle is still open on
+    /// the file. `uploaded`: the upload carried all of the content.
+    /// `diverged`: see `Entry::diverged`.
+    fn keep_for_handles(&mut self, remote_path: &str, uploaded: bool, diverged: bool) -> Result<()> {
+        let hash = hash16(remote_path);
+        let stamp = fs::metadata(self.data_path_for_hash(&hash)).ok().map(|data| DataStamp::of(&data));
+        if let Some(entry) = self.entries.get_mut(&hash) {
+            entry.uploaded = if uploaded { stamp } else { None };
+            entry.diverged = diverged;
+        }
+        self.set_state(remote_path, DraftState::Editing)
+    }
+
+    /// The drafts being edited whose content is not on the server.
+    pub fn editing(&self) -> Vec<String> {
+        self.entries
+            .values()
+            .filter(|e| e.state == DraftState::Editing && e.uploaded.is_none())
+            .map(|e| e.remote_path.clone())
+            .collect()
+    }
+
+    /// Those of `editing` left alone for `idle`, and whether any other may
+    /// get there later.
+    fn idle_edits(&self, idle: Duration) -> (Vec<String>, bool) {
+        let mut due = Vec::new();
+        let mut later = false;
+        for entry in self.entries.values() {
+            if entry.state != DraftState::Editing || entry.uploaded.is_some() || entry.diverged {
+                continue;
+            }
+            if entry.last_write.elapsed() >= idle {
+                due.push(entry.remote_path.clone());
+            } else {
+                later = true;
+            }
+        }
+        (due, later)
     }
 
     pub fn base_etag(&self, remote_path: &str) -> Option<String> {
@@ -756,14 +841,14 @@ impl DraftStore {
     }
 
     /// How many files have local changes the server does not have yet:
-    /// every draft, whatever its state (a draft is removed only once its
-    /// upload landed, or the file was deleted).
+    /// every draft, whatever its state, except those kept only for a handle
+    /// still open (`Entry::uploaded`).
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.values().filter(|e| e.uploaded.is_none()).count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
     /// Remote paths of every draft waiting to be uploaded or currently
@@ -905,6 +990,14 @@ pub struct WriteBackQueue {
     /// Paths a rename or a delete is working on, with how many: no cycle
     /// starts for them meanwhile — see [`WriteBackQueue::hold`].
     held: Arc<StdMutex<HashMap<String, usize>>>,
+    /// How many handles are open on each path, counted from before the open
+    /// looks for a draft: an upload that lands must not remove a draft some
+    /// handle reads and writes. Read under the `drafts` lock.
+    open_handles: Arc<StdMutex<HashMap<String, usize>>>,
+    /// Test-overridable [`IDLE_FLUSH`].
+    idle_flush: Arc<StdMutex<Duration>>,
+    /// Whether `watch_idle`'s task is running.
+    idle_watch: Arc<std::sync::atomic::AtomicBool>,
     /// Test-only fault injection: when `true`, the NEXT `process` call
     /// panics right before handing the draft's bytes to the uploader
     /// (after the `Uploading` state transition has already landed, exactly
@@ -1003,6 +1096,27 @@ impl Drop for Hold<'_> {
     }
 }
 
+/// One open handle counted in `WriteBackQueue::open_handles`: given back on
+/// drop if the open fails, or by `handle_closed` once `keep` was called.
+pub(crate) struct OpenCount<'a> {
+    queue: &'a WriteBackQueue,
+    path: Option<String>,
+}
+
+impl OpenCount<'_> {
+    pub(crate) fn keep(mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for OpenCount<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            self.queue.handle_closed(path);
+        }
+    }
+}
+
 /// How far one cycle's upload got.
 enum Attempt {
     /// Every byte acknowledged, not confirmed yet (`confirm_upload`).
@@ -1053,6 +1167,9 @@ impl WriteBackQueue {
             parked_retry_streak: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             in_flight: Arc::new(StdMutex::new(HashMap::new())),
             held: Arc::new(StdMutex::new(HashMap::new())),
+            open_handles: Arc::new(StdMutex::new(HashMap::new())),
+            idle_flush: Arc::new(StdMutex::new(IDLE_FLUSH)),
+            idle_watch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             panic_next_upload: Arc::new(StdMutex::new(false)),
             settle_pause: Arc::new(StdMutex::new(None)),
             log_limiter: Arc::default(),
@@ -1113,6 +1230,66 @@ impl WriteBackQueue {
     /// same reasoning applies here.
     pub fn set_retry_backoff_for_tests(&self, backoff: [Duration; 2]) {
         *self.retry_backoff.lock().unwrap() = backoff;
+    }
+
+    /// Test-only: overrides [`IDLE_FLUSH`].
+    pub fn set_idle_flush_for_tests(&self, idle: Duration) {
+        *self.idle_flush.lock().unwrap() = idle;
+    }
+
+    pub(crate) fn handle_opened(&self, remote_path: &str) -> OpenCount<'_> {
+        *self.open_handles.lock().unwrap().entry(remote_path.to_string()).or_insert(0) += 1;
+        OpenCount { queue: self, path: Some(remote_path.to_string()) }
+    }
+
+    pub(crate) fn handle_closed(&self, remote_path: &str) {
+        let mut open = self.open_handles.lock().unwrap();
+        if let Some(count) = open.get_mut(remote_path) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(remote_path);
+            }
+        }
+    }
+
+    pub(crate) fn has_handles(&self, remote_path: &str) -> bool {
+        self.open_handles.lock().unwrap().contains_key(remote_path)
+    }
+
+    /// Makes sure files being edited get uploaded even if they are never
+    /// closed: once left alone for [`IDLE_FLUSH`]. Called after every write;
+    /// one task watches over all of them and ends with the last. A write
+    /// after the upload simply uploads again: the draft stays while the
+    /// file is open (`Entry::uploaded`) and is rebased on what landed.
+    pub(crate) fn watch_idle(&self) {
+        if self.is_stopped() || self.idle_watch.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let this = self.clone();
+        let mut stopped = self.stopped.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let idle = *this.idle_flush.lock().unwrap();
+                tokio::select! {
+                    _ = tokio::time::sleep((idle / 4).max(Duration::from_millis(5))) => {}
+                    _ = stopped.wait_for(|s| *s) => return,
+                }
+                let mut drafts = this.drafts.lock().await;
+                let (due, later) = drafts.idle_edits(idle);
+                for path in due {
+                    if let Err(err) = drafts.set_state(&path, DraftState::Pending) {
+                        tracing::warn!(remote_path = %path, err = %format!("{err:#}"), "writeback: failed to persist an idle draft's queued state");
+                    }
+                    this.schedule(path, Duration::ZERO);
+                }
+                if !later {
+                    // Still under the lock: a write that comes next finds
+                    // nobody watching, and starts over.
+                    this.idle_watch.store(false, Ordering::SeqCst);
+                    return;
+                }
+            }
+        });
     }
 
     /// Test-only: overrides [`PARKED_RETRY_BASE`].
@@ -1996,6 +2173,9 @@ impl WriteBackQueue {
     /// comparing its current `write_seq` against the one captured when the
     /// upload snapshotted the file:
     ///
+    /// - A handle is open on the file: the draft stays, whatever happened,
+    ///   for that handle to go on with (`DraftStore::keep_for_handles`).
+    ///   Returns `false`: its close queues what is left, or an idle flush.
     /// - Unchanged (or the draft is gone — removed concurrently by e.g.
     ///   `unlink`/`rename`): the upload carried everything ever
     ///   acknowledged, so the draft is removed outright — the pre-fix
@@ -2004,12 +2184,9 @@ impl WriteBackQueue {
     ///   the draft would delete them unrecoverably (spec §5, "never lose a
     ///   byte"). The draft survives, parked `Pending`, and the caller must
     ///   re-`arm` it (return `true`) so the newer bytes upload through the
-    ///   normal machinery. `Pending` (not `Editing`) regardless of whether
-    ///   a handle is still open: `arm`'s debounce timer is what re-uploads
-    ///   it, and the existing open/close discipline composes — a still-open
-    ///   handle's eventual `close` finds `Pending` and correctly does not
-    ///   double-arm, while a reopen inside the window cancels the timer and
-    ///   flips it back to `Editing` exactly like any other pending draft.
+    ///   normal machinery. A reopen inside the window cancels the
+    ///   cycle and flips it back to `Editing` exactly like any other pending
+    ///   draft.
     ///
     /// For an in-place upload (`landed_etag` is `Some`), a surviving draft
     /// is also rebased onto the new etag when one is known — the server now
@@ -2057,6 +2234,15 @@ impl WriteBackQueue {
                 if drafts.state(remote_path) != Some(DraftState::Uploading) {
                     return Some(false);
                 }
+                if self.has_handles(remote_path) {
+                    // Still being written: its close queues the rest, or the
+                    // next idle flush.
+                    if let Err(err) = drafts.keep_for_handles(remote_path, false, landed_etag.is_none()) {
+                        tracing::warn!(remote_path, err = %format!("{err:#}"), "writeback: failed to persist an open draft's state");
+                    }
+                    self.watch_idle();
+                    return Some(false);
+                }
                 if let Err(err) = drafts.set_state(remote_path, DraftState::Pending) {
                     tracing::warn!(
                         remote_path,
@@ -2065,6 +2251,20 @@ impl WriteBackQueue {
                     );
                 }
                 true
+            }
+            Some(_) if self.has_handles(remote_path) => {
+                // An open handle reads and writes the draft: it stays,
+                // based on what just landed, until the last one closes
+                // (`Vfs::close`).
+                if let Some(etag) = landed_etag.filter(|etag| !etag.is_empty()) {
+                    if let Err(err) = drafts.set_base_etag(remote_path, etag) {
+                        tracing::warn!(remote_path, err = %format!("{err:#}"), "writeback: failed to rebase an open draft");
+                    }
+                }
+                if let Err(err) = drafts.keep_for_handles(remote_path, true, landed_etag.is_none()) {
+                    tracing::warn!(remote_path, err = %format!("{err:#}"), "writeback: failed to persist an open draft's state");
+                }
+                false
             }
             _ => {
                 let _ = drafts.remove(remote_path);
@@ -2168,6 +2368,7 @@ fn write_meta(root: &Path, hash: &str, entry: &Entry, syncer: Option<&Syncer>) -
         attempted: entry.attempted,
         unsynced: entry.unsynced,
         incomplete: entry.incomplete,
+        uploaded: entry.uploaded.clone(),
         boot_id: boot_id().map(str::to_string),
     };
     let json = serde_json::to_vec(&meta)?;
@@ -2227,11 +2428,12 @@ const REPLACED: &str = ".replaced";
 /// flushed; a size mismatch is all there is to go by.
 fn load_draft(dir: &Path) -> Result<Option<Entry>> {
     let not_found = |err: &std::io::Error| err.kind() == std::io::ErrorKind::NotFound;
-    let data_len = match fs::metadata(dir.join("data")) {
-        Ok(data) => Some(data.len()),
+    let stamp = match fs::metadata(dir.join("data")) {
+        Ok(data) => Some(DataStamp::of(&data)),
         Err(err) if not_found(&err) => None,
         Err(err) => return Err(err).context("failed to look at its content"),
     };
+    let data_len = stamp.as_ref().map(|s| s.len);
     let raw = match fs::read(dir.join("draft.json")) {
         Ok(raw) => raw,
         Err(err) if not_found(&err) && data_len.unwrap_or(0) == 0 => return Ok(None),
@@ -2239,6 +2441,9 @@ fn load_draft(dir: &Path) -> Result<Option<Entry>> {
     };
     let meta: DraftMeta = serde_json::from_slice(&raw).context("failed to parse draft.json")?;
     let data_len = data_len.context("its content is missing")?;
+    if meta.uploaded.is_some() && meta.uploaded == stamp {
+        return Ok(None); // on the server, and not written since
+    }
 
     let same_boot = meta.boot_id.is_some() && meta.boot_id.as_deref() == boot_id();
     let flushed = !(meta.unsynced && meta.boot_id.is_some());
@@ -2253,6 +2458,9 @@ fn load_draft(dir: &Path) -> Result<Option<Entry>> {
         write_seq: 0, // assigned by the store
         unsynced: meta.unsynced,
         incomplete: meta.incomplete || !(same_boot || (flushed && data_len == meta.size)),
+        uploaded: None,
+        diverged: false,
+        last_write: std::time::Instant::now(),
     }))
 }
 

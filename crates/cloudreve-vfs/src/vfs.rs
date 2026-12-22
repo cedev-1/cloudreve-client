@@ -109,10 +109,11 @@ struct OpenFile {
     /// with no remote counterpart yet, or any handle opened on a path that
     /// already has an active draft (Task 9's promoted fix). Both read
     /// exclusively from the draft (see `Vfs::read`) and so never reach
-    /// `fetch_range_with_retry`, the only consumer of this field. Should
-    /// such a handle OUTLIVE its draft (the upload landed and removed it),
-    /// reads fail loudly with [`StaleHandleError`] rather than falling
-    /// through to the (purged) block cache — see `Vfs::read`.
+    /// `fetch_range_with_retry`, the only consumer of this field. An upload
+    /// that lands keeps the draft while a handle is open; should a handle
+    /// OUTLIVE its draft all the same, reads fail loudly with
+    /// [`StaleHandleError`] rather than falling through to the (purged)
+    /// block cache — see `Vfs::read`.
     download_url: RwLock<Option<String>>,
     /// Opened while a draft existed (or created here): its bytes were the
     /// draft's, never the server's — see the stale-handle check in `read`.
@@ -1027,6 +1028,8 @@ impl Vfs {
             return Ok(FileHandle(handle_id));
         }
 
+        // From before the draft is looked for: see `open_handles`.
+        let counted = self.write_queue.handle_opened(&attr.remote_path);
         self.cache.lock().await.retain(&key);
 
         // Task 9 (promoted fix): a path with an active draft is always read
@@ -1110,11 +1113,15 @@ impl Vfs {
                         .send(VfsEvent::UploadCancelled { remote_path: attr.remote_path.clone() });
                     if let Err(err) = drafts.set_state(&attr.remote_path, DraftState::Editing) {
                         // No handle is registered: give back the retain
-                        // taken above, or the entry stays pinned forever.
+                        // taken above, or the entry stays pinned forever,
+                        // and queue the draft again, or no close ever would.
+                        let _ = drafts.set_state(&attr.remote_path, DraftState::Pending);
                         drop(drafts);
+                        self.write_queue.arm(attr.remote_path.clone());
                         self.cache.lock().await.release(&key);
                         return Err(err);
                     }
+                    self.write_queue.watch_idle();
                 }
             }
         }
@@ -1137,6 +1144,7 @@ impl Vfs {
 
         let handle_id = self.next_handle.fetch_add(1, Ordering::SeqCst);
         self.open_files.write().await.insert(handle_id, open_file);
+        counted.keep();
         Ok(FileHandle(handle_id))
     }
 
@@ -1273,13 +1281,21 @@ impl Vfs {
         // Another handle still open on the file (FUSE: one per open(2))
         // may still write: arming now would upload and remove the draft
         // under it, and its next write would start a fresh draft from the
-        // server's copy. The last handle to close arms.
-        let other_open =
-            self.open_files.read().await.values().any(|o| o.key.remote_path == of.key.remote_path);
-        if other_open {
+        // server's copy. The last handle to close arms. Looked at under the
+        // `drafts` lock, so an open or a finishing upload sees either this
+        // handle or what is decided here.
+        self.write_queue.handle_closed(&of.key.remote_path);
+        let mut drafts = self.drafts.lock().await;
+        if self.write_queue.has_handles(&of.key.remote_path) {
             return Ok(());
         }
-        let mut drafts = self.drafts.lock().await;
+        if drafts.is_uploaded(&of.key.remote_path) {
+            // Kept only for the handles; the server has it all.
+            if let Err(err) = drafts.remove(&of.key.remote_path) {
+                tracing::warn!(remote_path = %of.key.remote_path, err = %format!("{err:#}"), "vfs: failed to remove an uploaded draft");
+            }
+            return Ok(());
+        }
         if let Some(DraftState::Editing) = drafts.state(&of.key.remote_path) {
             // `set_state` flips the state in memory even when persisting it
             // fails (disk full): arm regardless, or the draft would sit
@@ -1313,6 +1329,16 @@ impl Vfs {
     /// afterwards, only the server side is cut.
     pub fn shutdown(&self) {
         self.write_queue.shutdown();
+        // Files still open: flush what was written, or the computer turned
+        // off right after would leave the next launch doubting it
+        // (`Entry::incomplete`). Best-effort, this cannot wait for the lock.
+        if let Ok(mut drafts) = self.drafts.try_lock() {
+            for path in drafts.editing() {
+                if let Err(err) = drafts.set_state(&path, DraftState::Pending) {
+                    tracing::warn!(remote_path = %path, err = %format!("{err:#}"), "vfs: failed to flush an open draft at shutdown");
+                }
+            }
+        }
         self.stop_nudging_now();
     }
 
@@ -1348,6 +1374,12 @@ impl Vfs {
     /// `set_debounce_for_tests`.
     pub fn set_retry_backoff_for_tests(&self, backoff: [Duration; 2]) {
         self.write_queue.set_retry_backoff_for_tests(backoff);
+    }
+
+    /// Test-only: overrides `writeback::IDLE_FLUSH`. Same reasoning as
+    /// `set_debounce_for_tests`.
+    pub fn set_idle_flush_for_tests(&self, idle: Duration) {
+        self.write_queue.set_idle_flush_for_tests(idle);
     }
 
     /// Test-only: overrides how long a draft parked by failed attempts
@@ -1501,7 +1533,13 @@ impl Vfs {
         // Empty base_etag: this path has no remote counterpart yet, so the
         // eventual upload (Task 8, D5) must never run the conflict check —
         // there is nothing on the server to conflict with.
-        self.drafts.lock().await.begin(&attr.remote_path, "", DraftInit::Empty)?;
+        let counted = self.write_queue.handle_opened(&attr.remote_path);
+        let begun = self.drafts.lock().await.begin(&attr.remote_path, "", DraftInit::Empty);
+        if let Err(err) = begun {
+            self.tree.forget_local_entry(parent, name).await;
+            return Err(err);
+        }
+        self.write_queue.watch_idle();
 
         // Test-only pause point — see `CreatePauseHook`'s doc. A no-op
         // (`create_pause_hook` is `None`) on every real call.
@@ -1518,6 +1556,7 @@ impl Vfs {
         let open_file = Arc::new(OpenFile { key, size: 0, download_url: RwLock::new(None), opened_on_draft: true });
         let handle_id = self.next_handle.fetch_add(1, Ordering::SeqCst);
         self.open_files.write().await.insert(handle_id, open_file);
+        counted.keep();
         Ok((node, FileHandle(handle_id)))
     }
 
@@ -2212,6 +2251,7 @@ impl Vfs {
         let mut drafts = self.drafts.lock().await;
         drafts.write(&of.key.remote_path, offset, data)?;
         self.unpark(&mut drafts, &of.key.remote_path);
+        self.write_queue.watch_idle();
         Ok(data.len() as u32)
     }
 
@@ -2240,6 +2280,7 @@ impl Vfs {
                 self.refuse_if_draft_outlived(&of)?;
                 if size == 0 {
                     self.drafts.lock().await.begin(&of.key.remote_path, &of.key.etag, DraftInit::Empty)?;
+                    self.write_queue.watch_idle();
                     return Ok(()); // an `Empty` draft already IS size 0.
                 }
                 self.materialize(&of).await?;
@@ -2248,6 +2289,7 @@ impl Vfs {
         let mut drafts = self.drafts.lock().await;
         drafts.truncate(&of.key.remote_path, size)?;
         self.unpark(&mut drafts, &of.key.remote_path);
+        self.write_queue.watch_idle();
         Ok(())
     }
 
