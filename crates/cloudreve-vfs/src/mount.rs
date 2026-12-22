@@ -1015,14 +1015,31 @@ mod macos_impl {
     }
 
     /// The port of the NFS mount at `mountpoint`, from the kernel's own
-    /// parameters for it (`nfsstat -m -v`, no RPC).
+    /// parameters for it (`nfsstat -m -v`, no RPC). Every mount is listed
+    /// rather than this one asked for: given a path, nfsstat resolves it
+    /// first, which waits on the dead server.
     fn mounted_port(mountpoint: &str) -> Option<u16> {
-        let output = Command::new("/usr/bin/nfsstat").args(["-m", "-v", mountpoint]).output().ok()?;
-        port_in_nfsstat(&String::from_utf8_lossy(&output.stdout))
+        let output = Command::new("/usr/bin/nfsstat").args(["-m", "-v"]).output().ok()?;
+        port_in_nfsstat(&String::from_utf8_lossy(&output.stdout), mountpoint)
     }
 
-    fn port_in_nfsstat(text: &str) -> Option<u16> {
-        text.split([',', ' ', '\n']).find_map(|option| option.strip_prefix("port=")?.parse().ok())
+    /// Each mount is a "<path> from <source>" line, then its parameters,
+    /// indented. The last match wins: of stacked mounts, the top one.
+    fn port_in_nfsstat(text: &str, mountpoint: &str) -> Option<u16> {
+        let header = format!("{mountpoint} from ");
+        let mut ours = false;
+        let mut port = None;
+        for line in text.lines() {
+            if !line.starts_with(' ') && !line.is_empty() {
+                ours = line.starts_with(&header);
+                if ours {
+                    port = None;
+                }
+            } else if ours && port.is_none() {
+                port = line.split([',', ' ']).find_map(|option| option.strip_prefix("port=")?.parse().ok());
+            }
+        }
+        port
     }
 
     /// Whether something accepts connections there. Deliberately just a bare
@@ -1240,9 +1257,24 @@ mod macos_impl {
 
         #[test]
         fn the_port_is_read_from_nfsstat() {
-            let text = "  -- Original mount options:\n     NFS parameters: vers=3,tcp,port=61234,mountport=61234,soft\n";
-            assert_eq!(port_in_nfsstat(text), Some(61234));
-            assert_eq!(port_in_nfsstat("NFS parameters: ticotsord,port=/a/b.sock,mountport=/a/b.sock\n"), None);
+            let text = "\
+/Users/me/Other from 127.0.0.1:/
+  -- Original mount options:
+     NFS parameters: vers=3,tcp,port=50000,mountport=50000,soft
+
+/Users/me/My Drive from 127.0.0.1:/
+  -- Original mount options:
+     General mount flags: 0x100000 nobrowse
+     NFS parameters: vers=3,tcp,port=61234,mountport=61234,soft
+
+/Users/me/Socket from </a/b.sock>:/
+  -- Original mount options:
+     NFS parameters: vers=3,ticotsord,port=/a/b.sock,mountport=/a/b.sock,soft
+";
+            assert_eq!(port_in_nfsstat(text, "/Users/me/My Drive"), Some(61234));
+            assert_eq!(port_in_nfsstat(text, "/Users/me/Other"), Some(50000));
+            assert_eq!(port_in_nfsstat(text, "/Users/me/Socket"), None);
+            assert_eq!(port_in_nfsstat(text, "/Users/me/My"), None);
         }
 
         /// The socket is what keeps other accounts out: its directory must be
