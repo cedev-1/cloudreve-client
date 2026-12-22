@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use crate::drive::utils::{is_inside, safe_relative_path};
+use crate::drive::utils::{crosses_symlink, is_inside, safe_relative_path};
 
 const INITIAL_BACKOFF_SECS: u64 = 1;
 // Cap low enough that the client recovers quickly once the server is back:
@@ -437,6 +437,10 @@ impl Mount {
     /// leaves empty. A file added or edited here since stays, with its
     /// folders: it exists nowhere else.
     async fn remove_synced_copies_under(&self, sync_root: &Path, dir: &Path) {
+        // Behind a link: not in the sync folder, not ours to remove.
+        if crosses_symlink(sync_root, dir) {
+            return;
+        }
         let files = match crate::drive::sync::walk_local(dir.to_path_buf()).await {
             Ok(files) => files,
             Err(e) => {
