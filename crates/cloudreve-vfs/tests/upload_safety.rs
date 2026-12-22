@@ -263,3 +263,33 @@ async fn saving_a_parked_file_again_uploads_it_without_waiting_for_the_sweep() {
     assert!(matches!(end, VfsEvent::UploadSucceeded { .. }), "{end:?}");
     assert_eq!(env.uploaded_content("notes.txt").as_deref(), Some(&b"v2"[..]));
 }
+
+/// Editors save by writing a temporary file and renaming it over the
+/// document. The document had unsaved edits based on an older version than
+/// the server's: the other version must survive this save too.
+#[tokio::test]
+async fn saving_over_unsent_edits_still_notices_a_remote_change() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.add_remote_file("doc.txt", b"abcde".to_vec(), "e1").await;
+    let (vfs, mut rx) = open_vfs(&env);
+    vfs.set_debounce_for_tests(Duration::from_millis(500));
+    let root = vfs.tree().root();
+    save_over(&vfs, "doc.txt", b"first save").await; // based on e1
+
+    env.add_remote_file("doc.txt", b"theirs, newer".to_vec(), "e2").await;
+    vfs.remote_changed(&uri_of("doc.txt")).await;
+    save_new(&vfs, "doc.txt.tmp", b"second save").await;
+    vfs.rename(root, "doc.txt.tmp", root, "doc.txt").await.unwrap();
+
+    let conflict = loop {
+        match outcome(&mut rx).await {
+            VfsEvent::ConflictSaved { conflict_copy, .. } => break conflict_copy,
+            VfsEvent::UploadSucceeded { .. } => panic!("the other version was overwritten"),
+            _ => {}
+        }
+    };
+    assert_eq!(env.uploaded_content(conflict.rsplit('/').next().unwrap()).as_deref(), Some(&b"second save"[..]));
+    assert_eq!(env.remote_entry(&uri_of("doc.txt")).unwrap().1, "e2");
+}

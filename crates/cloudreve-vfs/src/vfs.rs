@@ -2093,14 +2093,23 @@ impl Vfs {
         // which only fires for a non-empty `base_etag`), parking the draft
         // to retry the IDENTICAL doomed request forever.
         //
+        // The destination may itself hold unsaved edits, based on an older
+        // version than the server's current one: this rename replaces those
+        // edits, so it inherits their base. Adopting the current etag would
+        // hide the conflict and overwrite the other version.
+        //
         // Computed BEFORE the `rename` call below (not as a separate
         // `set_base_etag` call afterward) and passed into it directly:
         // `DraftStore::rename`'s single `write_meta` persists the migrated
         // path and the adopted etag TOGETHER, so there is no window in
         // which a crash (or a cancelled future) could land one without the
         // other — see that method's own doc.
-        let adopted_etag =
-            if !existed_remotely { dest_remote.as_ref().map(|attr| attr.etag.clone()) } else { None };
+        let adopted_etag = match &dest_remote {
+            Some(dest) if !existed_remotely => {
+                Some(self.drafts.lock().await.base_etag(&new_path).unwrap_or_else(|| dest.etag.clone()))
+            }
+            _ => None,
+        };
 
         // The destination's own draft is replaced by this rename, exactly
         // like the file it belongs to. A drafted source overwrites it in
