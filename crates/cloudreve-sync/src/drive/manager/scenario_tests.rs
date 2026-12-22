@@ -426,3 +426,32 @@ async fn a_saved_drive_this_version_cannot_read_neither_blocks_the_others_nor_is
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(app.drives_file()).unwrap()).unwrap();
     assert!(saved["drives"].as_array().unwrap().contains(&odd), "{saved}");
 }
+
+/// `drives.json` cut short (a power cut, a full disk): the drives come back
+/// from the last good copy instead of the app starting with none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_drive_list_is_restored_at_launch() {
+    let mut app = App::new().await;
+    let config = app.mirror();
+    app.save_drives(&[config.clone()]);
+    app.manager.load().await.unwrap();
+    app.manager.persist().await.unwrap();
+
+    std::fs::write(app.drives_file(), br#"{"drives": [{"id": "#).unwrap();
+    app.relaunch().await;
+
+    assert!(app.manager.get_drive(&config.id).await.is_some(), "the drive is gone");
+    assert_eq!(app.saved_ids(), vec![config.id]);
+}
+
+/// No copy to restore from: the app starts empty and works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_drive_list_with_no_copy_does_not_stop_the_app() {
+    let app = App::new().await;
+    std::fs::write(app.drives_file(), b"\0\0\0\0").unwrap();
+
+    app.manager.load().await.expect("the launch goes on");
+
+    let id = app.add_mirror().await;
+    assert_eq!(app.saved_ids(), vec![id]);
+}

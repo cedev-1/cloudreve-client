@@ -14,6 +14,7 @@ use crate::{EventBroadcaster, SummaryNotifier};
 use crate::inventory::InventoryDb;
 use crate::sidebar::{self, SidebarBackend};
 use crate::tasks::TaskProgress;
+use crate::utils::secure_fs::{Loaded, load_or_recover};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -111,19 +112,26 @@ impl DriveManager {
     pub async fn load(&self) -> Result<()> {
         let config_file = self.get_config_file();
 
-        if !config_file.exists() {
-            tracing::info!(target: "drive", "No existing drive config found, starting fresh");
-            self.event_broadcaster.no_drive();
-            return Ok(());
-        }
-
         tracing::debug!(target: "drive", path = %config_file.display(), "Loading drive configurations");
 
-        let content =
-            fs::read_to_string(&config_file).context("Failed to read drive config file")?;
-
-        let state: SavedDrives =
-            serde_json::from_str(&content).context("Failed to parse drive config")?;
+        let parse = |content: &str| serde_json::from_str(content).context("Failed to parse drive config");
+        let state: SavedDrives = match load_or_recover(&config_file, parse) {
+            Loaded::Intact(state) => state,
+            Loaded::Restored(state) => {
+                crate::utils::toast::send_warning_toast(&t!("driveListDamagedTitle"), &t!("driveListRestored"));
+                state
+            }
+            Loaded::Missing => {
+                tracing::info!(target: "drive", "No existing drive config found, starting fresh");
+                self.event_broadcaster.no_drive();
+                return Ok(());
+            }
+            Loaded::Lost => {
+                crate::utils::toast::send_warning_toast(&t!("driveListDamagedTitle"), &t!("driveListLost"));
+                self.event_broadcaster.no_drive();
+                return Ok(());
+            }
+        };
         *self.saved_drives.lock().unwrap() = state.drives.clone();
 
         let mut configs: Vec<DriveConfig> = Vec::with_capacity(state.drives.len());
@@ -218,7 +226,7 @@ impl DriveManager {
         let content = serde_json::to_string_pretty(&SavedDrives { drives: entries })
             .context("Failed to serialize drive state")?;
         // drives.json contains OAuth access/refresh tokens: persist it owner-only.
-        crate::utils::secure_fs::write_private(&config_file, content)
+        crate::utils::secure_fs::write_with_backup(&config_file, &content)
             .context("Failed to write drive config file")?;
 
         // Runs on every token refresh and toggle: one line, at debug.

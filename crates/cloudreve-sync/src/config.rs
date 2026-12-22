@@ -1,3 +1,4 @@
+use crate::utils::secure_fs::{Loaded, load_or_recover};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -176,19 +177,22 @@ impl ConfigManager {
 
     /// Load configuration from the specified path, using defaults for missing fields
     fn load_from_path(path: &PathBuf) -> Result<AppConfig> {
-        if !path.exists() {
-            tracing::info!(target: "config", path = %path.display(), "Config file not found, using defaults");
-            return Ok(AppConfig::default());
-        }
-
-        let content = fs::read_to_string(path).context("Failed to read config file")?;
-
-        // serde's #[serde(default)] handles missing fields automatically
-        let mut value: serde_json::Value =
-            serde_json::from_str(&content).context("Failed to parse config file")?;
-        rename_legacy_keys(&mut value);
-        let mut config: AppConfig =
-            serde_json::from_value(value).context("Failed to parse config file")?;
+        let parse = |content: &str| -> Result<AppConfig> {
+            // serde's #[serde(default)] handles missing fields automatically
+            let mut value: serde_json::Value =
+                serde_json::from_str(content).context("Failed to parse config file")?;
+            rename_legacy_keys(&mut value);
+            serde_json::from_value(value).context("Failed to parse config file")
+        };
+        // A damaged file must not take the app down with it: every window
+        // reads the settings.
+        let mut config = match load_or_recover(path, parse) {
+            Loaded::Intact(config) | Loaded::Restored(config) => config,
+            Loaded::Missing | Loaded::Lost => {
+                tracing::info!(target: "config", path = %path.display(), "No usable config file, using defaults");
+                return Ok(AppConfig::default());
+            }
+        };
         if migrate_defaults(&mut config) {
             tracing::info!(target: "config", log_level = config.log_level.as_str(), "Migrated saved defaults");
         }
@@ -216,7 +220,7 @@ impl ConfigManager {
         let content =
             serde_json::to_string_pretty(&*config).context("Failed to serialize config")?;
 
-        crate::utils::secure_fs::write_private(&self.config_path, content)
+        crate::utils::secure_fs::write_with_backup(&self.config_path, &content)
             .context("Failed to write config file")?;
 
         tracing::debug!(target: "config", path = %self.config_path.display(), "Configuration saved");
@@ -436,8 +440,6 @@ impl ConfigManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use tempfile::NamedTempFile;
 
     #[test]
     fn test_default_config() {
@@ -447,27 +449,44 @@ mod tests {
 
     #[test]
     fn test_load_with_missing_fields() {
-        // Create a temp file with partial config (missing auto_start)
-        let mut temp_file = NamedTempFile::new().unwrap();
-        writeln!(temp_file, "{{}}").unwrap();
-
-        let config = ConfigManager::load_from_path(&temp_file.path().to_path_buf()).unwrap();
-        assert!(config.auto_start); // Should use default (true)
+        // Partial config (missing auto_start)
+        assert!(load("{}").auto_start); // Should use default (true)
     }
 
     #[test]
     fn test_load_with_all_fields() {
-        let mut temp_file = NamedTempFile::new().unwrap();
-        writeln!(temp_file, r#"{{"auto_start": false}}"#).unwrap();
-
-        let config = ConfigManager::load_from_path(&temp_file.path().to_path_buf()).unwrap();
-        assert!(!config.auto_start);
+        assert!(!load(r#"{"auto_start": false}"#).auto_start);
     }
 
     fn load(json: &str) -> AppConfig {
-        let mut temp_file = NamedTempFile::new().unwrap();
-        writeln!(temp_file, "{json}").unwrap();
-        ConfigManager::load_from_path(&temp_file.path().to_path_buf()).unwrap()
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, json).unwrap();
+        ConfigManager::load_from_path(&path).unwrap()
+    }
+
+    fn manager(path: &std::path::Path) -> ConfigManager {
+        let config_path = path.to_path_buf();
+        ConfigManager { config: RwLock::new(ConfigManager::load_from_path(&config_path).unwrap()), config_path }
+    }
+
+    /// A settings file cut short by a crash: the last saved settings are
+    /// used; without any, the defaults. The app starts either way.
+    #[test]
+    fn damaged_settings_fall_back_to_the_last_good_ones_then_to_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        manager(&path).set_heartbeat_interval_secs(77).unwrap();
+
+        fs::write(&path, r#"{"auto_start": tr"#).unwrap();
+        assert_eq!(manager(&path).heartbeat_interval_secs(), 77);
+
+        fs::write(&path, b"").unwrap();
+        fs::write(dir.path().join("config.json.bak"), b"{").unwrap();
+        let fresh = manager(&path);
+        assert_eq!(fresh.heartbeat_interval_secs(), 15);
+        fresh.set_heartbeat_interval_secs(33).expect("settings can be saved again");
+        assert_eq!(manager(&path).heartbeat_interval_secs(), 33);
     }
 
     /// Debug logging writes every path the user touches, several hundred
