@@ -271,6 +271,9 @@ pub struct Mount {
     /// a `Mount` built anywhere else (tests) never edits the real sidebar.
     sidebar_backend: std::sync::RwLock<Arc<dyn SidebarBackend>>,
     pub(crate) sync_lock: Mutex<()>,
+    /// Paths the server said changed, whose check waits for `sync_lock` or
+    /// is under way. See `remote_change_pending`.
+    remote_changes: std::sync::Mutex<Vec<PathBuf>>,
     pub cr_client: Arc<Client>,
     pub inventory: Arc<InventoryDb>,
     pub task_queue: Arc<TaskQueue>,
@@ -395,6 +398,7 @@ impl Mount {
             vfs_attached: std::sync::atomic::AtomicBool::new(false),
             sidebar_backend: std::sync::RwLock::new(Arc::new(NoSidebar)),
             sync_lock: Mutex::new(()),
+            remote_changes: std::sync::Mutex::new(Vec::new()),
             cr_client,
             inventory,
             task_queue,
@@ -925,10 +929,21 @@ impl Mount {
             let mount = self.clone();
             match command {
                 MountCommand::Sync { local_paths, mode, user_initiated } => {
+                    let noted = match mode {
+                        crate::drive::sync::SyncMode::RemoteChanged => local_paths.clone(),
+                        _ => Vec::new(),
+                    };
+                    mount.remote_changes.lock().unwrap().extend(noted.iter().cloned());
                     spawn(async move {
                         let _lock = mount.sync_lock.lock().await;
                         if let Err(e) = mount.perform_sync(local_paths, mode, user_initiated).await {
                             tracing::error!(target: "drive::mounts", error = %format_args!("{e:#}"), "Sync failed");
+                        }
+                        let mut pending = mount.remote_changes.lock().unwrap();
+                        for path in &noted {
+                            if let Some(i) = pending.iter().position(|p| p == path) {
+                                pending.swap_remove(i);
+                            }
                         }
                     });
                 }
@@ -1177,6 +1192,13 @@ impl Mount {
         }
 
         Ok(())
+    }
+
+    /// Whether the server just said `path`, or a folder holding it, changed,
+    /// and that was not looked into yet: a full sync already running must
+    /// not settle it first.
+    pub(crate) fn remote_change_pending(&self, path: &Path) -> bool {
+        crate::drive::propagate::is_busy(&self.remote_changes.lock().unwrap(), path)
     }
 
     /// Whether this path is excluded from syncing, in either direction.

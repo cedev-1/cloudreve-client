@@ -1166,3 +1166,70 @@ async fn a_file_another_computer_is_uploading_is_left_alone() {
     assert_eq!(app.cloud.writes(), Vec::<String>::new());
     assert_eq!(app.read("theirs.txt"), b"a file of the same name");
 }
+
+// --------------------- a folder deleted on the web during a full sync
+
+impl App {
+    /// What the app does when told that `rel` changed on the server.
+    async fn server_event(&self, id: &str, rel: &str) {
+        let mount = self.manager.get_drive(id).await.unwrap();
+        mount
+            .command_tx
+            .send(MountCommand::Sync {
+                local_paths: vec![self.dir().join(rel)],
+                mode: crate::drive::sync::SyncMode::RemoteChanged,
+                user_initiated: false,
+            })
+            .unwrap();
+    }
+}
+
+/// The files of the folder wait in the queue, behind long downloads, when a
+/// full sync finds them gone from the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_sync_does_not_keep_the_files_of_a_folder_being_deleted() {
+    let (app, id) = synced().await;
+    app.cloud.delay_downloads(Duration::from_secs(4));
+    for name in ["long-1.bin", "long-2.bin"] {
+        app.cloud.put(name, b"takes both places of the queue");
+        app.server_event(&id, name).await;
+    }
+    let mount = app.manager.get_drive(&id).await.unwrap();
+    until("the queue to be busy", || mount.task_queue.inflight_count() == 2).await;
+    app.cloud.remove("docs/c.txt");
+    app.server_event(&id, "docs").await;
+    let file = app.dir().join("docs/c.txt");
+    let queued = || mount.task_queue.list_active_tasks().unwrap().iter().any(|t| Path::new(&t.local_path) == file);
+    until("the deleted file to be queued", queued).await;
+
+    app.sync(&id).await;
+
+    assert!(!file.exists(), "kept although it was deleted on the web while the app was listening");
+    assert_eq!(app.read("a.txt"), b"a.txt");
+    assert_eq!(app.cloud.writes(), Vec::<String>::new());
+}
+
+/// The server's event comes while the full sync is running: it waits for
+/// the sync to end, which must not settle the file in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_sync_leaves_a_file_to_the_event_that_waits_for_it() {
+    let (app, id) = synced().await;
+    let mount = app.manager.get_drive(&id).await.unwrap();
+    let running = mount.sync_lock.lock().await;
+    app.cloud.remove("docs/c.txt");
+    app.server_event(&id, "docs").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    crate::drive::sync::full_sync(&mount, &app.dir(), BASE).await.unwrap();
+    drop(running);
+
+    let file = app.dir().join("docs/c.txt");
+    until("the file to be deleted here too", || !file.exists()).await;
+
+    // Nothing is left pending: one deleted unnoticed later on is kept.
+    app.cloud.remove("a.txt");
+    app.sync(&id).await;
+    app.sync(&id).await;
+    assert_eq!(app.read("a.txt"), b"a.txt");
+    let row = app.manager.inventory.query_by_path(app.dir().join("a.txt").to_str().unwrap()).unwrap();
+    assert!(row.expect("tracked").is_gone_from_server());
+}

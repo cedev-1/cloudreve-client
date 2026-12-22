@@ -2,7 +2,7 @@ use crate::drive::mounts::{DriveMode, Mount};
 use crate::drive::propagate;
 use crate::drive::utils::{crosses_symlink, is_partial_download, name_key, remote_path_to_local_relative_path};
 use crate::inventory::FileMetadata;
-use crate::tasks::{TaskPayload, untracked};
+use crate::tasks::{TaskKind, TaskPayload, untracked};
 use crate::utils::disk_space;
 use crate::utils::toast::send_low_disk_space_toast;
 use anyhow::{Context, Result};
@@ -310,6 +310,15 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
     // Paths a queued delete or move is about to act on: planning anything
     // else for them now would turn a rename into a delete plus an upload.
     let busy = propagate::busy_paths(mount)?;
+    // Paths a queued download is about to check: what became of them on the
+    // server is its to settle.
+    let downloading: HashSet<String> = mount
+        .task_queue
+        .list_active_tasks()?
+        .into_iter()
+        .filter(|t| t.task_type == TaskKind::Download.as_str())
+        .map(|t| t.local_path)
+        .collect();
     // The drive's "delete and rename in the cloud too" switch, read once
     // for the whole merge.
     let propagate_deletes = mount.propagates_deletes().await;
@@ -424,6 +433,12 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
                     continue;
                 }
                 if db_entry.is_synced_copy(&local_path) {
+                    // Deleted just now, with this computer listening: the
+                    // copy here goes too, by the download task. Marked as
+                    // kept, it would stay for good.
+                    if downloading.contains(&path_str) || mount.remote_change_pending(&local_path) {
+                        continue;
+                    }
                     tracing::info!(target: "drive::sync", path = %rel.display(), "Deleted on the server, keeping the local copy without sending it back");
                     mount.inventory.set_gone_from_server(db_entry, true)?;
                     continue;
