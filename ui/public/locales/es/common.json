@@ -183,7 +183,8 @@
     "deleteOnDemandDriveConfirm": "¿Quitar \"{{name}}\" de este equipo? Tus archivos siguen en la nube; la carpeta de este equipo quedará vacía.",
     "deleteOnDemandDriveUnsynced": "\"{{name}}\" tiene {{count}} archivo(s) con cambios que aún no se han subido. Si quitas la unidad ahora, esos cambios se perderán. ¿Quitarla de todos modos?",
     "removingDrive": "Quitando... Las subidas en curso tienen unos segundos para terminar.",
-    "deleteDriveFailed": "No se pudo quitar \"{{name}}\": {{message}}"
+    "deleteDriveFailed": "No se pudo quitar \"{{name}}\": {{message}}",
+    "drivesLoadFailed": "No se pudieron cargar sus unidades: {{message}}"
   },
   "about": {
     "homepage": "Página principal",

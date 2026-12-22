@@ -183,7 +183,8 @@
     "deleteOnDemandDriveConfirm": "要从这台电脑移除“{{name}}”吗？你的文件仍保留在云端；这台电脑上的文件夹将变为空。",
     "deleteOnDemandDriveUnsynced": "“{{name}}”中有 {{count}} 个文件的更改尚未上传。如果现在移除该云盘，这些更改将会丢失。仍要移除吗？",
     "removingDrive": "正在移除... 将等待几秒以完成正在进行的上传。",
-    "deleteDriveFailed": "无法移除“{{name}}”：{{message}}"
+    "deleteDriveFailed": "无法移除“{{name}}”：{{message}}",
+    "drivesLoadFailed": "无法加载您的云盘：{{message}}"
   },
   "about": {
     "homepage": "主页",

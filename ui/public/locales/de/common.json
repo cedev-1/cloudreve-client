@@ -183,7 +183,8 @@
     "deleteOnDemandDriveConfirm": "„{{name}}“ von diesem Computer entfernen? Ihre Dateien bleiben in der Cloud; der Ordner auf diesem Computer ist danach leer.",
     "deleteOnDemandDriveUnsynced": "„{{name}}“ hat {{count}} Datei(en) mit Änderungen, die noch nicht hochgeladen sind. Wenn Sie das Laufwerk jetzt entfernen, gehen diese Änderungen verloren. Trotzdem entfernen?",
     "removingDrive": "Wird entfernt... Laufende Uploads haben noch einige Sekunden Zeit.",
-    "deleteDriveFailed": "„{{name}}“ konnte nicht entfernt werden: {{message}}"
+    "deleteDriveFailed": "„{{name}}“ konnte nicht entfernt werden: {{message}}",
+    "drivesLoadFailed": "Ihre Laufwerke konnten nicht geladen werden: {{message}}"
   },
   "about": {
     "homepage": "Startseite",

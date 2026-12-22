@@ -183,7 +183,8 @@
     "deleteOnDemandDriveConfirm": "Rimuovere \"{{name}}\" da questo computer? I tuoi file restano nel cloud; la cartella su questo computer sarà vuota.",
     "deleteOnDemandDriveUnsynced": "\"{{name}}\" ha {{count}} file con modifiche non ancora caricate. Se rimuovi l'unità ora, queste modifiche andranno perse. Rimuoverla comunque?",
     "removingDrive": "Rimozione in corso... I caricamenti in corso hanno qualche secondo per terminare.",
-    "deleteDriveFailed": "Impossibile rimuovere \"{{name}}\": {{message}}"
+    "deleteDriveFailed": "Impossibile rimuovere \"{{name}}\": {{message}}",
+    "drivesLoadFailed": "Impossibile caricare le unità: {{message}}"
   },
   "about": {
     "homepage": "Home page",

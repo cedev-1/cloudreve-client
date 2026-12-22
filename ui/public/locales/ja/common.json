@@ -183,7 +183,8 @@
     "deleteOnDemandDriveConfirm": "このコンピューターから「{{name}}」を削除しますか？ファイルはクラウドに残り、このコンピューター上のフォルダーは空になります。",
     "deleteOnDemandDriveUnsynced": "「{{name}}」には、まだアップロードされていない変更があるファイルが {{count}} 件あります。今ドライブを削除すると、これらの変更は失われます。それでも削除しますか？",
     "removingDrive": "削除しています... 進行中のアップロードの完了を数秒間待ちます。",
-    "deleteDriveFailed": "「{{name}}」を削除できませんでした: {{message}}"
+    "deleteDriveFailed": "「{{name}}」を削除できませんでした: {{message}}",
+    "drivesLoadFailed": "ドライブを読み込めませんでした: {{message}}"
   },
   "about": {
     "homepage": "ホームページ",

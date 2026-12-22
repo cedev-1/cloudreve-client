@@ -34,6 +34,7 @@ const S = {
     propagate: "Delete and rename in the cloud too",
     propagateDescription:
       "Deleting or renaming a file in this folder does the same in your cloud (deleted files go to the cloud's trash). When off, your cloud keeps everything you delete here.",
+    loadFailed: "Your drives could not be loaded: App not yet initialized",
     noDrives: "No drives configured. Add a drive to get started.",
     deleteOnDemandUnsynced:
       "\"Work\" has 3 file(s) with changes that are not uploaded yet. If you remove the drive now, these changes will be lost. Remove it anyway?",
@@ -94,6 +95,7 @@ const S = {
     propagate: "Supprimer et renommer aussi dans le cloud",
     propagateDescription:
       "Supprimer ou renommer un fichier dans ce dossier fait de même dans votre cloud (les fichiers supprimés vont dans la corbeille du cloud). Désactivé, votre cloud garde tout ce que vous supprimez ici.",
+    loadFailed: "Impossible de charger vos disques : App not yet initialized",
     noDrives: "Aucun disque configuré. Ajoutez un disque pour commencer.",
     deleteOnDemandUnsynced:
       "« Work » a 3 fichier(s) dont les modifications ne sont pas encore envoyées. Si vous retirez le disque maintenant, ces modifications seront perdues. Le retirer quand même ?",
@@ -431,6 +433,32 @@ describe.each(LANGUAGES)("settings (%s)", (lng) => {
     await waitFor(() => expect(retry).toBeEnabled());
     expect(callsTo("resume_sync")).toHaveLength(2);
     expect(screen.getAllByText(MOUNT_ERROR, { exact: false })).toHaveLength(1);
+  });
+
+  it("says that the drives could not be loaded, not that there are none", async () => {
+    let fail = true;
+    mockCommands({
+      get_drives_info: () => {
+        if (fail) throw "App not yet initialized";
+        return [mirrorDriveInfo];
+      },
+      get_drive_sidebar: () => true,
+      get_drive_propagate_deletes: () => true,
+    });
+    const { user } = await renderApp("/settings", lng);
+    const alert = (await screen.findByText(s.loadFailed)).closest("[role=alert]") as HTMLElement;
+    expect(screen.queryByText(s.noDrives)).not.toBeInTheDocument();
+
+    fail = false;
+    await user.click(within(alert).getByRole("button", { name: s.retry }));
+    expect(await screen.findByText("Photos", { selector: "p" })).toBeInTheDocument();
+    expect(screen.queryByText(s.loadFailed)).not.toBeInTheDocument();
+
+    // A later failure keeps the drives already known on screen.
+    fail = true;
+    act(() => focusWindow(true));
+    expect(await screen.findByText(s.loadFailed)).toBeInTheDocument();
+    expect(screen.getByText("Photos", { selector: "p" })).toBeInTheDocument();
   });
 
   it("invites to add a drive when there is none", async () => {

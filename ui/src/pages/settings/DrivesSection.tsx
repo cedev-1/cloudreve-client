@@ -66,6 +66,8 @@ export default function DrivesSection() {
   const { t } = useTranslation();
   const [drives, setDrives] = useState<DriveInfo[]>([]);
   const [loading, setLoading] = useState(true);
+  // Why the drives could not be read last time: not the same as having none.
+  const [loadError, setLoadError] = useState<string | null>(null);
   const isFetchingRef = useRef(false);
   const [editingDriveId, setEditingDriveId] = useState<string | null>(null);
   const [patternsText, setPatternsText] = useState("");
@@ -90,6 +92,7 @@ export default function DrivesSection() {
       status: drive.status as DriveInfo["status"],
     }));
     setDrives(loaded);
+    setLoadError(null);
     return loaded;
   }, []);
 
@@ -100,7 +103,7 @@ export default function DrivesSection() {
     try {
       await loadDrives();
     } catch (error) {
-      console.error("Failed to fetch drives:", error);
+      setLoadError(String(error));
     } finally {
       isFetchingRef.current = false;
       setLoading(false);
@@ -399,10 +402,25 @@ export default function DrivesSection() {
           {actionError.text}
         </Alert>
       )}
+      {loadError && (
+        <Alert
+          severity="error"
+          sx={{ mb: 2 }}
+          action={
+            <Button color="inherit" size="small" onClick={fetchDrives}>
+              {t("settings.retryMount")}
+            </Button>
+          }
+        >
+          {t("settings.drivesLoadFailed", { message: loadError })}
+        </Alert>
+      )}
       {drives.length === 0 ? (
-        <Typography variant="body2" color="text.secondary">
-          {t("settings.noDrives")}
-        </Typography>
+        !loadError && (
+          <Typography variant="body2" color="text.secondary">
+            {t("settings.noDrives")}
+          </Typography>
+        )
       ) : (
         <Stack spacing={2}>
           {drives.map((drive) => (

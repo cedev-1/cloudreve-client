@@ -183,7 +183,8 @@
     "deleteOnDemandDriveConfirm": "Retirer « {{name}} » de cet ordinateur ? Vos fichiers restent dans le cloud ; le dossier sur cet ordinateur sera vide.",
     "deleteOnDemandDriveUnsynced": "« {{name}} » a {{count}} fichier(s) dont les modifications ne sont pas encore envoyées. Si vous retirez le disque maintenant, ces modifications seront perdues. Le retirer quand même ?",
     "removingDrive": "Suppression... Les envois en cours ont quelques secondes pour se terminer.",
-    "deleteDriveFailed": "« {{name}} » n'a pas pu être supprimé : {{message}}"
+    "deleteDriveFailed": "« {{name}} » n'a pas pu être supprimé : {{message}}",
+    "drivesLoadFailed": "Impossible de charger vos disques : {{message}}"
   },
   "about": {
     "homepage": "Page d'accueil",
