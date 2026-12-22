@@ -39,14 +39,19 @@
 //! read-dispatch loop is "non-concurrent... but the filesystem methods may
 //! run concurrent by spawning threads". Requests that can wait on the
 //! network or on another request — `lookup`, `getattr`, `readdir`, `open`,
-//! `read`, `unlink`/`rmdir`, `rename` — run as tasks on the runtime
+//! `read`, `create`, `mkdir`, `unlink`/`rmdir`, `rename` — run as tasks on the runtime
 //! ([`VfsFuse::spawn`]) and reply when done, so one slow download never
 //! freezes the mount, and an `unlink`/`rename` waiting out
 //! [`crate::vfs::BUSY_GRACE`] for a late `release` (the kernel sends it
 //! asynchronously, possibly after the app's next request) leaves the
 //! dispatch thread free to deliver that `release`. `write` and `setattr`
 //! too (the first write or resize of a file not yet drafted downloads it
-//! whole). `create`, `flush`, `release` and `mkdir` stay inline. A handle opened
+//! whole), and `fsync`, which waits for the disk. `flush` and `release` stay
+//! inline: they never use the network, and a `release` handled before the
+//! next request is one less spurious "busy". What must stay in order does:
+//! the kernel sends nothing that depends on a request (a write to a file
+//! being created, a lookup in a folder being made, a second change of the
+//! same folder) before that request is answered. A handle opened
 //! by one `open()` call persists in `Vfs::open_files` until its `release`,
 //! exactly like a real file descriptor, so `rename`/`unlink` of a file
 //! some app still holds open answers EBUSY once the grace runs out. See
@@ -359,24 +364,31 @@ impl Filesystem for VfsFuse {
             return;
         };
         let vfs = self.vfs.clone();
-        let (node, handle) = match self.block_on(vfs.create(NodeId(parent), name)) {
-            Ok(created) => created,
-            Err(err) => {
-                reply.error(errno_for(&err));
-                return;
-            }
-        };
-        match self.block_on(vfs.getattr(node)) {
-            Ok(Some(attr)) => {
-                reply.created(&ATTR_TTL, &to_file_attr(&to_frontend_attr(node.0, &attr)), 0, handle.0, 0)
-            }
-            // The just-created node vanishing before this getattr would be
-            // a genuine bug elsewhere in the facade — reported as ENOENT
-            // rather than panicking, same defensive posture as `nfs.rs`'s
-            // equivalent `.context(...)` sites.
-            Ok(None) => reply.error(libc::ENOENT),
-            Err(err) => reply.error(errno_for(&err)),
-        }
+        let name = name.to_string();
+        self.spawn(async move {
+            let (node, handle) = match vfs.create(NodeId(parent), &name).await {
+                Ok(created) => created,
+                Err(err) => {
+                    reply.error(errno_for(&err));
+                    return;
+                }
+            };
+            let errno = match vfs.getattr(node).await {
+                Ok(Some(attr)) => {
+                    reply.created(&ATTR_TTL, &to_file_attr(&to_frontend_attr(node.0, &attr)), 0, handle.0, 0);
+                    return;
+                }
+                // The just-created node vanishing before this getattr would be
+                // a genuine bug elsewhere in the facade — reported as ENOENT
+                // rather than panicking, same defensive posture as `nfs.rs`'s
+                // equivalent `.context(...)` sites.
+                Ok(None) => libc::ENOENT,
+                Err(err) => errno_for(&err),
+            };
+            // The kernel never learned of this handle: it will not release it.
+            crate::frontend_util::close_logged(&vfs, handle).await;
+            reply.error(errno);
+        });
     }
 
     fn mkdir(
@@ -393,18 +405,21 @@ impl Filesystem for VfsFuse {
             return;
         };
         let vfs = self.vfs.clone();
-        let node = match self.block_on(vfs.mkdir(NodeId(parent), name)) {
-            Ok(node) => node,
-            Err(err) => {
-                reply.error(errno_for(&err));
-                return;
+        let name = name.to_string();
+        self.spawn(async move {
+            let node = match vfs.mkdir(NodeId(parent), &name).await {
+                Ok(node) => node,
+                Err(err) => {
+                    reply.error(errno_for(&err));
+                    return;
+                }
+            };
+            match vfs.getattr(node).await {
+                Ok(Some(attr)) => reply.entry(&ATTR_TTL, &to_file_attr(&to_frontend_attr(node.0, &attr)), 0),
+                Ok(None) => reply.error(libc::ENOENT),
+                Err(err) => reply.error(errno_for(&err)),
             }
-        };
-        match self.block_on(vfs.getattr(node)) {
-            Ok(Some(attr)) => reply.entry(&ATTR_TTL, &to_file_attr(&to_frontend_attr(node.0, &attr)), 0),
-            Ok(None) => reply.error(libc::ENOENT),
-            Err(err) => reply.error(errno_for(&err)),
-        }
+        });
     }
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
