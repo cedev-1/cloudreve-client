@@ -688,6 +688,41 @@ impl UploadPoolState {
     }
 }
 
+/// Slowest connection the wait for a chunk's answer is sized for.
+const SLOWEST_LINK_BYTES_PER_SEC: u64 = 64 * 1024;
+/// Longest wait for a chunk's answer, however big the chunk.
+const MAX_ANSWER_WAIT: Duration = Duration::from_secs(600);
+
+/// How long the server may take to answer once the last byte of a chunk was
+/// handed to the network: `answer_timeout`, plus time for what still sits in
+/// send buffers (or in a proxy's) to drain over a slow link.
+fn answer_limit(config: &UploaderConfig, chunk_size: u64) -> Duration {
+    let drain = Duration::from_secs(chunk_size / SLOWEST_LINK_BYTES_PER_SEC);
+    (config.answer_timeout + drain).min(MAX_ANSWER_WAIT)
+}
+
+/// Returns once `sent` stopped growing for too long: the connection is dead.
+/// A chunk may take as long as it needs while its bytes keep leaving.
+async fn stalled(config: &UploaderConfig, chunk_size: u64, sent: Arc<AtomicU64>) -> UploadError {
+    let mut last = sent.load(Ordering::SeqCst);
+    let mut since = tokio::time::Instant::now();
+    loop {
+        let limit = if last >= chunk_size { answer_limit(config, chunk_size) } else { config.stall_timeout };
+        tokio::time::sleep_until((since + limit).min(tokio::time::Instant::now() + Duration::from_secs(1))).await;
+        let now = sent.load(Ordering::SeqCst);
+        if now != last {
+            last = now;
+            since = tokio::time::Instant::now();
+        } else if since.elapsed() >= limit {
+            return UploadError::HttpError(if last >= chunk_size {
+                format!("timed out waiting for the server to acknowledge a chunk ({}s)", limit.as_secs())
+            } else {
+                format!("timed out: no byte sent for {}s ({last} of {chunk_size} sent)", limit.as_secs())
+            });
+        }
+    }
+}
+
 /// Upload a single chunk with retry logic
 async fn upload_chunk_with_retry(
     http_client: &HttpClient,
@@ -747,6 +782,7 @@ async fn upload_chunk_with_retry(
         );
         let sent = tokio::select! {
             sent = sending => sent,
+            err = stalled(config, chunk.size, Arc::clone(&bytes_sent_counter)) => Err(err.into()),
             _ = cancel_token.cancelled() => return Err(UploadError::Cancelled.into()),
         };
         match sent {

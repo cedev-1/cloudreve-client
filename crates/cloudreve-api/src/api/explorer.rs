@@ -194,7 +194,9 @@ pub trait ExplorerApi {
         data: Bytes,
     ) -> ApiResult<()>;
 
-    /// Upload chunk using streaming body (for large chunks)
+    /// Upload chunk using streaming body (for large chunks). Never times
+    /// out by itself once connected: the caller must give up when `body`
+    /// stops being read, or the answer does not come.
     async fn upload_chunk_stream(
         &self,
         session_id: &str,
@@ -608,7 +610,7 @@ impl ExplorerApi for Client {
         let token = self.get_access_token().await?;
 
         let response = self
-            .http_client
+            .upload_client
             .post(&url)
             .header("Authorization", format!("Bearer {}", token))
             .header("Content-Type", "application/octet-stream")

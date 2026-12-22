@@ -2,104 +2,13 @@
 //! chunk. A refused chunk used to cancel the `Uploader`'s own token: the
 //! next `upload` on the same instance sent nothing and answered `Ok`.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+mod common;
+
 use std::time::Duration;
 
-use cloudreve_api::models::user::Token;
-use cloudreve_api::{ApiError, Client, ClientConfig};
-use cloudreve_uploader::{
-    NoSessionStore, ProgressCallback, ProgressUpdate, UploadParams, Uploader, UploaderConfig,
-};
-use wiremock::matchers::{method, path_regex};
-use wiremock::{Mock, MockServer, ResponseTemplate};
-
-struct NoProgress;
-impl ProgressCallback for NoProgress {
-    fn on_progress(&self, _: ProgressUpdate) {}
-}
-
-struct Env {
-    server: MockServer,
-    client: Arc<Client>,
-    dir: tempfile::TempDir,
-}
-
-impl Env {
-    /// A server that accepts upload sessions with 4-byte chunks, sent
-    /// `concurrency` at a time.
-    async fn new(concurrency: i64) -> Self {
-        let server = MockServer::start().await;
-        let client = Client::new(ClientConfig::new(server.uri()).with_client_id("test-client"));
-        client
-            .load_tokens(&Token {
-                access_token: "access".into(),
-                refresh_token: "refresh".into(),
-                access_expires: "2099-01-01T00:00:00Z".into(),
-                refresh_expires: "2099-01-01T00:00:00Z".into(),
-            })
-            .await;
-        Mock::given(method("PUT"))
-            .and(path_regex("^/api/v4/file/upload$"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
-                r#"{{"code":0,"msg":"","data":{{"session_id":"s1","expires":9999999999,"chunk_size":4,
-                    "callback_secret":"","uri":"cloudreve://my/a.bin",
-                    "storage_policy":{{"id":"p","name":"p","type":"local","max_size":0,"chunk_concurrency":{concurrency}}}}}}}"#
-            )))
-            .mount(&server)
-            .await;
-        Self { server, client: Arc::new(client), dir: tempfile::tempdir().unwrap() }
-    }
-
-    async fn answer_chunks(&self, times: Option<u64>, response: ResponseTemplate) {
-        let mock = Mock::given(method("POST"))
-            .and(path_regex("^/api/v4/file/upload/s1/[0-9]+$"))
-            .respond_with(response);
-        match times {
-            Some(n) => mock.up_to_n_times(n).with_priority(1).mount(&self.server).await,
-            None => mock.mount(&self.server).await,
-        }
-    }
-
-    async fn accept_chunks(&self) {
-        self.answer_chunks(None, ResponseTemplate::new(200).set_body_string(r#"{"code":0,"msg":""}"#)).await;
-    }
-
-    fn uploader(&self) -> Uploader {
-        let config = UploaderConfig {
-            max_retries: 1,
-            retry_base_delay: Duration::from_millis(5),
-            ..Default::default()
-        };
-        Uploader::new(self.client.clone(), Arc::new(NoSessionStore), config)
-    }
-
-    fn params(&self, content: &[u8]) -> UploadParams {
-        let local_path: PathBuf = self.dir.path().join("a.bin");
-        std::fs::write(&local_path, content).unwrap();
-        UploadParams {
-            local_path,
-            remote_uri: "cloudreve://my/a.bin".into(),
-            file_size: content.len() as u64,
-            mime_type: None,
-            last_modified: None,
-            overwrite: false,
-            previous_version: String::new(),
-            task_id: "t".into(),
-            drive_id: "d".into(),
-        }
-    }
-
-    async fn chunks_received(&self) -> usize {
-        self.server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .filter(|r| r.method.as_str() == "POST" && r.url.path().contains("/file/upload/s1/"))
-            .count()
-    }
-}
+use cloudreve_api::ApiError;
+use common::{Env, NoProgress};
+use wiremock::ResponseTemplate;
 
 #[tokio::test]
 async fn retrying_after_a_refused_chunk_sends_the_file_again() {

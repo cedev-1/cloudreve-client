@@ -65,8 +65,13 @@ pub struct UploaderConfig {
     pub retry_base_delay: Duration,
     /// Maximum delay between retries
     pub retry_max_delay: Duration,
-    /// Request timeout for chunk uploads
+    /// Time allowed to connect to a storage provider
     pub request_timeout: Duration,
+    /// How long a chunk being sent may go without a single byte leaving
+    pub stall_timeout: Duration,
+    /// How long the server may take to answer once a chunk is sent, on top
+    /// of what its size calls for (see `chunk::answer_limit`)
+    pub answer_timeout: Duration,
 }
 
 impl Default for UploaderConfig {
@@ -76,9 +81,14 @@ impl Default for UploaderConfig {
             retry_base_delay: Duration::from_secs(1),
             retry_max_delay: Duration::from_secs(30),
             request_timeout: Duration::from_secs(60),
+            stall_timeout: Duration::from_secs(60),
+            answer_timeout: Duration::from_secs(120),
         }
     }
 }
+
+/// Longest wait for a storage provider to assemble the chunks it received.
+const COMPLETE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Parameters for initiating an upload
 #[derive(Debug, Clone)]
@@ -389,7 +399,13 @@ impl Uploader {
             "Completing upload"
         );
 
-        providers::complete_upload(&self.http_client, &self.cr_client, session).await
+        tokio::select! {
+            done = providers::complete_upload(&self.http_client, &self.cr_client, session) => done,
+            _ = tokio::time::sleep(COMPLETE_TIMEOUT) => {
+                Err(UploadError::CompletionFailed("timed out".to_string()).into())
+            }
+            _ = self.cancel_token.cancelled() => Err(UploadError::Cancelled.into()),
+        }
     }
 
     /// Clean up session from database
