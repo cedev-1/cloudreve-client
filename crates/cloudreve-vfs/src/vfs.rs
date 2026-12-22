@@ -1764,13 +1764,7 @@ impl Vfs {
 
     /// Renames/moves an entry. Same-directory name changes call
     /// `rename_file`; a directory change calls `move_files`; a directory
-    /// change THAT ALSO changes the leaf name calls both, in that order —
-    /// `move_files` first (relocating the entry while it still has its old
-    /// name), then `rename_file` targeting the entry's now-current uri
-    /// (parent changed, name hasn't yet). Operating on the entry's actual
-    /// current uri at each step, rather than computing both target paths up
-    /// front, is what makes the two-call sequence correct regardless of
-    /// which the server processes first.
+    /// change THAT ALSO changes the leaf name calls both — see `relocate`.
     ///
     /// A draft with an empty `base_etag` (`create`'s brand-new-file case)
     /// has no remote counterpart at all: both API calls are skipped
@@ -1861,7 +1855,7 @@ impl Vfs {
         new_parent: NodeId,
         new_name: &str,
     ) -> Result<()> {
-        let (_id, attr) = self
+        let (source_id, attr) = self
             .lookup(parent, name)
             .await?
             .with_context(|| format!("rename: no such entry {name:?}"))?;
@@ -1993,7 +1987,15 @@ impl Vfs {
         // far more destructive than this call should ever do on a caller's
         // behalf, so `dest_remote` itself always filters a directory out
         // below, whatever the source turns out to be.
-        let dest_lookup = self.remote_destination_if_exists(new_parent, new_name).await?;
+        //
+        // Nor the source itself, found again under the other Unicode form
+        // of its name (`tree::to_nfc`): there is nothing to replace then,
+        // and making room for it would remove the only copy.
+        let dest_lookup = self
+            .remote_destination_if_exists(new_parent, new_name)
+            .await?
+            .filter(|(dest_id, _)| *dest_id != source_id)
+            .map(|(_, attr)| attr);
 
         // R1 (phase 4 task 3, routed from the task 2 re-review): a
         // DRAFTED-source FILE (`!existed_remotely` — a directory can never
@@ -2023,68 +2025,44 @@ impl Vfs {
             // REMOTE-SOURCE bridge: the real Cloudreve server refuses
             // `rename_file`/`move_files` onto an existing sibling name
             // outright (`ErrFileExisted`/`ObjectExisted`, 40004 — see
-            // `tests/common/mod.rs`'s mock, fixed to match) whereas POSIX
-            // `rename(2)` and NFSv3 `RENAME` both require silent replace.
-            // Bridged here, under the SAME locks already held for the whole
-            // rest of this call (`open_lock_for` on both paths, and
-            // `namespace_lock.write()` if the source is a directory): delete
-            // the existing destination FIRST, then perform the ordinary
-            // rename/move exactly as before this fix.
+            // `tests/common/mod.rs`'s mock) whereas POSIX `rename(2)` and
+            // NFSv3 `RENAME` both require silent replace. Bridged here, under
+            // the SAME locks already held for the whole rest of this call.
             //
-            // CRASH-WINDOW DISCLOSURE: this facade has no cross-call
-            // transaction. If the process dies between the delete below and
-            // the rename/move call actually landing, `new_path` briefly (or
-            // permanently, absent a retry) resolves to NOTHING on the
-            // server — neither the destination's old content nor the
-            // source's new content. No byte loss for either side: the
-            // destination's old bytes were the ones this whole operation
-            // was asked to discard (ordinary overwrite-on-rename semantics,
-            // not data the caller wanted kept), and the source's bytes are
-            // still fully intact and readable under `old_path` (untouched
-            // by the delete call, which only ever names `new_path`) — a
-            // retried rename after restart completes it. The failure mode
-            // is a lagging NAME, never lost DATA.
-            if let Some(dest_attr) = &dest_remote {
-                self.client
+            // The existing destination is moved aside, not deleted, until
+            // the source took its place: every one of these calls can fail,
+            // and the destination may be the only file the user has left. A
+            // crash in between leaves it on the server under its aside name
+            // (see `aside_name`).
+            let aside = match &dest_remote {
+                Some(dest) => Some(self.move_aside(&dest.remote_path).await?),
+                None => None,
+            };
+            let relocated =
+                self.relocate(&old_path, parent, name, new_parent, &new_parent_attr.remote_path, new_name).await;
+            if let Err(err) = relocated {
+                if let (Some(aside), Some(dest)) = (&aside, &dest_remote) {
+                    // Its own spelling, not `new_name`'s (see `tree::to_nfc`).
+                    let dest_name = dest.remote_path.rsplit('/').next().unwrap_or(new_name);
+                    self.undo_step(self.rename_remote(aside, dest_name).await, aside);
+                }
+                // Whatever the server did before failing: look again.
+                self.tree.invalidate_path(&old_path).await;
+                self.tree.invalidate_path(&new_path).await;
+                return Err(err);
+            }
+            if let Some(aside) = aside {
+                let deleted = self
+                    .client
                     .delete_files(&DeleteFileService {
-                        uris: vec![dest_attr.remote_path.clone()],
+                        uris: vec![aside.clone()],
                         unlink: None,
                         skip_soft_delete: None,
                     })
-                    .await
-                    .context("failed to delete the rename destination")?;
-            }
-
-            let same_dir = parent == new_parent;
-            if same_dir {
-                self.client
-                    .rename_file(&RenameFileService {
-                        uri: old_path.clone(),
-                        new_name: new_name.to_string(),
-                    })
-                    .await
-                    .context("failed to rename")?;
-            } else {
-                self.client
-                    .move_files(&MoveFileService {
-                        uris: vec![old_path.clone()],
-                        dst: new_parent_attr.remote_path.clone(),
-                        copy: None,
-                    })
-                    .await
-                    .context("failed to move")?;
-                if name != new_name {
-                    // The entry now lives under the new parent, still under
-                    // its OLD name — operate on its current uri, not the
-                    // pre-move one.
-                    let moved_path = format!("{}/{name}", new_parent_attr.remote_path);
-                    self.client
-                        .rename_file(&RenameFileService {
-                            uri: moved_path,
-                            new_name: new_name.to_string(),
-                        })
-                        .await
-                        .context("failed to rename after move")?;
+                    .await;
+                if let Err(err) = deleted {
+                    // The rename itself is done: report it as such.
+                    tracing::warn!(remote_path = %aside, err = %format!("{err:#}"), "vfs: failed to delete a replaced file, left under its temporary name");
                 }
             }
         }
@@ -2597,15 +2575,106 @@ impl Vfs {
         &self,
         parent: NodeId,
         name: &str,
-    ) -> Result<Option<NodeAttr>> {
-        let Some((_id, attr)) = self.lookup(parent, name).await? else {
+    ) -> Result<Option<(NodeId, NodeAttr)>> {
+        let Some((id, attr)) = self.lookup(parent, name).await? else {
             return Ok(None);
         };
         let only_a_local_draft = matches!(
             self.drafts.lock().await.base_etag(&attr.remote_path),
             Some(base_etag) if base_etag.is_empty()
         );
-        Ok((!only_a_local_draft).then_some(attr))
+        Ok((!only_a_local_draft).then_some((id, attr)))
+    }
+
+    /// Moves the entry at `old_path` (named `name`, in `parent`) to
+    /// `new_name` in `new_parent`, whose uri is `new_dir`. The destination
+    /// name must be free. The server renames and moves in separate calls:
+    /// on failure the ones already done are undone, so the entry is back
+    /// where it was.
+    ///
+    /// Changing both folder and name goes through an intermediate place,
+    /// which must be free too: its own name in the new folder, else its new
+    /// name in the old folder, else a name nobody has.
+    async fn relocate(
+        &self,
+        old_path: &str,
+        parent: NodeId,
+        name: &str,
+        new_parent: NodeId,
+        new_dir: &str,
+        new_name: &str,
+    ) -> Result<()> {
+        if parent == new_parent {
+            return self.rename_remote(old_path, new_name).await;
+        }
+        if name == new_name {
+            return self.move_remote(old_path, new_dir).await;
+        }
+        let old_dir = old_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let via = if self.lookup(new_parent, name).await?.is_none() {
+            name.to_string()
+        } else if self.lookup(parent, new_name).await?.is_none() {
+            new_name.to_string()
+        } else {
+            aside_name(name)
+        };
+        let renamed_here = format!("{old_dir}/{via}");
+        let moved = format!("{new_dir}/{via}");
+
+        if via != name {
+            self.rename_remote(old_path, &via).await?;
+        }
+        let mut result = self.move_remote(&renamed_here, new_dir).await;
+        if result.is_ok() && via != new_name {
+            result = self.rename_remote(&moved, new_name).await;
+            if result.is_err() {
+                self.undo_step(self.move_remote(&moved, old_dir).await, &moved);
+            }
+        }
+        if result.is_err() && via != name {
+            self.undo_step(self.rename_remote(&renamed_here, name).await, &renamed_here);
+        }
+        result
+    }
+
+    async fn rename_remote(&self, uri: &str, new_name: &str) -> Result<()> {
+        self.client
+            .rename_file(&RenameFileService { uri: uri.to_string(), new_name: new_name.to_string() })
+            .await
+            .map(|_| ())
+            .context("failed to rename")
+    }
+
+    async fn move_remote(&self, uri: &str, new_dir: &str) -> Result<()> {
+        self.client
+            .move_files(&MoveFileService { uris: vec![uri.to_string()], dst: new_dir.to_string(), copy: None })
+            .await
+            .map(|_| ())
+            .context("failed to move")
+    }
+
+    /// Gives the file at `uri` a temporary name in its own folder, to make
+    /// room for the one replacing it; returns its new uri.
+    async fn move_aside(&self, uri: &str) -> Result<String> {
+        let (dir, name) = uri.rsplit_once('/').context("a file uri without a folder")?;
+        let aside = aside_name(name);
+        let aside_uri = format!("{dir}/{aside}");
+        if let Err(err) = self.rename_remote(uri, &aside).await {
+            // A lost answer: the server may have done it all the same.
+            if !matches!(self.write_queue.server_file(uri).await, Ok(Some(_))) {
+                self.undo_step(self.rename_remote(&aside_uri, name).await, &aside_uri);
+            }
+            return Err(err).context("failed to move the rename destination aside");
+        }
+        Ok(aside_uri)
+    }
+
+    /// Logs a step of a failed rename that could not be undone: nothing is
+    /// lost, but the file is not where the user left it.
+    fn undo_step(&self, undone: Result<()>, at: &str) {
+        if let Err(err) = undone {
+            tracing::warn!(drive = %self.drive_label(), remote_path = at, err = %format!("{err:#}"), "vfs: failed to put a file back after a failed rename");
+        }
     }
 
     /// D2's materialization: pulls the whole file's current content through
@@ -2887,6 +2956,24 @@ async fn fetch_range(http: &reqwest::Client, url: &str, start: u64, end: u64) ->
         403 => Ok(FetchOutcome::Forbidden),
         status => bail!("unexpected status {status} fetching bytes {start}-{end} from {shown}"),
     }
+}
+
+/// A name for `name`'s file while another takes its place: free in any
+/// folder, and still telling which file it is should it be left behind.
+fn aside_name(name: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let unique = nanos.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.len() <= 16 => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    // Servers limit names to 255 bytes; a character takes at most four.
+    let stem: String = stem.chars().take(50).collect();
+    format!("{stem} (replaced {unique:x}){ext}")
 }
 
 /// `url` without its query and fragment (the signature of a signed

@@ -773,8 +773,8 @@ async fn renaming_onto_an_open_destination_is_refused() {
     assert_eq!(
         env.delete_call_count(),
         1,
-        "the bridge must delete the existing destination before the server-side rename \
-         (the real server refuses rename-onto-existing outright)"
+        "the replaced destination must be deleted (the real server refuses \
+         rename-onto-existing outright)"
     );
     assert!(vfs.lookup(root, "source.txt").await.unwrap().is_none(), "the old name must no longer resolve");
     let (_, attr) = vfs
@@ -966,4 +966,80 @@ async fn rmdir_of_an_empty_directory_succeeds() {
     vfs.unlink(root, "empty-dir").await.expect("rmdir of an empty directory should succeed");
     assert_eq!(env.delete_call_count(), 1);
     assert!(vfs.lookup(root, "empty-dir").await.unwrap().is_none());
+}
+
+// ---------------------------------------------------------------------
+// A rename that fails halfway: the server has no "rename over", so it takes
+// several calls, and each of them can fail.
+// ---------------------------------------------------------------------
+
+/// `a/x.txt`, `b/x.txt` and `b/y.txt`, each with its own etag.
+async fn two_folders(env: &VfsTestEnv) -> Vfs {
+    env.expect_namespace_ops().await;
+    env.set_remote_files(vec![remote_dir("a"), remote_dir("b")]).await;
+    env.set_remote_files_at("a", vec![nested_remote_file("a", "x.txt", 1, "e-ax")]).await;
+    env.set_remote_files_at(
+        "b",
+        vec![nested_remote_file("b", "x.txt", 2, "e-bx"), nested_remote_file("b", "y.txt", 3, "e-by")],
+    )
+    .await;
+    Vfs::new(env.client(), common::REMOTE_BASE.into(), env.cache_dir(), DEFAULT_CACHE_MAX_BYTES).unwrap().0
+}
+
+fn etag_at(env: &VfsTestEnv, path: &str) -> Option<String> {
+    env.remote_entry(&common::uri_of(path)).map(|(_, etag)| etag)
+}
+
+/// `mv a/x.txt b/y.txt` with an unrelated `b/x.txt` in the way of the move.
+#[tokio::test]
+async fn moving_over_a_file_next_to_a_namesake_of_the_source_works() {
+    let env = VfsTestEnv::new().await;
+    let vfs = two_folders(&env).await;
+    let root = vfs.tree().root();
+    let a = vfs.lookup(root, "a").await.unwrap().unwrap().0;
+    let b = vfs.lookup(root, "b").await.unwrap().unwrap().0;
+
+    vfs.rename(a, "x.txt", b, "y.txt").await.expect("mv a/x.txt b/y.txt");
+    assert_eq!(etag_at(&env, "a/x.txt"), None);
+    assert_eq!(etag_at(&env, "b/y.txt").as_deref(), Some("e-ax"));
+    assert_eq!(etag_at(&env, "b/x.txt").as_deref(), Some("e-bx"), "the namesake was touched");
+    assert_eq!(vfs.readdir(b).await.unwrap().len(), 2, "something was left behind");
+}
+
+/// Whichever call the server refuses, every file is back under its name.
+#[tokio::test]
+async fn a_failed_move_over_a_file_leaves_everything_where_it_was() {
+    // Aside, source to its new name, move: then nothing left to refuse.
+    for (op, nth) in [("rename", 1), ("rename", 2), ("move", 1)] {
+        let env = VfsTestEnv::new().await;
+        let vfs = two_folders(&env).await;
+        let root = vfs.tree().root();
+        let a = vfs.lookup(root, "a").await.unwrap().unwrap().0;
+        let b = vfs.lookup(root, "b").await.unwrap().unwrap().0;
+        env.refuse_namespace_op(op, nth);
+
+        vfs.rename(a, "x.txt", b, "y.txt").await.expect_err("the server refused a step");
+        for (path, etag) in [("a/x.txt", "e-ax"), ("b/x.txt", "e-bx"), ("b/y.txt", "e-by")] {
+            assert_eq!(etag_at(&env, path).as_deref(), Some(etag), "{op} #{nth} refused: {path}");
+        }
+        assert_eq!(env.delete_call_count(), 0, "{op} #{nth}");
+        assert!(vfs.lookup(a, "x.txt").await.unwrap().is_some(), "{op} #{nth}");
+        assert!(vfs.lookup(b, "y.txt").await.unwrap().is_some(), "{op} #{nth}");
+    }
+}
+
+/// Same for the most common shape, a rename inside one folder.
+#[tokio::test]
+async fn a_refused_rename_over_a_file_does_not_lose_that_file() {
+    let env = VfsTestEnv::new().await;
+    env.expect_namespace_ops().await;
+    env.set_remote_files(vec![remote_file("new.txt", 1, "e-new"), remote_file("old.txt", 2, "e-old")]).await;
+    let (vfs, _rx) =
+        Vfs::new(env.client(), common::REMOTE_BASE.into(), env.cache_dir(), DEFAULT_CACHE_MAX_BYTES).unwrap();
+    let root = vfs.tree().root();
+    env.refuse_namespace_op("rename", 2); // the first one moves old.txt aside
+
+    vfs.rename(root, "new.txt", root, "old.txt").await.expect_err("the server refused");
+    assert_eq!(etag_at(&env, "new.txt").as_deref(), Some("e-new"));
+    assert_eq!(etag_at(&env, "old.txt").as_deref(), Some("e-old"));
 }
