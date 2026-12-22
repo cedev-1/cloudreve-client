@@ -1,8 +1,8 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { busySummary, emptySummary, photosDrive, workDrive } from "./fixtures";
 import { LANGUAGES, renderApp } from "./render";
-import { callsTo, emitEvent, mockCommands } from "./tauri";
+import { callsTo, emitEvent, focusWindow, mockCommands } from "./tauri";
 
 // What the user reads, written down per language (not looked up in the
 // translation files: a key that stops resolving must fail here).
@@ -216,5 +216,26 @@ describe.each(LANGUAGES)("popup (%s)", (lng) => {
     expect(callsTo("pause_sync")).toEqual([{ driveId: photosDrive.id }, { driveId: workDrive.id }]);
     expect(await screen.findByText(s.paused)).toBeInTheDocument();
     expect(screen.getByTitle(s.resume)).toBeInTheDocument();
+  });
+
+  // With "fast popup launch" (the default) closing the popup only hides it:
+  // the same page comes back later, over whatever it last showed.
+  it("asks again each time it is shown", async () => {
+    let waiting = 0;
+    mockCommands({
+      get_status_summary: () => emptySummary({ pending_uploads: { [workDrive.id]: waiting } }),
+    });
+    await renderApp("/popup", lng);
+    await screen.findByText(s.noActivity);
+    expect(screen.queryByTitle(s.pendingUploads)).not.toBeInTheDocument();
+
+    waiting = 3;
+    act(() => focusWindow(true));
+    expect(await screen.findByTitle(s.pendingUploads)).toBeInTheDocument();
+
+    // Some window managers show a window without focusing it.
+    waiting = 0;
+    act(() => void document.dispatchEvent(new Event("visibilitychange")));
+    await waitFor(() => expect(screen.queryByTitle(s.pendingUploads)).not.toBeInTheDocument());
   });
 });

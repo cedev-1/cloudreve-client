@@ -49,6 +49,7 @@ export function resetTauri() {
   handlers = {};
   invokeCalls.length = 0;
   listeners.clear();
+  focusListeners.clear();
   httpRoutes = {};
   httpCalls.length = 0;
   os.platform = "macos";
@@ -80,9 +81,21 @@ export const eventModule = {
   },
 };
 
+const focusListeners = new Set<(event: { payload: boolean }) => void>();
+
+/** The OS gives the window the keyboard focus, or takes it away. */
+export function focusWindow(focused: boolean) {
+  for (const cb of focusListeners) cb({ payload: focused });
+}
+
 export const windowModule = {
   getCurrentWindow: () => ({
-    onFocusChanged: async () => () => {},
+    onFocusChanged: async (cb: (event: { payload: boolean }) => void) => {
+      focusListeners.add(cb);
+      return () => {
+        focusListeners.delete(cb);
+      };
+    },
     close: async () => {},
   }),
 };

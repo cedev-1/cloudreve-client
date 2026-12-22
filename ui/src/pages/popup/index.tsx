@@ -95,16 +95,27 @@ export default function Popup() {
     isFetchingRef.current = false;
   }, [selectedDrive]);
 
-  // Initial fetch, then refetch whenever the backend signals a change
+  // Initial fetch, then refetch whenever the backend signals a change, and
+  // each time the popup is shown: with "fast popup launch" it is hidden, not
+  // closed, and comes back over whatever it last knew.
   useEffect(() => {
     fetchSummary();
 
     const unlisten = listen("SummaryChanged", () => {
       fetchSummary();
     });
+    const unlistenFocus = getCurrentWindow().onFocusChanged(({ payload: focused }) => {
+      if (focused) fetchSummary();
+    });
+    const handleVisibility = () => {
+      if (!document.hidden) fetchSummary();
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
       unlisten.then((fn) => fn());
+      unlistenFocus.then((fn) => fn());
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [fetchSummary]);
 

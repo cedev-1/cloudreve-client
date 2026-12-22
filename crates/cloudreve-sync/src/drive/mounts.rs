@@ -573,11 +573,13 @@ impl Mount {
             let mut stopped = m.server_stopped();
             let (problem, flag) = (self.mount_problem.clone(), self.vfs_server_stopped.clone());
             let (id, message) = (self.id.clone(), server_stopped_message(mountpoint));
+            let notifier = self.task_queue.notifier().clone();
             tokio::spawn(async move {
                 // `Err`: the mount was torn down on purpose — nothing to say.
                 while stopped.changed().await.is_ok() {
                     if let Some(reason) = stopped.borrow().clone() {
                         record_server_stopped(&id, &reason, &message, &problem, &flag);
+                        notifier.notify_coalesced();
                         break;
                     }
                 }
@@ -599,6 +601,7 @@ impl Mount {
     pub(crate) fn on_vfs_server_stopped(&self, reason: &str) {
         let mountpoint = self.config.try_read().map(|c| c.sync_path.clone()).unwrap_or_default();
         record_server_stopped(&self.id, reason, &server_stopped_message(&mountpoint), &self.mount_problem, &self.vfs_server_stopped);
+        self.summary_changed();
     }
 
     /// D5: unmounts the on-demand vfs (pause/shutdown/delete). The `Vfs`
@@ -658,8 +661,15 @@ impl Mount {
         match (previous.is_some(), message.is_some()) {
             (_, true) => tracing::warn!(target: "drive::mounts", id = %self.id, "Mount problem recorded"),
             (true, false) => tracing::info!(target: "drive::mounts", id = %self.id, "Mount problem cleared"),
-            (false, false) => {}
+            (false, false) => return,
         }
+        self.summary_changed();
+    }
+
+    /// Tells an open popup to refetch the status summary: a mirror drive's
+    /// task queue does it on its own, everything else goes through here.
+    pub(crate) fn summary_changed(&self) {
+        self.task_queue.notifier().notify_coalesced();
     }
 
     /// Test-only: install a substitute for the real OS mount/unmount calls
@@ -1146,6 +1156,8 @@ impl Mount {
                 toast::send_conflict_toast(&self.id, &display_path, Some(&copy_path));
             }
         }
+        // Last: the refetch must see the counters above.
+        self.summary_changed();
     }
 
     /// Maps a facade-internal `cloudreve://…` remote uri (as carried by
@@ -1251,6 +1263,8 @@ impl Mount {
     pub async fn set_credential_expired(&self, expired: bool) {
         let mut flags = self.status_flags.lock().await;
         flags.set_credential_expired(expired);
+        drop(flags);
+        self.summary_changed();
     }
 
     pub async fn set_initial_sync_completed(&self, completed: bool) {
@@ -1329,6 +1343,7 @@ impl Mount {
 
         // Cancel all running/pending tasks
         self.task_queue.cancel_all().await;
+        self.summary_changed();
     }
 
     /// Resume sync: clears the flag. Callers (DriveManager) are responsible
@@ -1339,6 +1354,7 @@ impl Mount {
         let was_paused = self.paused.swap(false, std::sync::atomic::Ordering::SeqCst);
         if was_paused {
             tracing::info!(target: "drive::mounts", id = %self.id, "Drive resumed");
+            self.summary_changed();
         }
         was_paused
     }

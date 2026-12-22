@@ -397,6 +397,7 @@ impl DriveManager {
         let mut write_guard = self.drives.write().await;
         write_guard.insert(id.clone(), mount_arc);
         drop(write_guard);
+        self.summary_notifier.notify_coalesced();
 
         // Start heartbeat monitoring if this is the first drive
         self.heartbeat_manager.start().await;
@@ -471,6 +472,7 @@ impl DriveManager {
 
         // Drop the write guard before calling delete to avoid potential deadlocks
         drop(write_guard);
+        self.summary_notifier.notify_coalesced();
 
         // Delete the mount (unregister sync root, cleanup, etc.)
         mount.delete().await.context("Failed to delete mount")?;
@@ -1981,5 +1983,90 @@ mod tests {
         manager.resume_drive(&drives[0].id).await.expect("resume");
         assert_eq!(remounts(), at_launch + 2, "the remount must tell Finder");
         cleanup(manager, &drives).await;
+    }
+
+    /// Whether the popup is told to refetch, now that `rx` went quiet.
+    async fn signals_a_change(rx: &mut tokio::sync::broadcast::Receiver<crate::Event>) -> bool {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let crate::Event::SummaryChanged = rx.recv().await.expect("broadcaster alive") {
+                    return;
+                }
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Lets the signals of the previous step (up to one coalescing interval
+    /// late) go by.
+    async fn drain(rx: &mut tokio::sync::broadcast::Receiver<crate::Event>) {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        while rx.try_recv().is_ok() {}
+    }
+
+    /// The popup refetches only when told to. On-demand uploads never go
+    /// through the task queue, which is what tells it for a mirror drive:
+    /// an open popup kept saying "up to date" over files still waiting.
+    #[tokio::test]
+    async fn every_on_demand_upload_step_tells_the_popup() {
+        use cloudreve_vfs::vfs::VfsEvent;
+        let (manager, drive_id, _hook, _tmp) = manager_with_one_on_demand_drive_at("http://127.0.0.1:9").await;
+        let mount = manager.get_drive(&drive_id).await.unwrap();
+        let mut rx = manager.event_broadcaster.subscribe();
+        let file = || "cloudreve://my/sync/report.pdf".to_string();
+
+        for event in [
+            VfsEvent::UploadQueued { remote_path: file() },
+            VfsEvent::UploadFailed { remote_path: file(), error: "timeout".into(), will_retry: true },
+            VfsEvent::UploadCancelled { remote_path: file() },
+            VfsEvent::UploadSucceeded { remote_path: file(), new_etag: "e2".into() },
+        ] {
+            drain(&mut rx).await;
+            let what = format!("{event:?}");
+            mount.fold_vfs_event(event).await;
+            assert!(signals_a_change(&mut rx).await, "{what} left the popup stale");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drive_that_breaks_pauses_or_recovers_tells_the_popup() {
+        let (manager, drive_id, _hook, _tmp) = manager_with_one_on_demand_drive_at("http://127.0.0.1:9").await;
+        let mount = manager.get_drive(&drive_id).await.unwrap();
+        let mut rx = manager.event_broadcaster.subscribe();
+
+        drain(&mut rx).await;
+        mount.on_vfs_server_stopped("nfs server task panicked");
+        assert!(signals_a_change(&mut rx).await, "a dead mount");
+
+        drain(&mut rx).await;
+        mount.set_mount_problem(None);
+        assert!(signals_a_change(&mut rx).await, "a mount problem cleared");
+
+        drain(&mut rx).await;
+        mount.set_credential_expired(true).await;
+        assert!(signals_a_change(&mut rx).await, "expired credentials");
+
+        drain(&mut rx).await;
+        manager.pause_drive(&drive_id).await.unwrap();
+        assert!(signals_a_change(&mut rx).await, "a pause");
+
+        drain(&mut rx).await;
+        manager.resume_drive(&drive_id).await.unwrap();
+        assert!(signals_a_change(&mut rx).await, "a resume");
+    }
+
+    #[tokio::test]
+    async fn adding_or_removing_a_drive_tells_the_popup() {
+        let (manager, tmp) = empty_manager().await;
+        manager.install_vfs_mount_hook_for_tests(MountTestHook::new());
+        let mut rx = manager.event_broadcaster.subscribe();
+
+        let id = manager.add_drive(on_demand_drive(tmp.path(), "Work", false)).await.expect("add");
+        assert!(signals_a_change(&mut rx).await, "a new drive");
+
+        drain(&mut rx).await;
+        manager.remove_drive(&id).await.expect("remove");
+        assert!(signals_a_change(&mut rx).await, "a removed drive");
     }
 }
