@@ -172,6 +172,18 @@ impl InventoryDb {
             .context("Failed to count the files of a drive")
     }
 
+    /// The local paths of the files (not folders) a drive tracks.
+    pub fn tracked_files(&self, drive_id: &str) -> Result<Vec<std::path::PathBuf>> {
+        let mut conn = self.connection()?;
+        let paths = file_metadata_dsl::file_metadata
+            .filter(file_metadata_dsl::drive_id.eq(drive_id))
+            .filter(file_metadata_dsl::is_folder.eq(false))
+            .select(file_metadata_dsl::local_path)
+            .load::<String>(&mut conn)
+            .context("Failed to list the files of a drive")?;
+        Ok(paths.into_iter().map(Into::into).collect())
+    }
+
     /// Query all file metadata entries for a specific drive
     pub fn query_all_for_drive(&self, drive_id: &str) -> Result<Vec<FileMetadata>> {
         let mut conn = self.connection()?;

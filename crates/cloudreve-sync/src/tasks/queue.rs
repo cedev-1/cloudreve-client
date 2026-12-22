@@ -12,7 +12,7 @@ use dashmap::DashMap;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::{
     Mutex, Notify, Semaphore,
     mpsc::{self, UnboundedReceiver, UnboundedSender},
@@ -104,6 +104,11 @@ pub struct TaskQueue {
     /// it runs, so one queued while it was on, then replayed after it was
     /// turned off (reconnection, next launch), touches nothing.
     propagate_deletes: AtomicBool,
+    /// The folder the drive started on (`drive::sync_root::root_id`), 0 when
+    /// not known. See `check_sync_root`.
+    sync_root_id: AtomicU64,
+    /// Whether the previous run's tasks were replayed (once per queue).
+    leftovers_resumed: AtomicBool,
 }
 
 impl TaskQueue {
@@ -157,11 +162,13 @@ impl TaskQueue {
             task_paths: DashMap::new(),
             ignore: std::sync::RwLock::new(ignore.clone()),
             propagate_deletes: AtomicBool::new(propagate_deletes),
+            sync_root_id: AtomicU64::new(0),
+            leftovers_resumed: AtomicBool::new(false),
         });
 
         queue.spawn_dispatcher(command_rx).await;
         if resume_on_start
-            && let Err(err) = queue.resume_incomplete_tasks(ignore).await
+            && let Err(err) = queue.resume_leftover_tasks(ignore).await
         {
             warn!(
                 target: "tasks::queue",
@@ -171,6 +178,33 @@ impl TaskQueue {
             );
         }
         queue
+    }
+
+    /// `resume_incomplete_tasks`, once: when the queue is built, or when the
+    /// drive comes up later (its folder was missing at launch).
+    pub async fn resume_leftover_tasks(self: &Arc<Self>, ignore: &IgnoreMatcher) -> Result<()> {
+        if self.leftovers_resumed.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.resume_incomplete_tasks(ignore).await
+    }
+
+    /// See the `sync_root_id` field.
+    pub fn set_sync_root_id(&self, id: Option<u64>) {
+        self.sync_root_id.store(id.unwrap_or(0), Ordering::SeqCst);
+    }
+
+    /// The disk can be unplugged between two tasks, before anything else
+    /// notices: a download would then create the folder again on the system
+    /// disk. Reported as a connection error, so the task is parked and
+    /// replayed once the folder is back.
+    fn check_sync_root(&self) -> Result<()> {
+        let expected = self.sync_root_id.load(Ordering::SeqCst);
+        match crate::drive::sync_root::root_id(&self.sync_path) {
+            Some(current) if expected == 0 || current == expected => Ok(()),
+            _ => Err(std::io::Error::from(std::io::ErrorKind::NotConnected))
+                .with_context(|| format!("Sync folder is not reachable: {}", self.sync_path.display())),
+        }
     }
 
     /// See the `ignore` field.
@@ -921,6 +955,7 @@ impl TaskQueue {
             "Executing task"
         );
 
+        self.check_sync_root()?;
         match &task.payload.kind {
             TaskKind::Upload => {
                 let mut task_executor = UploadTask::new(

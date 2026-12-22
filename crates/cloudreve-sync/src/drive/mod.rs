@@ -8,6 +8,7 @@ pub mod mounts;
 pub mod propagate;
 pub mod remote_events;
 pub mod sync;
+pub mod sync_root;
 pub mod upload_health;
 pub mod utils;
 pub mod vfs_mode;

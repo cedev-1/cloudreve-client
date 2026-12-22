@@ -2,6 +2,7 @@ use crate::drive::commands::{ManagerCommand, MountCommand};
 use crate::drive::event_blocker::EventBlocker;
 use crate::drive::ignore::IgnoreMatcher;
 use crate::drive::sync::group_fs_events;
+use crate::drive::sync_root;
 use crate::drive::upload_health::{self, UploadHealth};
 use crate::drive::vfs_mode::{self, MountTestHook};
 use crate::events::SummaryNotifier;
@@ -93,6 +94,12 @@ pub struct DriveConfig {
     /// drive window). Ignored for an on-demand drive.
     #[serde(default)]
     pub propagate_deletes: bool,
+
+    /// Mirror drives: which folder was synced last (see
+    /// `drive::sync_root`). Declared before `extra` like `mode`. `None` until
+    /// the drive has started once with a version that records it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_root_id: Option<u64>,
 
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -331,7 +338,10 @@ impl Mount {
         // one caller (here), so threading a bool straight through avoids a
         // second constructor or a wrapper type just to skip one internal
         // call. See `TaskQueue::new`'s own doc for the disclosure.
-        let resume_on_start = config.mode == DriveMode::FullMirror;
+        // Nor does a mirror whose folder is not there: a download would
+        // create it again on the wrong disk (`bring_up_mirror` replays them).
+        let resume_on_start = config.mode == DriveMode::FullMirror
+            && sync_root::check(&config.sync_path, config.sync_root_id, || inventory.tracked_files(&config.id)).is_ok();
         let task_queue = TaskQueue::new(
             config.id.clone(),
             cr_client.clone(),
@@ -413,6 +423,7 @@ impl Mount {
     /// The `FullMirror` half of `start()`, also a resume and a "Retry":
     /// makes sure the sync folder is there, then watches it.
     pub async fn start_mirror(&self) -> Result<()> {
+        self.check_sync_root().await?;
         let sync_path = self.get_sync_path().await;
         // Ensure the local sync directory exists
         if !sync_path.exists() {
@@ -423,7 +434,85 @@ impl Mount {
         }
 
         // Start filesystem watcher
-        self.start_fs_watcher(&sync_path).await
+        self.start_fs_watcher(&sync_path).await?;
+
+        let root_id = sync_root::root_id(&sync_path);
+        self.task_queue.set_sync_root_id(root_id);
+        let mut config = self.config.write().await;
+        if config.sync_root_id != root_id {
+            config.sync_root_id = root_id;
+            drop(config);
+            let _ = self.manager_command_tx.send(ManagerCommand::PersistConfig);
+        }
+        Ok(())
+    }
+
+    /// See `drive::sync_root`.
+    pub(crate) async fn check_sync_root(&self) -> Result<()> {
+        let (sync_path, known) = {
+            let config = self.config.read().await;
+            (config.sync_path.clone(), config.sync_root_id)
+        };
+        let (inventory, id) = (self.inventory.clone(), self.id.clone());
+        tokio::task::spawn_blocking(move || sync_root::check(&sync_path, known, || inventory.tracked_files(&id)))
+            .await
+            .context("Sync folder check panicked")?
+    }
+
+    /// Everything a running mirror drive needs, at a resume, a "Retry", or
+    /// when its folder is back: the folder, the workers, the tasks left from
+    /// before, and a full sync to catch up. The caller records a failure
+    /// (`set_mount_problem`).
+    pub async fn bring_up_mirror(self: &Arc<Self>) -> Result<()> {
+        self.start_mirror().await?;
+        self.set_mount_problem(None);
+        self.spawn_remote_event_processor(self.clone()).await;
+        self.spawn_periodic_sync().await;
+        self.spawn_props_refresh_task().await;
+        let ignore = self.ignore_matcher.read().await.clone();
+        if let Err(e) = self.task_queue.resume_leftover_tasks(&ignore).await {
+            tracing::warn!(target: "drive::mounts", id = %self.id, error = %format_args!("{e:#}"), "Failed to resume the tasks left from before");
+        }
+        let _ = self.command_tx.send(MountCommand::FullSync);
+        Ok(())
+    }
+
+    /// The sync folder went away while the drive was running: stop acting on
+    /// it, tell the user once, and leave a "Retry". The periodic full sync
+    /// notices when it is back.
+    async fn on_sync_root_gone(&self, err: &anyhow::Error) {
+        *self.fs_watcher.lock().await = None;
+        if self.mount_problem().is_some() {
+            return;
+        }
+        let config = self.get_config().await;
+        let message = sync_folder_problem_message(err, &config.sync_path);
+        tracing::warn!(target: "drive::mounts", id = %self.id, error = %format_args!("{err:#}"), "The sync folder is gone, sync stopped");
+        self.set_mount_problem(Some(message.clone()));
+        toast::send_warning_toast(&t!("mountFailedTitle", drive = config.name.as_str()), &message);
+    }
+
+    /// Whether a full sync may run now. Also where a drive stopped by a
+    /// missing folder starts again once it is back (that queues a full sync
+    /// of its own, so not this one).
+    async fn ready_for_full_sync(self: &Arc<Self>) -> bool {
+        if self.is_paused() {
+            return false;
+        }
+        if let Err(e) = self.check_sync_root().await {
+            self.on_sync_root_gone(&e).await;
+            return false;
+        }
+        let config = self.get_config().await;
+        let moved = config.sync_root_id.is_some() && config.sync_root_id != sync_root::root_id(&config.sync_path);
+        if !self.mirror_is_down().await && !moved {
+            return true;
+        }
+        tracing::info!(target: "drive::mounts", id = %self.id, "The sync folder is back, starting the drive again");
+        if let Err(e) = self.bring_up_mirror().await {
+            self.on_sync_root_gone(&e).await;
+        }
+        false
     }
 
     /// Whether this mirror drive's folder could not be opened (see
@@ -830,6 +919,9 @@ impl Mount {
                                 id = %mount_clone.id,
                                 "FullSync command ignored: drive is on-demand"
                             );
+                            return;
+                        }
+                        if !mount_clone.ready_for_full_sync().await {
                             return;
                         }
                         if let Err(e) = mount_clone.re_enqueue_offline_tasks().await {
@@ -1500,6 +1592,9 @@ impl Mount {
 /// What the user is told when a mirror drive's folder cannot be opened.
 pub(crate) fn sync_folder_problem_message(err: &anyhow::Error, folder: &Path) -> String {
     let folder = folder.display().to_string();
+    if err.chain().any(|c| c.downcast_ref::<sync_root::SyncRootGone>().is_some()) {
+        return t!("syncFolderGone", folder = folder).into_owned();
+    }
     let denied = err
         .chain()
         .filter_map(|c| c.downcast_ref::<std::io::Error>())

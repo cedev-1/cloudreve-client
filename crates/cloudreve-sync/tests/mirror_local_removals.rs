@@ -867,7 +867,8 @@ async fn a_deletion_reported_while_the_sync_folder_is_gone_deletes_nothing() {
 }
 
 /// A delete queued while the folder was there, run once it is gone (the
-/// volume ejected meanwhile, replayed at the next launch): not sent.
+/// volume ejected meanwhile, replayed at the next launch): not sent, but
+/// kept for when the folder is back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_queued_delete_is_not_sent_once_the_sync_folder_is_gone() {
     let env = propagating().await;
@@ -879,8 +880,10 @@ async fn a_queued_delete_is_not_sent_once_the_sync_folder_is_gone() {
     std::fs::remove_dir_all(&env.sync_dir).unwrap();
 
     env.mount.task_queue.enqueue(cloudreve_sync::tasks::TaskPayload::delete(env.local_path("a.txt"))).await.unwrap();
-    wait_for("the task to finish", || async {
-        env.tasks_of_type("delete").iter().all(|t| !t.status.is_active())
+    wait_for("the task to be parked", || async {
+        env.tasks_of_type("delete")
+            .iter()
+            .all(|t| t.custom_state.as_ref().is_some_and(|s| s["offline_waiting"] == json!(true)))
     })
     .await;
 

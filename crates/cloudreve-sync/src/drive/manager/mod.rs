@@ -416,8 +416,10 @@ impl DriveManager {
         // A mirror whose folder is not there does nothing until "Retry"
         // (`resume_drive`, which starts all of the below): an event of the
         // server's would only download into a folder that is not the user's.
+        // The periodic sync alone runs: it notices when the folder is back.
         let down = mode == DriveMode::FullMirror && mount_arc.mount_problem().is_some();
         if down {
+            mount_arc.spawn_periodic_sync().await;
             let id = mount_arc.id.clone();
             self.drives.write().await.insert(id.clone(), mount_arc);
             self.heartbeat_manager.start().await;
@@ -799,20 +801,12 @@ impl DriveManager {
             DriveMode::FullMirror => {
                 // Also "Retry" for a drive whose folder could not be opened:
                 // the outcome is recorded for the UI either way.
-                if let Err(e) = mount.start_mirror().await {
+                if let Err(e) = mount.bring_up_mirror().await {
                     tracing::error!(target: "drive::manager", drive_id = %id, error = ?e, "Failed to open the drive's folder");
                     let message = folder_problem_message(mode, &e, mount.get_sync_path().await.as_path());
                     mount.set_mount_problem(Some(message.clone()));
                     return Err(anyhow::anyhow!(message));
                 }
-                mount.set_mount_problem(None);
-                // Restart background workers
-                mount.spawn_remote_event_processor(mount.clone()).await;
-                mount.spawn_periodic_sync().await;
-                mount.spawn_props_refresh_task().await;
-
-                // Trigger a full sync to catch up on missed changes
-                let _ = mount.command_tx.send(MountCommand::FullSync);
             }
             DriveMode::OnDemand => {
                 // D5: remount instead of restarting a fs watcher; no

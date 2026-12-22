@@ -225,6 +225,9 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
         .iter()
         .filter_map(|p| p.strip_prefix(local_root).ok().map(|r| r.to_path_buf()))
         .collect();
+    // After the walk: a disk unplugged on the way must not read as files
+    // deleted by the user (see `drive::sync_root`).
+    mount.check_sync_root().await?;
 
     // 3. DB state (last known synced state)
     let db_entries = load_db_entries(mount.inventory.clone(), mount.id.clone()).await?;

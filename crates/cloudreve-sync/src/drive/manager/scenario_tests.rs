@@ -455,3 +455,144 @@ async fn a_damaged_drive_list_with_no_copy_does_not_stop_the_app() {
     let id = app.add_mirror().await;
     assert_eq!(app.saved_ids(), vec![id]);
 }
+
+// ------------------------------------------------- a sync folder that is gone
+
+/// A synced drive with three small files: few enough that no mass-deletion
+/// guard would step in.
+async fn synced() -> (App, String) {
+    let app = App::new().await;
+    for name in ["a.txt", "b.txt", "docs/c.txt"] {
+        app.cloud.put(name, name.as_bytes());
+    }
+    let id = app.add_mirror().await;
+    assert_eq!(app.read("docs/c.txt"), b"docs/c.txt");
+    (app, id)
+}
+
+impl App {
+    /// The disk goes away. Moved, not deleted: a deleted folder's inode can
+    /// be given to the next one made on Linux.
+    fn unplug(&self) {
+        std::fs::rename(self.dir(), self.root.path().join("unplugged")).unwrap();
+    }
+
+    fn plug_back(&self) {
+        let _ = std::fs::remove_dir(self.dir());
+        std::fs::rename(self.root.path().join("unplugged"), self.dir()).unwrap();
+    }
+
+    async fn assert_stopped(&self, id: &str) {
+        let info = self.info(id).await;
+        assert!(matches!(info.status, DriveInfoStatus::MountFailed), "{:?}", info.status);
+        assert!(info.mount_error.unwrap().contains("Drive"));
+        assert_eq!(self.cloud.names(), vec!["a.txt", "b.txt", "docs/c.txt"]);
+        assert_eq!(self.cloud.writes(), Vec::<String>::new());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_folder_missing_at_launch_is_not_recreated_and_nothing_is_deleted_in_the_cloud() {
+    let (mut app, id) = synced().await;
+    app.manager.shutdown().await;
+    app.unplug();
+    // Left from the last session: replayed at launch, it would create the
+    // folder again.
+    let left = crate::inventory::NewTaskRecord::new(
+        uuid::Uuid::new_v4().to_string(),
+        id.clone(),
+        "download".to_string(),
+        app.dir().join("a.txt").to_string_lossy().to_string(),
+    );
+    app.manager.inventory.insert_task_if_not_exist(&left).unwrap();
+
+    app.relaunch().await;
+    app.manager.start_sync(&id).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    assert!(!app.dir().exists(), "the folder was created again on the wrong disk");
+    app.assert_stopped(&id).await;
+    app.manager.resume_drive(&id).await.expect_err("still unplugged");
+
+    app.plug_back();
+    app.manager.resume_drive(&id).await.expect("retry with the disk back");
+    app.sync(&id).await;
+    assert!(app.info(&id).await.mount_error.is_none());
+    assert_eq!(app.cloud.writes(), Vec::<String>::new());
+    assert_eq!(app.read("a.txt"), b"a.txt");
+}
+
+/// A disk mounted through `/etc/fstab`: without it, its mountpoint is an
+/// empty folder, not a missing one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_mountpoint_is_not_taken_for_an_emptied_folder() {
+    let (mut app, id) = synced().await;
+    app.manager.shutdown().await;
+    app.unplug();
+    std::fs::create_dir(app.dir()).unwrap();
+
+    app.relaunch().await;
+    app.manager.start_sync(&id).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    app.assert_stopped(&id).await;
+    assert_eq!(std::fs::read_dir(app.dir()).unwrap().count(), 0, "written to the wrong disk");
+}
+
+/// The disk goes away while the app runs, and comes back: the drive stops,
+/// then starts again by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_unplugged_while_running_stops_the_drive_until_it_is_back() {
+    let (app, id) = synced().await;
+    app.unplug();
+    std::fs::create_dir(app.dir()).unwrap();
+    app.manager.start_sync(&id).await.unwrap();
+    let mount = app.manager.get_drive(&id).await.unwrap();
+    until("the drive to stop", || mount.mount_problem().is_some()).await;
+    app.assert_stopped(&id).await;
+
+    app.plug_back();
+    app.cloud.put("later.txt", b"added meanwhile");
+    // What the periodic sync sends.
+    app.manager.start_sync(&id).await.unwrap();
+
+    let later = app.dir().join("later.txt");
+    until("the drive to sync again", || later.exists()).await;
+    assert!(app.info(&id).await.mount_error.is_none());
+    assert_eq!(app.cloud.writes(), Vec::<String>::new());
+}
+
+/// The user emptied the folder while the app was closed: it is the same
+/// folder, so what was deleted here is deleted in the cloud, as documented.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_emptied_while_the_app_was_closed_is_emptied_in_the_cloud() {
+    let (mut app, id) = synced().await;
+    app.manager.shutdown().await;
+    for entry in ["a.txt", "b.txt"] {
+        std::fs::remove_file(app.dir().join(entry)).unwrap();
+    }
+    std::fs::remove_dir_all(app.dir().join("docs")).unwrap();
+
+    app.relaunch().await;
+    app.sync(&id).await;
+
+    assert_eq!(app.cloud.names(), Vec::<String>::new());
+    assert!(app.info(&id).await.mount_error.is_none());
+}
+
+/// The first launch of a version that records the folder, on a drive saved
+/// without it: business as usual.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_saved_before_the_folder_was_recorded_starts_normally() {
+    let (mut app, id) = synced().await;
+    app.manager.shutdown().await;
+    let mut config = app.manager.get_drive(&id).await.unwrap().get_config().await;
+    config.sync_root_id = None;
+    app.save_drives(&[config]);
+
+    app.relaunch().await;
+
+    assert!(app.info(&id).await.mount_error.is_none());
+    let file = app.drives_file();
+    until("the folder to be recorded", || std::fs::read_to_string(&file).unwrap().contains("sync_root_id")).await;
+}
