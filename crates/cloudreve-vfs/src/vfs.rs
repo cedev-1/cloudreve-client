@@ -2418,25 +2418,32 @@ impl Vfs {
         // it would keep overlaying its bytes on the renamed file, then
         // upload them next to it. Its queued upload closes its cycle with
         // `UploadCancelled`. A running one was stopped above.
-        {
+        let moved = {
             let mut drafts = self.drafts.lock().await;
-            if drafts.state(&new_path).is_some() {
-                if self.write_queue.cancel(&new_path) {
-                    let _ = self.events.send(VfsEvent::UploadCancelled { remote_path: new_path.clone() });
-                }
-                if drafts.state(&old_path).is_none() {
-                    drafts.remove(&new_path)?;
-                }
+            let replaced = drafts.state(&new_path).is_some();
+            if replaced && self.write_queue.cancel(&new_path) {
+                let _ = self.events.send(VfsEvent::UploadCancelled { remote_path: new_path.clone() });
             }
-        }
-
-        let had_draft = {
-            let mut drafts = self.drafts.lock().await;
             if drafts.state(&old_path).is_some() {
-                drafts.rename(&old_path, &new_path, adopted_etag.as_deref())?;
-                true
+                drafts.rename(&old_path, &new_path, adopted_etag.as_deref()).map(|()| true)
+            } else if replaced {
+                drafts.remove(&new_path).map(|()| false)
             } else {
-                false
+                Ok(false)
+            }
+        };
+        let had_draft = match moved {
+            Ok(had_draft) => had_draft,
+            Err(err) => {
+                // Both drafts are still under their own names (see
+                // `DraftStore::rename`): the destination's goes up after all.
+                self.write_queue.requeue_if_stranded(&new_path).await;
+                if existed_remotely {
+                    // The server moved the file already: look again.
+                    self.tree.invalidate_path(&old_path).await;
+                    self.tree.invalidate_path(&new_path).await;
+                }
+                return Err(err);
             }
         };
         if had_draft {

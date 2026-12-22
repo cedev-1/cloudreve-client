@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cloudreve_vfs::vfs::{CreatePauseHook, Vfs, VfsEvent, DEFAULT_CACHE_MAX_BYTES};
-use cloudreve_vfs::writeback::DraftState;
+use cloudreve_vfs::writeback::{fsync_syncer, DraftState, Durable, Syncer};
 use common::{remote_file, uri_of, VfsTestEnv};
 use tokio::sync::mpsc::UnboundedReceiver;
 use wiremock::matchers::{method, path};
@@ -337,6 +337,35 @@ async fn saving_over_unsent_edits_still_notices_a_remote_change() {
     };
     assert_eq!(env.uploaded_content(&common::name_of(&conflict)).as_deref(), Some(&b"second save"[..]));
     assert_eq!(env.remote_entry(&uri_of("doc.txt")).unwrap().1, "e2");
+}
+
+/// Saving over a document fails on this side (disk full): both the document's
+/// unsent edits and the new version stay, and still go up.
+#[tokio::test]
+async fn a_save_that_fails_on_a_full_disk_leaves_both_files_to_upload() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.add_remote_file("doc.txt", b"abcde".to_vec(), "e1").await;
+    let (vfs, _rx) = open_vfs(&env);
+    vfs.set_debounce_for_tests(Duration::from_millis(500));
+    let root = vfs.tree().root();
+    save_over(&vfs, "doc.txt", b"unsent edits").await;
+    save_new(&vfs, "doc.txt.tmp", b"new version").await;
+
+    let full: Syncer = Arc::new(|_: &Durable| -> std::io::Result<()> {
+        Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+    });
+    vfs.set_draft_syncer_for_tests(full).await;
+    vfs.rename(root, "doc.txt.tmp", root, "doc.txt").await.expect_err("the disk is full");
+    vfs.set_draft_syncer_for_tests(fsync_syncer()).await;
+
+    assert_eq!(content_of(&vfs, "doc.txt").await, b"unsent edits");
+    assert_eq!(content_of(&vfs, "doc.txt.tmp").await, b"new version");
+    tokio::time::timeout(Duration::from_secs(10), vfs.wait_for_writeback_idle()).await.expect("never idle");
+    assert_eq!(env.uploaded_content("doc.txt").as_deref(), Some(&b"unsent edits"[..]));
+    assert_eq!(env.uploaded_content("doc.txt.tmp").as_deref(), Some(&b"new version"[..]));
+    assert_eq!(vfs.unsynced_file_count().await, 0);
 }
 
 /// Leaves an edit of `name` (known to the server as `e1`) still open when
