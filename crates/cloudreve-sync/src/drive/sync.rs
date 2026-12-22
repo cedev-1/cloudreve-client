@@ -194,6 +194,10 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
         tracing::info!(target: "drive::sync", id = %mount.id, "Sync skipped: drive is paused");
         return Ok(());
     }
+    if mount.mount_problem().is_some() {
+        tracing::info!(target: "drive::sync", id = %mount.id, "Sync skipped: the sync folder is not usable");
+        return Ok(());
+    }
     tracing::info!(target: "drive::sync", id = %mount.id, remote = remote_path, "Starting 3-way full sync");
 
     let remote_base = CrUri::new(remote_path)?;

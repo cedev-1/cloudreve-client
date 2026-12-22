@@ -24,6 +24,10 @@ use tokio::sync::{Mutex, RwLock, mpsc};
 
 pub struct DriveManager {
     pub(super) drives: Arc<RwLock<HashMap<String, Arc<Mount>>>>,
+    /// The entries of `drives.json` as `load()` read them. `persist()`
+    /// writes back the ones with no running drive (still being loaded, or
+    /// not understood by this version): only `remove_drive` drops one.
+    saved_drives: std::sync::Mutex<Vec<serde_json::Value>>,
     config_dir: PathBuf,
     pub(super) inventory: Arc<InventoryDb>,
     pub(super) command_tx: mpsc::UnboundedSender<ManagerCommand>,
@@ -75,6 +79,7 @@ impl DriveManager {
         Ok(Self {
             config_dir,
             drives,
+            saved_drives: Default::default(),
             inventory: Arc::new(InventoryDb::new().context("Failed to create inventory database")?),
             command_tx,
             command_rx: Arc::new(Mutex::new(Some(command_rx))),
@@ -117,12 +122,23 @@ impl DriveManager {
         let content =
             fs::read_to_string(&config_file).context("Failed to read drive config file")?;
 
-        let state: DriveState =
+        let state: SavedDrives =
             serde_json::from_str(&content).context("Failed to parse drive config")?;
+        *self.saved_drives.lock().unwrap() = state.drives.clone();
+
+        let mut configs: Vec<DriveConfig> = Vec::with_capacity(state.drives.len());
+        for entry in state.drives {
+            match serde_json::from_value(entry) {
+                Ok(config) => configs.push(config),
+                // One entry this version cannot read (a newer one wrote it):
+                // the others still load, and it stays in the file.
+                Err(e) => tracing::error!(target: "drive", error = %e, "Ignoring a saved drive this version cannot read"),
+            }
+        }
 
         // Add drives to manager
         let mut count = 0;
-        for config in state.drives.iter() {
+        for config in configs.iter() {
             match self.add_drive_inner(config.clone(), true).await {
                 Ok(_) => {
                     count += 1;
@@ -141,22 +157,21 @@ impl DriveManager {
             self.event_broadcaster.no_drive();
         }
 
-        // `start()` may have added a drive to the sidebar: remember it, or
-        // an entry the user later removes comes back at the next launch.
-        // Only when every drive loaded — `persist` writes the drives in the
-        // map, and would drop the one that failed from `drives.json`.
-        if count == state.drives.len() {
-            let mut sidebar_changed = false;
-            for config in state.drives.iter() {
-                if let Some(mount) = self.get_drive(&config.id).await {
-                    sidebar_changed |= mount.get_config().await.sidebar != config.sidebar;
-                }
+        // Starting a drive changes its config: added to the sidebar (or an
+        // entry the user later removes comes back at the next launch), and
+        // above all tokens refreshed before the drive was in the map, which
+        // the refresh's own `persist` could not see.
+        let mut changed = false;
+        for config in configs.iter() {
+            if let Some(mount) = self.get_drive(&config.id).await {
+                let running = serde_json::to_value(mount.get_config().await)?;
+                changed |= running != serde_json::to_value(config)?;
             }
-            if sidebar_changed
-                && let Err(e) = self.persist().await
-            {
-                tracing::warn!(target: "drive", error = ?e, "Failed to persist the sidebar state");
-            }
+        }
+        if changed
+            && let Err(e) = self.persist().await
+        {
+            tracing::warn!(target: "drive", error = ?e, "Failed to persist the drives after starting them");
         }
 
         tracing::info!(target: "drive", count = count, "Loaded drive(s) from config");
@@ -188,8 +203,20 @@ impl DriveManager {
             new_state.drives.push(config);
         }
 
-        let content =
-            serde_json::to_string_pretty(&new_state).context("Failed to serialize drive state")?;
+        let mut entries = Vec::with_capacity(new_state.drives.len());
+        for config in &new_state.drives {
+            entries.push(serde_json::to_value(config).context("Failed to serialize a drive")?);
+        }
+        entries.extend(
+            self.saved_drives
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|entry| !write_guard.contains_key(entry_id(entry)))
+                .cloned(),
+        );
+        let content = serde_json::to_string_pretty(&SavedDrives { drives: entries })
+            .context("Failed to serialize drive state")?;
         // drives.json contains OAuth access/refresh tokens: persist it owner-only.
         crate::utils::secure_fs::write_private(&config_file, content)
             .context("Failed to write drive config file")?;
@@ -288,8 +315,8 @@ impl DriveManager {
     }
 
     /// `keep_on_mount_failure`: `load()` (an existing drive at launch) keeps
-    /// an on-demand drive whose mount failed, flagged with the reason (see
-    /// `Mount::mount_problem`), instead of dropping it.
+    /// a drive whose folder could not be mounted or opened, flagged with the
+    /// reason (see `Mount::mount_problem`), instead of dropping it.
     async fn add_drive_inner(&self, mut config: DriveConfig, keep_on_mount_failure: bool) -> Result<String> {
         // Fetch favicon if icon_path is not set or doesn't exist
         if config.icon_path.is_none()
@@ -351,11 +378,11 @@ impl DriveManager {
         }
         if let Err(e) = mount.start().await {
             tracing::error!(target: "drive", drive_id = %config.id, error = ?e, "Failed to start drive");
-            if mode != DriveMode::OnDemand {
-                return Err(e).context("Failed to start drive");
+            let message = folder_problem_message(mode, &e, &config.sync_path);
+            if !keep_on_mount_failure && mode == DriveMode::FullMirror {
+                mount.shutdown().await;
+                return Err(anyhow::anyhow!(message));
             }
-            let problem = vfs_mode::classify_mount_error(&e);
-            let message = vfs_mode::mount_problem_message(problem, &config.sync_path);
             if !keep_on_mount_failure {
                 // A brand-new drive: nothing to keep, no draft can exist yet.
                 // Tear down the facade `start` built and its cache folder.
@@ -378,6 +405,16 @@ impl DriveManager {
 
         let mount_arc = Arc::new(mount);
         mount_arc.spawn_command_processor(mount_arc.clone()).await;
+        // A mirror whose folder is not there does nothing until "Retry"
+        // (`resume_drive`, which starts all of the below): an event of the
+        // server's would only download into a folder that is not the user's.
+        let down = mode == DriveMode::FullMirror && mount_arc.mount_problem().is_some();
+        if down {
+            let id = mount_arc.id.clone();
+            self.drives.write().await.insert(id.clone(), mount_arc);
+            self.heartbeat_manager.start().await;
+            return Ok(id);
+        }
         mount_arc
             .spawn_remote_event_processor(mount_arc.clone())
             .await;
@@ -461,6 +498,7 @@ impl DriveManager {
     /// Note: The caller is responsible for calling `persist()` after this to save the config.
     pub async fn remove_drive(&self, id: &str) -> Result<Option<DriveConfig>> {
         let mut write_guard = self.drives.write().await;
+        self.saved_drives.lock().unwrap().retain(|entry| entry_id(entry) != id);
 
         // Remove the mount from the map
         let mount = match write_guard.remove(id) {
@@ -751,9 +789,16 @@ impl DriveManager {
         let mode = mount.get_config().await.mode;
         match mode {
             DriveMode::FullMirror => {
+                // Also "Retry" for a drive whose folder could not be opened:
+                // the outcome is recorded for the UI either way.
+                if let Err(e) = mount.start_mirror().await {
+                    tracing::error!(target: "drive::manager", drive_id = %id, error = ?e, "Failed to open the drive's folder");
+                    let message = folder_problem_message(mode, &e, mount.get_sync_path().await.as_path());
+                    mount.set_mount_problem(Some(message.clone()));
+                    return Err(anyhow::anyhow!(message));
+                }
+                mount.set_mount_problem(None);
                 // Restart background workers
-                let sync_path = mount.get_sync_path().await;
-                mount.start_fs_watcher_public(&sync_path).await?;
                 mount.spawn_remote_event_processor(mount.clone()).await;
                 mount.spawn_periodic_sync().await;
                 mount.spawn_props_refresh_task().await;
@@ -863,12 +908,12 @@ impl DriveManager {
                 // draft's creation.
                 let in_flight = mount.vfs_pending_uploads.load(std::sync::atomic::Ordering::Relaxed);
                 pending_uploads.insert(config.id.clone(), mount.unsynced_file_count().await.max(in_flight));
-                if let Some(message) = mount.mount_problem() {
-                    mount_errors.insert(config.id.clone(), message);
-                }
                 if let Some(message) = mount.upload_problem() {
                     upload_problems.insert(config.id.clone(), message);
                 }
+            }
+            if let Some(message) = mount.mount_problem() {
+                mount_errors.insert(config.id.clone(), message);
             }
             if mount.is_paused() {
                 paused_drives.push(mount.id.clone());
@@ -1122,6 +1167,19 @@ impl DriveManager {
     }
 }
 
+/// The id of a saved drive entry, `""` when it has none.
+fn entry_id(entry: &serde_json::Value) -> &str {
+    entry.get("id").and_then(|id| id.as_str()).unwrap_or("")
+}
+
+/// Why a drive's folder could not be mounted or opened, for the user.
+fn folder_problem_message(mode: DriveMode, err: &anyhow::Error, folder: &std::path::Path) -> String {
+    match mode {
+        DriveMode::OnDemand => vfs_mode::mount_problem_message(vfs_mode::classify_mount_error(err), folder),
+        DriveMode::FullMirror => crate::drive::mounts::sync_folder_problem_message(err, folder),
+    }
+}
+
 /// `path` resolved the way the filesystem sees it — symlinks, `.` and `..`
 /// gone — so two spellings of one folder compare equal. A folder that does
 /// not exist yet (the add-drive window can name one) is resolved through
@@ -1347,6 +1405,7 @@ mod tests {
 
         let manager = DriveManager {
             drives,
+            saved_drives: Default::default(),
             config_dir: tmp.path().join("config"),
             inventory,
             command_tx,
@@ -1667,6 +1726,7 @@ mod tests {
         std::fs::create_dir_all(&config_dir).unwrap();
         let manager = DriveManager {
             drives,
+            saved_drives: Default::default(),
             config_dir,
             inventory,
             command_tx,

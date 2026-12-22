@@ -29,6 +29,7 @@ async fn launch(root: &Path) -> Arc<DriveManager> {
     let manager = Arc::new(DriveManager {
         heartbeat_manager: HeartbeatManager::new(drives.clone(), broadcaster.clone()),
         drives,
+        saved_drives: Default::default(),
         config_dir,
         inventory: Arc::new(InventoryDb::with_path(root.join("meta.db")).unwrap()),
         command_tx,
@@ -278,4 +279,150 @@ async fn an_interrupted_keep_local_is_sent_at_the_next_sync() {
     app.sync(&id).await;
 
     assert_eq!(app.cloud.content("cv.docx").unwrap(), b"the local version");
+}
+
+// --------------------------------------------------- drives.json
+
+impl App {
+    fn drives_file(&self) -> PathBuf {
+        self.root.path().join("config/drives.json")
+    }
+
+    /// Writes `drives.json` as an earlier session left it.
+    fn save_drives(&self, drives: &[DriveConfig]) {
+        let state = DriveState { drives: drives.to_vec() };
+        std::fs::write(self.drives_file(), serde_json::to_string(&state).unwrap()).unwrap();
+    }
+
+    /// The ids in `drives.json`, sorted.
+    fn saved_ids(&self) -> Vec<String> {
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(self.drives_file()).unwrap()).unwrap();
+        let mut ids: Vec<String> =
+            saved["drives"].as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap().to_string()).collect();
+        ids.sort();
+        ids
+    }
+
+    async fn info(&self, id: &str) -> DriveInfo {
+        self.manager.get_drives_info().await.unwrap().into_iter().find(|d| d.id == id).expect("the drive is listed")
+    }
+}
+
+fn sorted(ids: &[&DriveConfig]) -> Vec<String> {
+    let mut ids: Vec<String> = ids.iter().map(|c| c.id.clone()).collect();
+    ids.sort();
+    ids
+}
+
+/// A drive's tokens are refreshed while the ones after it in the file are
+/// still being started: saving them must not drop those from the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_refresh_during_launch_keeps_the_drives_not_started_yet() {
+    let app = App::new().await;
+    // The second drive's server takes its time to answer (its icon is
+    // fetched on the way): the launch stands still between the two.
+    let slow = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::any())
+        .respond_with(wiremock::ResponseTemplate::new(404).set_delay(Duration::from_secs(3)))
+        .mount(&slow)
+        .await;
+    let first = app.mirror();
+    let second = drive("Slow", &slow.uri(), app.root.path().join("Slow"), DriveMode::FullMirror);
+    app.save_drives(&[first.clone(), second.clone()]);
+
+    let manager = app.manager.clone();
+    let loading = tokio::spawn(async move { manager.load().await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while app.manager.get_drive(&first.id).await.is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "the first drive never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mount = app.manager.get_drive(&first.id).await.unwrap();
+    mount
+        .command_tx
+        .send(MountCommand::RefreshCredentials {
+            credentials: cloudreve_api::models::user::Token {
+                access_token: "fresh-access".into(),
+                refresh_token: "fresh-refresh".into(),
+                access_expires: "2099-01-01T00:00:00Z".into(),
+                refresh_expires: "2099-01-01T00:00:00Z".into(),
+            },
+        })
+        .unwrap();
+    let file = app.drives_file();
+    until("the refreshed tokens to be saved", || std::fs::read_to_string(&file).unwrap().contains("fresh-refresh")).await;
+
+    assert!(app.manager.get_drive(&second.id).await.is_none(), "too late: the second drive is already up");
+    assert_eq!(app.saved_ids(), sorted(&[&first, &second]));
+    loading.await.unwrap().unwrap();
+    assert_eq!(app.saved_ids(), sorted(&[&first, &second]));
+}
+
+/// A mirror drive whose folder cannot be opened at launch (here its parent
+/// is not a folder; in real life a disk the user cannot write to) stays
+/// listed and saved, with the reason; "Retry" starts it once fixed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mirror_drive_that_fails_to_start_is_kept_and_can_be_retried() {
+    let mut app = App::new().await;
+    app.cloud.put("hello.txt", b"hello");
+    let blocker = app.root.path().join("Disk");
+    std::fs::write(&blocker, b"not a folder").unwrap();
+    let mut config = app.mirror();
+    config.sync_path = blocker.join("Drive");
+    app.save_drives(&[config.clone()]);
+
+    app.manager.load().await.expect("one failing drive must not fail the launch");
+
+    let info = app.info(&config.id).await;
+    assert!(matches!(info.status, DriveInfoStatus::MountFailed), "{:?}", info.status);
+    assert!(info.mount_error.clone().unwrap().contains("Disk/Drive"), "{:?}", info.mount_error);
+    let summary = app.manager.get_status_summary(None).await.unwrap();
+    assert_eq!(summary.mount_errors.get(&config.id), info.mount_error.as_ref(), "the popup shows it too");
+
+    app.manager.persist().await.unwrap();
+    assert_eq!(app.saved_ids(), vec![config.id.clone()], "erased from drives.json");
+    app.manager.resume_drive(&config.id).await.expect_err("still broken");
+    assert!(app.info(&config.id).await.mount_error.is_some());
+
+    // Still there at the next launch, and Retry works once it is fixed.
+    app.relaunch().await;
+    std::fs::remove_file(&blocker).unwrap();
+    std::fs::create_dir(&blocker).unwrap();
+    app.manager.resume_drive(&config.id).await.expect("retry");
+    assert!(app.info(&config.id).await.mount_error.is_none());
+    let file = config.sync_path.join("hello.txt");
+    until("the drive to sync", || file.exists()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_drive_takes_it_out_of_the_file() {
+    let app = App::new().await;
+    let keep = app.mirror();
+    let gone = drive("Other", &app.cloud.uri(), app.root.path().join("Other"), DriveMode::FullMirror);
+    app.save_drives(&[keep.clone(), gone.clone()]);
+    app.manager.load().await.unwrap();
+
+    app.manager.remove_drive(&gone.id).await.unwrap().expect("was there");
+    app.manager.persist().await.unwrap();
+
+    assert_eq!(app.saved_ids(), vec![keep.id]);
+}
+
+/// A drive written by a newer version, with something this one does not
+/// know: the others still work, and it is not lost for that newer version.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_drive_this_version_cannot_read_neither_blocks_the_others_nor_is_lost() {
+    let app = App::new().await;
+    let good = app.mirror();
+    let mut odd = serde_json::to_value(drive("Odd", "http://127.0.0.1:9", app.root.path().join("Odd"), DriveMode::FullMirror)).unwrap();
+    odd["mode"] = "some_future_mode".into();
+    let file = serde_json::json!({ "drives": [odd, good] });
+    std::fs::write(app.drives_file(), file.to_string()).unwrap();
+
+    app.manager.load().await.expect("launch");
+    app.manager.persist().await.unwrap();
+
+    assert!(app.manager.get_drive(&good.id).await.is_some());
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(app.drives_file()).unwrap()).unwrap();
+    assert!(saved["drives"].as_array().unwrap().contains(&odd), "{saved}");
 }

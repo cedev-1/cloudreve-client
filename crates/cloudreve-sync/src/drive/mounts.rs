@@ -235,11 +235,12 @@ pub struct Mount {
     /// Test-only: see `vfs_mode::MountTestHook`'s doc. `None` on every
     /// production path.
     vfs_mount_test_hook: Mutex<Option<Arc<MountTestHook>>>,
-    /// On-demand mode only: why the drive is not mounted right now, in
-    /// plain language for the user (see `vfs_mode::mount_problem_message`),
-    /// or `None` when it is mounted (or paused on purpose). Set when
-    /// mounting fails at launch or on "Retry"; the drive stays listed and
-    /// saved instead of vanishing — see `DriveManager::add_drive_inner`.
+    /// Why the drive's folder is not usable right now, in plain language for
+    /// the user (see `vfs_mode::mount_problem_message` for an on-demand
+    /// drive, `sync_folder_problem_message` for a mirror), or `None` when it
+    /// is (or the drive is paused on purpose). Set when starting fails at
+    /// launch or on "Retry"; the drive stays listed and saved instead of
+    /// vanishing — see `DriveManager::add_drive_inner`.
     mount_problem: Arc<std::sync::Mutex<Option<String>>>,
     /// On-demand only: the server behind the current mount died on its own
     /// (`MountedVfs::server_stopped`). "Retry" must then drop that dead
@@ -394,16 +395,7 @@ impl Mount {
 
         match mode {
             DriveMode::FullMirror => {
-                // Ensure the local sync directory exists
-                if !sync_path.exists() {
-                    crate::utils::secure_fs::create_private_dir_all(&sync_path).with_context(|| {
-                        format!("Failed to create sync directory: {}", sync_path.display())
-                    })?;
-                    tracing::info!(target: "drive::mounts", path = %sync_path.display(), "Created sync directory");
-                }
-
-                // Start filesystem watcher
-                self.start_fs_watcher(&sync_path).await?;
+                self.start_mirror().await?;
             }
             DriveMode::OnDemand => {
                 self.start_on_demand(&sync_path).await?;
@@ -416,6 +408,28 @@ impl Mount {
 
         tracing::info!(target: "drive::mounts", id = %self.id, path = %sync_path.display(), "Mount started");
         Ok(())
+    }
+
+    /// The `FullMirror` half of `start()`, also a resume and a "Retry":
+    /// makes sure the sync folder is there, then watches it.
+    pub async fn start_mirror(&self) -> Result<()> {
+        let sync_path = self.get_sync_path().await;
+        // Ensure the local sync directory exists
+        if !sync_path.exists() {
+            crate::utils::secure_fs::create_private_dir_all(&sync_path).with_context(|| {
+                format!("Failed to create sync directory: {}", sync_path.display())
+            })?;
+            tracing::info!(target: "drive::mounts", path = %sync_path.display(), "Created sync directory");
+        }
+
+        // Start filesystem watcher
+        self.start_fs_watcher(&sync_path).await
+    }
+
+    /// Whether this mirror drive's folder could not be opened (see
+    /// `mount_problem`): nothing may be read from or written to it then.
+    async fn mirror_is_down(&self) -> bool {
+        self.mount_problem().is_some() && self.config.read().await.mode == DriveMode::FullMirror
     }
 
     /// Installs the backend "show in sidebar" edits go through. Called by
@@ -672,10 +686,6 @@ impl Mount {
         *self.vfs_mount_test_hook.lock().await = Some(hook);
     }
 
-    /// Public wrapper for restarting the FS watcher (used by resume).
-    pub async fn start_fs_watcher_public(&self, sync_path: &PathBuf) -> Result<()> {
-        self.start_fs_watcher(sync_path).await
-    }
 
     async fn start_fs_watcher(&self, sync_path: &PathBuf) -> Result<()> {
         let command_tx = self.command_tx.clone();
@@ -868,6 +878,10 @@ impl Mount {
             tracing::info!(target: "drive::mounts", id = %self.id, "Incremental sync skipped: drive is paused");
             return Ok(());
         }
+        if self.mirror_is_down().await {
+            tracing::info!(target: "drive::mounts", id = %self.id, "Incremental sync skipped: the sync folder is not usable");
+            return Ok(());
+        }
 
         tracing::debug!(target: "drive::mounts", id = %self.id, mode = ?mode, paths = local_paths.len(), "Incremental sync triggered");
 
@@ -1007,7 +1021,7 @@ impl Mount {
     /// 1). There is no local mirror for a stale on-demand task to apply
     /// to, same reasoning as the launch-time guard.
     pub async fn re_enqueue_offline_tasks(&self) -> Result<usize> {
-        if self.config.read().await.mode == DriveMode::OnDemand {
+        if self.config.read().await.mode == DriveMode::OnDemand || self.mirror_is_down().await {
             return Ok(0);
         }
         let matcher = self.ignore_matcher.read().await.clone();
@@ -1482,6 +1496,20 @@ impl Mount {
     }
 }
 
+
+/// What the user is told when a mirror drive's folder cannot be opened.
+pub(crate) fn sync_folder_problem_message(err: &anyhow::Error, folder: &Path) -> String {
+    let folder = folder.display().to_string();
+    let denied = err
+        .chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+    if denied {
+        t!("mountErrorPermission", folder = folder).into_owned()
+    } else {
+        t!("mountErrorOther", folder = folder).into_owned()
+    }
+}
 
 /// What the user is told when the server behind an on-demand mount died.
 fn server_stopped_message(mountpoint: &Path) -> String {
