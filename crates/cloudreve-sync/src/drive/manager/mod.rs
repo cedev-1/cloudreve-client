@@ -1100,6 +1100,13 @@ impl DriveManager {
         if !matches!(meta.conflict_state, Some(ConflictState::Pending)) {
             anyhow::bail!("File has no pending conflict: {}", local_path);
         }
+        // Without its folder (an unplugged disk), the drive may still be listed,
+        // stopped or paused: a version fetched now would land in the bare
+        // mountpoint, and make it pass for the synced folder at the next sync.
+        if let Err(e) = mount.check_sync_root().await {
+            let folder = mount.get_sync_path().await;
+            anyhow::bail!("{}", crate::drive::mounts::sync_folder_problem_message(&e, &folder));
+        }
 
         // A transfer still queued from before the choice would stand in for
         // the one that carries it (one active task per path and kind).

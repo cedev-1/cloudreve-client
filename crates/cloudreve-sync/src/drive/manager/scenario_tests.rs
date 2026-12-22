@@ -597,6 +597,53 @@ async fn a_drive_saved_before_the_folder_was_recorded_starts_normally() {
     until("the folder to be recorded", || std::fs::read_to_string(&file).unwrap().contains("sync_root_id")).await;
 }
 
+/// A conflict is still listed while the disk is away (the drive stopped, or
+/// left paused). Settling it then would put a file in the bare mountpoint,
+/// which would pass for the synced folder: everything else in it would look
+/// deleted, and go from the cloud.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conflict_settled_without_the_disk_touches_nothing() {
+    for paused in [false, true] {
+        for choice in [ConflictResolution::KeepRemote, ConflictResolution::KeepBoth, ConflictResolution::KeepLocal] {
+            let what = format!("{choice:?}, paused: {paused}");
+            let (mut app, id, path) = conflicted().await;
+            app.cloud.put("a.txt", b"one");
+            app.cloud.put("b.txt", b"two");
+            app.sync(&id).await;
+            if paused {
+                app.manager.pause_drive(&id).await.unwrap();
+            }
+            app.manager.shutdown().await;
+            app.unplug();
+            std::fs::create_dir(app.dir()).unwrap();
+
+            app.relaunch().await;
+            let refused = app.manager.resolve_conflict(&id, path.to_str().unwrap(), choice).await;
+            // One queued by any other way does not get further either.
+            let mount = app.manager.get_drive(&id).await.unwrap();
+            let task = crate::tasks::TaskPayload::download(app.dir().join("a.txt")).with_force_override(true);
+            mount.task_queue.enqueue(task).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            app.manager.resume_drive(&id).await.expect_err(&what);
+            app.manager.start_sync(&id).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+
+            let message = refused.expect_err(&what).to_string();
+            assert!(message.contains("Drive"), "{what}: {message}");
+            assert_eq!(std::fs::read_dir(app.dir()).unwrap().count(), 0, "{what}: written to the wrong disk");
+            assert_eq!(app.cloud.writes(), Vec::<String>::new(), "{what}");
+            assert_eq!(app.cloud.names(), vec!["a.txt", "b.txt", "cv.docx"], "{what}");
+
+            app.plug_back();
+            app.manager.resume_drive(&id).await.expect(&what);
+            app.sync(&id).await;
+            assert_eq!(app.conflicts(&id).len(), 1, "{what}: still the user's to settle");
+            assert_eq!(app.read("cv.docx"), b"the local version", "{what}");
+            assert_eq!(app.cloud.writes(), Vec::<String>::new(), "{what}");
+        }
+    }
+}
+
 // ------------------------------------------------------- resume
 
 /// Resuming a drive whose folder cannot be opened fails, and says why;

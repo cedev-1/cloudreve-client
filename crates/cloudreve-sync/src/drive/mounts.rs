@@ -366,6 +366,7 @@ impl Mount {
             &ignore_matcher,
             resume_on_start,
             config.propagate_deletes,
+            config.sync_root_id,
         ).await;
         let id = config.id.clone();
 
