@@ -8,7 +8,7 @@
 //! manager's unit tests (`#[path]`).
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,8 +29,12 @@ pub struct CloudFile {
 struct State {
     /// By path relative to the drive ("a/b.txt").
     files: BTreeMap<String, CloudFile>,
-    /// session id → (path, content received so far, expected size)
-    sessions: HashMap<String, (String, Vec<u8>, usize)>,
+    /// Uploads under way: session id → (path, content received so far,
+    /// expected size). As on the real server, the file is listed from the
+    /// moment its upload is created, marked with the session, and its name
+    /// is taken until the upload ends or its session is deleted.
+    sessions: BTreeMap<String, (String, Vec<u8>, usize)>,
+    session_count: usize,
     versions: u64,
     /// Everything that changed the cloud, in order ("upload a.txt", ...).
     writes: Vec<String>,
@@ -40,6 +44,8 @@ struct State {
     links_expired: bool,
     download_delay: Duration,
     upload_delay: Duration,
+    uploads_stall: bool,
+    uploads_fail: bool,
 }
 
 impl State {
@@ -49,18 +55,44 @@ impl State {
         self.files.insert(rel.to_string(), CloudFile { content, etag, updated_at: "2026-01-02T00:00:00Z".into() });
     }
 
+    fn open_session(&mut self, rel: &str, size: usize) -> String {
+        let id = format!("s{}", self.session_count);
+        self.session_count += 1;
+        self.sessions.insert(id.clone(), (rel.to_string(), Vec::new(), size));
+        id
+    }
+
+    /// The upload under way for `rel`: its session id and expected size.
+    fn uploading(&self, rel: &str) -> Option<(&String, usize)> {
+        self.sessions.iter().find(|(_, (path, _, _))| path == rel).map(|(id, (_, _, size))| (id, *size))
+    }
+
+    /// Every path the server lists, sorted.
+    fn listed(&self) -> BTreeSet<&String> {
+        self.files.keys().chain(self.sessions.values().map(|(path, _, _)| path)).collect()
+    }
+
     fn is_folder(&self, rel: &str) -> bool {
-        rel.is_empty() || self.files.keys().any(|k| k.starts_with(&format!("{rel}/")))
+        rel.is_empty() || self.listed().iter().any(|k| k.starts_with(&format!("{rel}/")))
     }
 
     fn info(&self, rel: &str) -> Option<Value> {
         let name = rel.rsplit('/').next().unwrap();
         let path = if rel.is_empty() { BASE.to_string() } else { format!("{BASE}/{rel}") };
+        let upload = self.uploading(rel);
+        let metadata = upload.map(|(id, _)| json!({ "sys:upload_session_id": id }));
         if let Some(f) = self.files.get(rel) {
             return Some(json!({
                 "type": 0, "id": format!("id-{rel}"), "name": name, "path": path,
                 "created_at": "2026-01-01T00:00:00Z", "updated_at": f.updated_at,
-                "size": f.content.len(), "primary_entity": f.etag,
+                "size": f.content.len(), "primary_entity": f.etag, "metadata": metadata,
+            }));
+        }
+        if let Some((_, size)) = upload {
+            return Some(json!({
+                "type": 0, "id": format!("id-{rel}"), "name": name, "path": path,
+                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-02T00:00:00Z",
+                "size": size, "metadata": metadata,
             }));
         }
         self.is_folder(rel).then(|| {
@@ -74,8 +106,8 @@ impl State {
     fn list(&self, dir: &str) -> Vec<Value> {
         let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
         let mut names: Vec<String> = self
-            .files
-            .keys()
+            .listed()
+            .into_iter()
             .filter_map(|k| k.strip_prefix(&prefix))
             .map(|rest| format!("{prefix}{}", rest.split('/').next().unwrap()))
             .collect();
@@ -141,6 +173,34 @@ impl FakeCloud {
 
     pub fn names(&self) -> Vec<String> {
         self.state.lock().unwrap().files.keys().cloned().collect()
+    }
+
+    /// The paths whose upload is under way, or was cut short.
+    pub fn uploading(&self) -> Vec<String> {
+        self.state.lock().unwrap().sessions.values().map(|(path, _, _)| path.clone()).collect()
+    }
+
+    /// Another computer starts uploading a file.
+    pub fn start_upload(&self, rel: &str, size: usize) {
+        self.state.lock().unwrap().open_session(rel, size);
+    }
+
+    /// The server drops the uploads never finished, as it does once they
+    /// expire.
+    pub fn expire_uploads(&self) {
+        self.state.lock().unwrap().sessions.clear();
+    }
+
+    /// Uploads are created, but their content never gets through (or does
+    /// again).
+    pub fn stall_uploads(&self, stall: bool) {
+        self.state.lock().unwrap().uploads_stall = stall;
+    }
+
+    /// The connection is lost once an upload is created: neither its content
+    /// nor the request giving it up gets through (or they do again).
+    pub fn cut_uploads(&self, cut: bool) {
+        self.state.lock().unwrap().uploads_fail = cut;
     }
 
     /// What this client changed on the server, in order.
@@ -236,6 +296,13 @@ fn respond(state: &Mutex<State>, base: &str, req: &Request) -> ResponseTemplate 
         ("PUT", "/file/upload") => {
             let b = body();
             let target = rel(b["uri"].as_str().unwrap());
+            if st.uploading(&target).is_some() {
+                return if b["entity_type"].is_null() {
+                    refused(40004, "Object existed")
+                } else {
+                    refused(40073, "Lock conflict")
+                };
+            }
             if let Some(existing) = st.files.get(&target) {
                 if b["entity_type"].is_null() {
                     return refused(40004, "Object existed");
@@ -244,23 +311,38 @@ fn respond(state: &Mutex<State>, base: &str, req: &Request) -> ResponseTemplate 
                     return refused(40076, "Stale version");
                 }
             }
-            let id = format!("s{}", st.sessions.len());
             let size = b["size"].as_u64().unwrap() as usize;
-            st.sessions.insert(id.clone(), (target, Vec::new(), size));
+            let id = st.open_session(&target, size);
             ok(json!({ "session_id": id, "expires": 9_999_999_999i64, "chunk_size": 4_194_304, "callback_secret": "", "uri": b["uri"] }))
         }
         ("POST", r) if r.starts_with("/file/upload/") => {
             let id = r["/file/upload/".len()..].split('/').next().unwrap().to_string();
+            if st.uploads_fail {
+                return ResponseTemplate::new(502);
+            }
+            if st.uploads_stall {
+                return ResponseTemplate::new(502).set_delay(Duration::from_secs(120));
+            }
             let Some((target, content, size)) = st.sessions.get_mut(&id) else {
                 return refused(404, "No such session");
             };
             content.extend_from_slice(&req.body);
             if content.len() >= *size {
-                let (target, content) = (target.clone(), content.clone());
+                let (target, content) = (target.clone(), std::mem::take(content));
+                st.sessions.remove(&id);
                 st.put(&target, content);
                 st.writes.push(format!("upload {target}"));
             }
             ResponseTemplate::new(200).set_body_json(json!({ "code": 0, "msg": "" })).set_delay(st.upload_delay)
+        }
+        ("DELETE", "/file/upload") => {
+            if st.uploads_fail {
+                return ResponseTemplate::new(502);
+            }
+            match st.sessions.remove(body()["id"].as_str().unwrap()) {
+                Some(_) => ok(Value::Null),
+                None => refused(404, "No such session"),
+            }
         }
         ("PUT", "/file/content") => {
             let target = rel(&query("uri").unwrap());
@@ -277,7 +359,7 @@ fn respond(state: &Mutex<State>, base: &str, req: &Request) -> ResponseTemplate 
             let b = body();
             let target = rel(b["uri"].as_str().unwrap());
             if b["type"] == "file" {
-                if st.files.contains_key(&target) {
+                if st.files.contains_key(&target) || st.uploading(&target).is_some() {
                     return refused(40004, "Object existed");
                 }
                 st.put(&target, Vec::new());
@@ -290,6 +372,7 @@ fn respond(state: &Mutex<State>, base: &str, req: &Request) -> ResponseTemplate 
             for uri in body()["uris"].as_array().unwrap() {
                 let target = rel(uri.as_str().unwrap());
                 st.files.retain(|k, _| *k != target && !k.starts_with(&format!("{target}/")));
+                st.sessions.retain(|_, (k, _, _)| *k != target && !k.starts_with(&format!("{target}/")));
                 st.writes.push(format!("delete {target}"));
             }
             ok(Value::Null)

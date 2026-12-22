@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::inventory::schema::file_metadata::{self, dsl as file_metadata_dsl};
+use crate::inventory::schema::upload_sessions::dsl as upload_sessions_dsl;
 
 impl InventoryDb {
     pub fn batch_insert(&self, entries: &[MetadataEntry]) -> Result<()> {
@@ -36,6 +37,9 @@ impl InventoryDb {
         )
         .execute(&mut conn)
         .context("Failed to delete inventory rows for drive")?;
+        diesel::delete(upload_sessions_dsl::upload_sessions.filter(upload_sessions_dsl::drive_id.eq(drive)))
+            .execute(&mut conn)
+            .context("Failed to delete the upload sessions of a drive")?;
         Ok(())
     }
 

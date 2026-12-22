@@ -115,6 +115,20 @@ fn download_payload(local: PathBuf, remote: &FileResponse) -> TaskPayload {
     payload
 }
 
+/// `local`, which the server lists as being uploaded: queues it again when
+/// it is this computer's upload that was cut short (a pause, a lost
+/// connection). Nothing else would before the server drops the unfinished
+/// one, hours later. A no-op while that upload is still queued or running.
+async fn resume_cut_upload(mount: &Mount, local: PathBuf) -> Result<()> {
+    let ours = mount.inventory.has_upload_session(local.to_str().unwrap_or(""))?;
+    let Ok(meta) = std::fs::metadata(&local) else { return Ok(()) };
+    if !ours || !mount.is_file_size_allowed(meta.len()).await {
+        return Ok(());
+    }
+    mount.task_queue.enqueue(TaskPayload::upload(local)).await?;
+    Ok(())
+}
+
 /// Total size of the remote files that have no local copy yet — the bytes a
 /// sync would have to write to disk. Saturates rather than wrapping so an
 /// absurd remote size can never look small.
@@ -178,6 +192,10 @@ async fn warn_if_sync_will_not_fit(mount: &Mount, local_root: &PathBuf, needed: 
 ///   had files when the drive was added, or a drive re-added on its old
 ///   folder). See `tasks::untracked` for how the two are told apart.
 /// - `(true, true, true)` : already in sync, SSE handles live changes
+///
+/// A file the server lists as being uploaded has no content there yet: never
+/// downloaded nor compared, only sent again when it is this computer's own
+/// upload that was cut short.
 ///
 /// Paths a queued delete or move is about to act on are left alone.
 pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -> Result<()> {
@@ -473,6 +491,7 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
                     // The server has no content to compare with yet: this
                     // file's own upload most of the time.
                     if is_uploading(rf) {
+                        resume_cut_upload(mount, local_path).await?;
                         continue;
                     }
                     match untracked::same_at_a_glance(&local_path, rf) {
@@ -536,6 +555,14 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
                         && remote_etag != db_entry.etag;
                     let local_changed = db_entry.is_locally_modified(&local_path);
 
+                    // Taken for synced while its own upload was under way
+                    // (see `UploadTask::execute`). A new version cut short
+                    // still shows as a local change below.
+                    if is_uploading(rf) && !local_changed {
+                        resume_cut_upload(mount, local_path).await?;
+                        continue;
+                    }
+
                     // Both sides modified since last sync → conflict, let the user decide
                     if remote_changed && local_changed {
                         tracing::warn!(
@@ -558,14 +585,6 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
                     }
 
                     if remote_changed {
-                        if is_uploading(rf) {
-                            tracing::debug!(
-                                target: "drive::sync",
-                                path = %rel.display(),
-                                "Skipping download: remote file is still being uploaded"
-                            );
-                            continue;
-                        }
                         if !mount.is_file_size_allowed(rf.size as u64).await {
                             tracing::debug!(
                                 target: "drive::sync",

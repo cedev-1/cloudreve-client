@@ -1096,3 +1096,73 @@ async fn an_error_page_met_while_comparing_is_not_a_conflict() {
     let row = app.manager.inventory.query_by_path(path.to_str().unwrap()).unwrap().expect("tracked");
     assert_eq!(row.etag, app.cloud.etag("same.txt"));
 }
+
+// ------------------------------------------- an upload cut short
+
+fn has(app: &App, name: &str, content: &[u8]) -> bool {
+    app.cloud.content(name).as_deref() == Some(content)
+}
+
+/// The server lists a file from the moment its upload starts, and goes on
+/// for hours after it was cut. That is no reason to leave it unsent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_cut_by_a_pause_is_sent_when_the_drive_resumes() {
+    let (app, id) = synced().await;
+    app.cloud.stall_uploads(true);
+    app.write("new.txt", b"written here");
+    app.write("a.txt", b"edited here");
+    until("both uploads to start", || app.cloud.uploading().len() == 2).await;
+
+    app.manager.pause_drive(&id).await.unwrap();
+    app.cloud.stall_uploads(false);
+    assert_eq!(app.cloud.uploading().len(), 2, "precondition: listed as being uploaded");
+    app.manager.resume_drive(&id).await.unwrap();
+
+    until("both files to be sent", || has(&app, "new.txt", b"written here") && has(&app, "a.txt", b"edited here")).await;
+    app.sync(&id).await;
+    let mut writes = app.cloud.writes();
+    writes.sort();
+    assert_eq!(writes, vec!["upload a.txt", "upload new.txt"], "sent once");
+    assert_eq!(app.cloud.uploading(), Vec::<String>::new(), "left unfinished on the server");
+    assert!(app.conflicts(&id).is_empty());
+}
+
+/// The connection is lost mid-upload: giving the upload up on the server
+/// fails too, and so does the next attempt. Sent once it is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_cut_by_the_network_is_sent_once_it_is_back() {
+    let (app, id) = synced().await;
+    let mount = app.manager.get_drive(&id).await.unwrap();
+    *mount.fs_watcher_for_tests().lock().await = None;
+    app.cloud.cut_uploads(true);
+    app.write("new.txt", b"written here");
+    app.write("a.txt", b"edited here");
+    app.sync(&id).await;
+    app.sync(&id).await;
+    assert_eq!(app.cloud.uploading().len(), 2, "precondition: listed as being uploaded");
+    assert_eq!(app.cloud.writes(), Vec::<String>::new());
+
+    app.cloud.cut_uploads(false);
+    app.sync(&id).await;
+
+    assert!(has(&app, "new.txt", b"written here"), "{:?}", app.cloud.content("new.txt"));
+    assert!(has(&app, "a.txt", b"edited here"), "{:?}", app.cloud.content("a.txt"));
+    assert_eq!(app.cloud.uploading(), Vec::<String>::new());
+    assert!(app.conflicts(&id).is_empty());
+}
+
+/// Another computer's unfinished upload is not ours to take over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_another_computer_is_uploading_is_left_alone() {
+    let (app, id) = synced().await;
+    let mount = app.manager.get_drive(&id).await.unwrap();
+    *mount.fs_watcher_for_tests().lock().await = None;
+    app.cloud.start_upload("theirs.txt", 1000);
+    app.write("theirs.txt", b"a file of the same name");
+
+    app.sync(&id).await;
+
+    assert_eq!(app.cloud.uploading(), vec!["theirs.txt"]);
+    assert_eq!(app.cloud.writes(), Vec::<String>::new());
+    assert_eq!(app.read("theirs.txt"), b"a file of the same name");
+}

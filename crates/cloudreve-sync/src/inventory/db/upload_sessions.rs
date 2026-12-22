@@ -49,6 +49,20 @@ impl InventoryDb {
             .transpose()
     }
 
+    /// Whether an upload of this file was started and is not known to have
+    /// ended: under way, or cut short (a pause, a lost connection). Expired
+    /// or not: the server may have dropped it, the file is still not there.
+    pub fn has_upload_session(&self, path: &str) -> Result<bool> {
+        let mut conn = self.connection()?;
+        let found: Option<String> = upload_sessions_dsl::upload_sessions
+            .filter(upload_sessions_dsl::local_path.eq(path))
+            .select(upload_sessions_dsl::id)
+            .first(&mut conn)
+            .optional()
+            .context("Failed to look for an upload session")?;
+        Ok(found.is_some())
+    }
+
     /// Delete upload session
     pub fn delete_upload_session(&self, session_id: &str) -> Result<()> {
         let mut conn = self.connection()?;
