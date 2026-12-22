@@ -328,3 +328,64 @@ async fn an_edit_cut_by_a_power_loss_is_uploaded_next_to_the_cloud_version() {
     assert_eq!(env.uploaded_content(conflict_copy.rsplit('/').next().unwrap()).as_deref(), Some(&b"the go"[..]));
     assert_eq!(env.remote_entry(&uri_of("budget.txt")), Some((16, "e1".to_string())));
 }
+
+/// The delete fails: the file is still there, and so must be the edits not
+/// uploaded yet.
+#[tokio::test]
+async fn unsent_edits_survive_a_delete_the_server_refused() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.add_remote_file("doc.txt", b"abcde".to_vec(), "e1").await;
+    let (vfs, _rx) = open_vfs(&env);
+    vfs.set_debounce_for_tests(Duration::from_millis(300));
+    let root = vfs.tree().root();
+    save_over(&vfs, "doc.txt", b"unsent edits").await;
+    env.refuse_namespace_op("delete", 1);
+
+    vfs.unlink(root, "doc.txt").await.expect_err("the server refused");
+    assert_eq!(content_of(&vfs, "doc.txt").await, b"unsent edits");
+    tokio::time::timeout(Duration::from_secs(10), vfs.wait_for_writeback_idle()).await.expect("never idle");
+    assert_eq!(env.uploaded_content("doc.txt").as_deref(), Some(&b"unsent edits"[..]));
+}
+
+/// Same while the edits are being uploaded.
+#[tokio::test]
+async fn edits_being_uploaded_survive_a_delete_the_server_refused() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.add_remote_file("doc.txt", b"abcde".to_vec(), "e1").await;
+    env.slow_down_chunk_uploads(Duration::from_secs(3));
+    let (vfs, _rx) = open_vfs(&env);
+    let root = vfs.tree().root();
+    save_over(&vfs, "doc.txt", b"unsent edits").await;
+    while env.uploaded_content("doc.txt").is_none() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    env.slow_down_chunk_uploads(Duration::ZERO);
+    env.refuse_namespace_op("delete", 1);
+
+    vfs.unlink(root, "doc.txt").await.expect_err("the server refused");
+    tokio::time::timeout(Duration::from_secs(10), vfs.wait_for_writeback_idle()).await.expect("never idle");
+    assert_eq!(env.uploaded_content("doc.txt").as_deref(), Some(&b"unsent edits"[..]));
+    assert_eq!(content_of(&vfs, "doc.txt").await, b"unsent edits");
+}
+
+/// A new file is deleted here while its upload is refused because someone
+/// else created one with the same name: theirs is not ours to delete.
+#[tokio::test]
+async fn deleting_a_new_file_never_deletes_someone_elses_of_the_same_name() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.set_remote_files(vec![]).await;
+    let (vfs, _rx) = open_vfs(&env);
+    let root = vfs.tree().root();
+    vfs.set_debounce_for_tests(Duration::from_millis(300));
+    save_new(&vfs, "plan.txt", b"mine").await;
+    env.add_remote_file("plan.txt", b"theirs".to_vec(), "e-theirs").await;
+    vfs.unlink(root, "plan.txt").await.expect("unlink");
+    tokio::time::timeout(Duration::from_secs(10), vfs.wait_for_writeback_idle()).await.expect("never idle");
+    assert_eq!(env.remote_entry(&uri_of("plan.txt")), Some((6, "e-theirs".to_string())));
+}

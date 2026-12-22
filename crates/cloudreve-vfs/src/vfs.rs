@@ -1594,8 +1594,8 @@ impl Vfs {
     }
 
     /// Removes a file or folder. A drafted file's local edits (and any
-    /// armed/queued upload) are discarded outright — deleting the file
-    /// makes any pending write moot. If the draft's `base_etag` is empty
+    /// queued or running upload) go with it, once the server deleted the
+    /// file: if it refuses, they are kept and still uploaded. If the draft's `base_etag` is empty
     /// (`create`'s brand-new-file case), the file never existed remotely and
     /// `delete_files` is skipped entirely: there is nothing on the server to
     /// remove.
@@ -1691,53 +1691,48 @@ impl Vfs {
             return Err(anyhow::Error::new(UnlinkBusyError { remote_path }));
         }
 
-        // `cancel` is a harmless no-op if nothing is currently armed for
-        // this path (draft still `Editing`, or an upload already
-        // `Uploading` — the latter simply finds its draft gone mid-flight,
-        // a case `WriteBackQueue::process` already handles gracefully).
-        let dropped_base_etag = {
-            let mut drafts = self.drafts.lock().await;
-            match drafts.base_etag(&remote_path) {
-                Some(base_etag) => {
-                    // Closes out this cycle's `UploadQueued` (see
-                    // `VfsEvent`'s state-machine doc) whenever there really
-                    // was a still-armed debounce timer to stop — a draft
-                    // still `Editing` (never closed, never queued) or one
-                    // already `Uploading` correctly emits nothing here: the
-                    // former was never queued at all, the latter's own
-                    // in-flight cycle settles on its own terms (see
-                    // `WriteBackQueue::process`'s "draft vanished mid-flight"
-                    // handling).
-                    if self.write_queue.cancel(&remote_path) {
-                        let _ = self
-                            .events
-                            .send(VfsEvent::UploadCancelled { remote_path: remote_path.clone() });
-                    } else {
-                        // An upload already running keeps going (its bytes
-                        // may be on the server already); it undoes itself
-                        // when it ends — see `discard_in_flight`.
-                        self.write_queue.discard_in_flight(&remote_path);
-                    }
-                    drafts.remove(&remote_path)?;
-                    Some(base_etag)
-                }
-                None => None,
-            }
-        };
+        // No upload of it may start from here on, and a running one stops:
+        // its bytes would bring the file back.
+        let _hold = self.write_queue.hold(&[&remote_path]);
+        let still_uploading = !attr.is_dir
+            && self.write_queue.supersede(&remote_path)
+            && !self.settle_upload(&remote_path).await
+            // Could not be stopped in time: it undoes itself when it ends.
+            && self.write_queue.discard_in_flight(&remote_path);
 
-        if dropped_base_etag.as_deref() == Some("") {
+        // Never uploaded: nothing on the server to delete.
+        if self.drafts.lock().await.base_etag(&remote_path).as_deref() == Some("") {
+            self.drop_draft(&remote_path).await;
             self.tree.invalidate_path(&remote_path).await;
             return Ok(());
         }
 
-        self.client
+        // The draft goes only once the server deleted the file: if it
+        // refuses, the file is still there and so are its unsent edits.
+        let deleted = self
+            .client
             .delete_files(&DeleteFileService {
                 uris: vec![remote_path.clone()],
                 unlink: None,
                 skip_soft_delete: None,
             })
             .await
-            .context("failed to delete")?;
+            .context("failed to delete");
+        if let Err(err) = deleted {
+            // Refused because it is already gone: deleted elsewhere.
+            let gone = !attr.is_dir && matches!(self.write_queue.server_file(&remote_path).await, Ok(None));
+            if gone {
+                self.drop_draft(&remote_path).await;
+                self.tree.invalidate_path(&remote_path).await;
+                return Ok(());
+            }
+            if still_uploading {
+                self.write_queue.keep_in_flight(&remote_path);
+            }
+            self.write_queue.requeue_if_stranded(&remote_path).await;
+            return Err(err);
+        }
+        self.drop_draft(&remote_path).await;
 
         if attr.is_dir {
             // The folder's local-only junk (see `crate::junk`) went with it.
@@ -1749,6 +1744,22 @@ impl Vfs {
         }
         self.tree.invalidate_path(&remote_path).await;
         Ok(())
+    }
+
+    /// Forgets the draft of a file that no longer exists, and its queued
+    /// upload. `UploadCancelled` closes the cycle if there was one; a
+    /// running one ends on its own terms (see `discard_in_flight`).
+    async fn drop_draft(&self, remote_path: &str) {
+        let mut drafts = self.drafts.lock().await;
+        if drafts.state(remote_path).is_none() {
+            return;
+        }
+        if self.write_queue.cancel(remote_path) {
+            let _ = self.events.send(VfsEvent::UploadCancelled { remote_path: remote_path.to_string() });
+        }
+        if let Err(err) = drafts.remove(remote_path) {
+            tracing::warn!(remote_path, err = %format!("{err:#}"), "vfs: failed to remove the draft of a deleted file");
+        }
     }
 
     /// Renames/moves an entry. Same-directory name changes call

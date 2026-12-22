@@ -137,6 +137,8 @@ pub struct VfsTestEnv {
     create_file_calls: Arc<AtomicUsize>,
     delete_calls: Arc<AtomicUsize>,
     last_deleted_uris: Arc<Mutex<Vec<String>>>,
+    /// See `refuse_namespace_op`.
+    refused_ops: Arc<Mutex<HashMap<&'static str, usize>>>,
     rename_calls: Arc<AtomicUsize>,
     last_rename: Arc<Mutex<Option<(String, String)>>>,
     /// Artificial delay on every `POST /file/rename` response — see
@@ -467,6 +469,7 @@ impl VfsTestEnv {
             create_file_calls,
             delete_calls,
             last_deleted_uris,
+            refused_ops: Arc::default(),
             rename_calls,
             last_rename,
             rename_delay,
@@ -531,11 +534,15 @@ impl VfsTestEnv {
             let files = self.files.clone();
             let delete_calls = self.delete_calls.clone();
             let last_deleted_uris = self.last_deleted_uris.clone();
+            let refused_ops = self.refused_ops.clone();
             let landed = self.landed.clone();
             Mock::given(method("DELETE"))
                 .and(path("/api/v4/file"))
                 .respond_with(move |req: &Request| {
                     delete_calls.fetch_add(1, Ordering::SeqCst);
+                    if let Some(refusal) = refuse(&refused_ops, "delete") {
+                        return refusal;
+                    }
                     let request: DeleteFileService =
                         req.body_json().expect("decode DeleteFileService body");
                     *last_deleted_uris.lock().unwrap() = request.uris.clone();
@@ -557,11 +564,15 @@ impl VfsTestEnv {
             let rename_calls = self.rename_calls.clone();
             let last_rename = self.last_rename.clone();
             let rename_delay = self.rename_delay.clone();
+            let refused_ops = self.refused_ops.clone();
             let landed = self.landed.clone();
             Mock::given(method("POST"))
                 .and(path("/api/v4/file/rename"))
                 .respond_with(move |req: &Request| {
                     rename_calls.fetch_add(1, Ordering::SeqCst);
+                    if let Some(refusal) = refuse(&refused_ops, "rename") {
+                        return refusal;
+                    }
                     let delay = *rename_delay.lock().unwrap();
                     let request: RenameFileService =
                         req.body_json().expect("decode RenameFileService body");
@@ -614,11 +625,15 @@ impl VfsTestEnv {
             let files = self.files.clone();
             let move_calls = self.move_calls.clone();
             let last_move = self.last_move.clone();
+            let refused_ops = self.refused_ops.clone();
             let landed = self.landed.clone();
             Mock::given(method("POST"))
                 .and(path("/api/v4/file/move"))
                 .respond_with(move |req: &Request| {
                     move_calls.fetch_add(1, Ordering::SeqCst);
+                    if let Some(refusal) = refuse(&refused_ops, "move") {
+                        return refusal;
+                    }
                     let request: MoveFileService =
                         req.body_json().expect("decode MoveFileService body");
                     *last_move.lock().unwrap() = Some((request.uris.clone(), request.dst.clone()));
@@ -659,6 +674,12 @@ impl VfsTestEnv {
                 .mount(&self.server)
                 .await;
         }
+    }
+
+    /// Refuses the `nth` next `op` ("delete", "rename" or "move"; 1 is the
+    /// very next one), without doing it.
+    pub fn refuse_namespace_op(&self, op: &'static str, nth: usize) {
+        self.refused_ops.lock().unwrap().insert(op, nth);
     }
 
     /// Delays every future `POST /file/rename` response by `delay`, so a
@@ -1293,6 +1314,18 @@ fn entry_at<'a>(files: &'a HashMap<String, Listing>, target_path: &str) -> Optio
         .get(dir)?
         .get(name)
         .filter(|f| f.get("path").and_then(Value::as_str) == Some(target_path))
+}
+
+/// The refusal `refuse_namespace_op` scheduled for this `op`, if its turn came.
+fn refuse(refused: &Mutex<HashMap<&'static str, usize>>, op: &'static str) -> Option<ResponseTemplate> {
+    let mut refused = refused.lock().unwrap();
+    let left = refused.get_mut(op)?;
+    *left -= 1;
+    if *left > 0 {
+        return None;
+    }
+    refused.remove(op);
+    Some(ResponseTemplate::new(200).set_body_json(json!({ "code": 50001, "msg": "mock: refused" })))
 }
 
 fn leaf(uri: &str) -> &str {

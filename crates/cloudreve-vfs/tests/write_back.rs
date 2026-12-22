@@ -1801,11 +1801,7 @@ async fn deleting_a_new_file_while_its_upload_runs_leaves_nothing_on_the_server(
         matches!(&events[..], [VfsEvent::UploadQueued { .. }, VfsEvent::UploadCancelled { .. }]),
         "the cycle must end as cancelled, not succeeded: {events:?}"
     );
-    assert!(
-        env.last_deleted_uris().iter().any(|u| u == &uri),
-        "whatever the running upload created must be deleted again; deleted: {:?}",
-        env.last_deleted_uris()
-    );
+    assert_eq!(env.remote_entry(&uri), None, "the running upload brought the file back");
     assert!(vfs.lookup(root, "draft.txt").await.unwrap().is_none());
 }
 

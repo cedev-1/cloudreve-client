@@ -1207,6 +1207,27 @@ impl WriteBackQueue {
         true
     }
 
+    /// Takes [`Self::discard_in_flight`] back: the file could not be
+    /// deleted after all.
+    pub fn keep_in_flight(&self, remote_path: &str) {
+        self.discarded.lock().unwrap().remove(remote_path);
+    }
+
+    /// Queues `remote_path`'s draft again if nothing is left to upload it.
+    pub async fn requeue_if_stranded(&self, remote_path: &str) {
+        {
+            let mut drafts = self.drafts.lock().await;
+            match drafts.state(remote_path) {
+                Some(DraftState::Pending | DraftState::Uploading) if self.is_unscheduled(remote_path) => {}
+                _ => return,
+            }
+            if let Err(err) = drafts.set_state(remote_path, DraftState::Pending) {
+                tracing::warn!(remote_path, err = %format!("{err:#}"), "writeback: failed to persist a draft's queued state");
+            }
+        }
+        self.arm(remote_path.to_string());
+    }
+
     /// Whether an upload cycle for `remote_path` is running right now.
     pub fn is_in_flight(&self, remote_path: &str) -> bool {
         self.in_flight.lock().unwrap().contains_key(remote_path)
@@ -1835,7 +1856,7 @@ impl WriteBackQueue {
     /// What the server holds at `uri` right now (`None`: nothing), asked
     /// directly: `VfsTree`'s own lookups answer nothing for a folder not
     /// browsed since the launch.
-    async fn server_file(&self, uri: &str) -> Result<Option<FileResponse>> {
+    pub(crate) async fn server_file(&self, uri: &str) -> Result<Option<FileResponse>> {
         use cloudreve_api::api::ExplorerApi;
         let request =
             GetFileInfoService { uri: Some(uri.to_string()), id: None, extended: None, folder_summary: None };
