@@ -891,3 +891,32 @@ async fn getattr_of_a_folder_does_not_wait_for_a_slow_refresh() {
         assert!(started.elapsed() < Duration::from_millis(400), "held {:?}", started.elapsed());
     }
 }
+
+/// `rm -r` deletes what one page listed, then asks for the next. With
+/// positions as cookies, the entries that slid into the deleted ones'
+/// places were skipped, and the folder was "not empty" in the end.
+#[tokio::test]
+async fn deleting_listed_entries_does_not_hide_the_rest_from_the_next_page() {
+    let env = VfsTestEnv::new().await;
+    env.expect_namespace_ops().await;
+    let files: Vec<_> = (0..60).map(|i| remote_file(&format!("file-{i:02}"), 1, "e")).collect();
+    env.set_remote_files(files).await;
+    let fs = VfsNfs::new(new_vfs(&env));
+    let root = fs.root_dir();
+
+    let mut seen = HashSet::new();
+    let mut cookie = 0;
+    loop {
+        let (page, next, eof) = collect_page(&fs, &root, cookie, 20).await;
+        for (_, name) in page {
+            fs.remove(&root, &fname(&name)).await.unwrap();
+            assert!(seen.insert(name.clone()), "{name} listed twice");
+        }
+        cookie = next;
+        if eof {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 60, "some files were never listed");
+    assert!(collect_all(&fs, &root).await.is_empty());
+}

@@ -54,18 +54,13 @@
 //!
 //! ## readdir cookies (D4)
 //!
-//! `readdirplus` takes one snapshot per call (`Vfs::readdir`) and hands out
-//! a cookie equal to `1 + <the entry's position in that snapshot>`; cookie
-//! `0` means "start of directory". Resuming with cookie `C` on the NEXT call
-//! starts a FRESH snapshot at index `C` — correct as long as nothing
-//! reordered the directory between the two calls. A concurrent
-//! create/delete/rename elsewhere in the tree can reshuffle positions
-//! between two paged calls (accepted per D4: a client that notices a
-//! gap/duplicate just re-reads the directory, and NFSv3 gives no stronger
-//! guarantee here without a server-side directory-generation cookie
-//! verifier, which this server does not implement — see
-//! `FileHandleConverter`'s doc in `nfs3_server` for the analogous handle
-//! generation number, which is a different mechanism).
+//! `readdirplus` takes one snapshot per call (`Vfs::readdir`), ordered by
+//! `NodeId`, and an entry's cookie IS its `NodeId`; cookie `0` means "start
+//! of directory". Ids are never reused and only grow, so resuming after
+//! cookie `C` — every entry with a larger id — skips and repeats nothing
+//! whatever was deleted, renamed or added between two calls (positions in
+//! the snapshot, used before, slid at every deletion: `rm -r` of a big
+//! folder left files behind).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -147,7 +142,7 @@ struct ReadDone {
     etag: String,
 }
 
-/// One folder's listing.
+/// One folder's listing, ordered by `NodeId` (see the module doc).
 type Listing = Arc<Vec<(NodeId, NodeAttr)>>;
 
 /// An exclusive CREATE's verifier and the fileid it created.
@@ -645,16 +640,12 @@ impl NfsReadFileSystem for VfsNfs {
                         listing.push(sidecar);
                     }
                 }
+                listing.sort_unstable_by_key(|(id, _)| id.0);
                 Ok::<_, nfsstat3>(Arc::new(listing))
             })
             .await?;
-        let start = cookie as usize;
-        if start > listing.len() {
-            // Per the module doc: a directory reshuffle between two paged
-            // calls can put a previously valid cookie past the end of the
-            // fresh snapshot.
-            return Err(nfsstat3::NFS3ERR_BAD_COOKIE);
-        }
+        // See the module doc for the cookies.
+        let start = listing.partition_point(|(id, _)| id.0 <= cookie);
         Ok(VfsReadDirIter { listing, index: start })
     }
 
@@ -917,7 +908,7 @@ impl ReadDirPlusIterator<FileHandleU64> for VfsReadDirIter {
         let entry = DirEntryPlus {
             fileid: id.0,
             name: attr.name.clone().into_bytes().into(),
-            cookie: (self.index + 1) as u64,
+            cookie: id.0,
             name_attributes: Some(to_fattr3(&to_frontend_attr(id.0, attr))),
             name_handle: Some(FileHandleU64::new(id.0)),
         };

@@ -517,28 +517,24 @@ async fn setattr_reply(vfs: Arc<Vfs>, ino: u64, size: Option<u64>, fh: Option<u6
 
 /// `readdir`'s body, run on the runtime (see `VfsFuse::spawn`).
 async fn readdir_reply(vfs: Arc<Vfs>, ino: u64, offset: i64, mut reply: ReplyDirectory) {
-    let listing = match vfs.readdir(NodeId(ino)).await {
+    let mut listing = match vfs.readdir(NodeId(ino)).await {
         Ok(listing) => listing,
         Err(err) => {
             reply.error(errno_for(&err));
             return;
         }
     };
-    // Same cookie scheme as `nfs.rs`'s `VfsReadDirIter`: the offset
-    // handed back with each entry is `1 + <its index in this
-    // snapshot>`, so resuming at that offset starts right after it. A
-    // client-supplied `offset` past the end of a fresh snapshot (the
-    // directory shrank between two paged calls) just yields an empty
-    // `.skip()` — an empty reply is FUSE's own end-of-stream signal
-    // (`lib.rs`'s `readdir` doc: "Send an empty buffer on end of
-    // stream"), unlike NFSv3's explicit `BAD_COOKIE` error code.
-    // Clamped the same way `read`/`write` clamp their own `offset`:
-    // the kernel never sends a negative one in practice, but a bare
-    // `as usize` cast on one would wrap to a huge value instead of the
-    // intended "start from 0".
-    for (index, (id, attr)) in listing.iter().enumerate().skip(offset.max(0) as usize) {
+    // Same cookie scheme as `nfs.rs` (see its module doc): entries go out
+    // in `NodeId` order and an entry's offset is its id, so resuming after
+    // it skips nothing when others were deleted meanwhile (`rm -r`). An
+    // empty reply is FUSE's end-of-stream signal. Clamped the same way
+    // `read`/`write` clamp their own `offset`: the kernel never sends a
+    // negative one in practice.
+    listing.sort_unstable_by_key(|(id, _)| id.0);
+    let start = listing.partition_point(|(id, _)| id.0 <= offset.max(0) as u64);
+    for (id, attr) in &listing[start..] {
         let kind = if attr.is_dir { FileType::Directory } else { FileType::RegularFile };
-        let buffer_full = reply.add(id.0, (index + 1) as i64, kind, &attr.name);
+        let buffer_full = reply.add(id.0, id.0 as i64, kind, &attr.name);
         if buffer_full {
             break;
         }
