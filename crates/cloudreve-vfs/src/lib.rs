@@ -6,6 +6,7 @@
 
 pub mod appledouble;
 pub mod cache;
+mod deleted_open;
 pub mod frontend_util;
 pub mod junk;
 // Linux-only (Task 4): implements `fuser::Filesystem` over the facade,

@@ -920,3 +920,59 @@ async fn deleting_listed_entries_does_not_hide_the_rest_from_the_next_page() {
     assert_eq!(seen.len(), 60, "some files were never listed");
     assert!(collect_all(&fs, &root).await.is_empty());
 }
+
+/// The macOS client deletes an open file by renaming it to `.nfs.<id>`,
+/// then removes that at the last close. A scratch file must live and die
+/// without the server ever hearing of it, and stay usable while open.
+#[tokio::test]
+async fn a_scratch_file_deleted_while_open_stays_usable_and_never_reaches_the_server() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.set_remote_files(vec![]).await;
+    let vfs = new_vfs(&env);
+    vfs.set_debounce_for_tests(Duration::from_millis(300));
+    let fs = VfsNfs::new(vfs.clone());
+    let root = fs.root_dir();
+    let (file, _) = fs.create(&root, &fname("scratch.tmp"), sattr3::default()).await.unwrap();
+    fs.write(&file, 0, b"first ", stable_how::UNSTABLE).await.unwrap();
+
+    fs.rename(&root, &fname("scratch.tmp"), &root, &fname(".nfs.00000001.0a2f")).await.unwrap();
+    fs.write(&file, 6, b"second", stable_how::UNSTABLE).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(900)).await; // well past the upload delay
+
+    assert_eq!(fs.read(&file, 0, 100).await.unwrap().0, b"first second");
+    assert!(collect_all(&fs, &root).await.is_empty(), "a deleted file is still listed");
+    fs.remove(&root, &fname(".nfs.00000001.0a2f")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), vfs.wait_for_writeback_idle()).await.unwrap();
+    assert_eq!(env.uploaded_names(), Vec::<String>::new());
+}
+
+/// A file the server has: readable until the last close, then deleted
+/// there too. Changes written to it meanwhile are nobody's to keep.
+#[tokio::test]
+async fn a_cloud_file_deleted_while_open_stays_readable_then_leaves_the_server() {
+    const HIDDEN: &str = ".nfs.00000002.0a2f";
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.set_remote_files(vec![remote_file("film.mov", 11, "e1")]).await;
+    env.serve_file_content("film.mov", b"hello world").await;
+    env.serve_file_content(HIDDEN, b"hello world").await; // the same file, renamed
+    let vfs = new_vfs(&env);
+    vfs.set_debounce_for_tests(Duration::from_millis(100));
+    let fs = VfsNfs::new(vfs.clone());
+    let root = fs.root_dir();
+    let file = fs.lookup(&root, &fname("film.mov")).await.unwrap();
+
+    fs.rename(&root, &fname("film.mov"), &root, &fname(HIDDEN)).await.unwrap();
+    assert_eq!(fs.read(&file, 0, 100).await.unwrap().0, b"hello world");
+    fs.write(&file, 0, b"HELLO", stable_how::UNSTABLE).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fs.read(&file, 0, 100).await.unwrap().0, b"HELLO world");
+    assert!(collect_all(&fs, &root).await.is_empty(), "a deleted file is still listed");
+
+    fs.remove(&root, &fname(HIDDEN)).await.unwrap();
+    assert_eq!(env.last_deleted_uris(), vec![format!("{}/{HIDDEN}", common::REMOTE_BASE)]);
+    assert_eq!(env.uploaded_names(), Vec::<String>::new());
+}

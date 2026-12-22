@@ -336,8 +336,19 @@ mod macos_impl {
         blocking_bounded, read_mount_marker, remove_mount_marker, resolve_mountpoint_for_comparison,
         run_ok, run_ok_bounded, write_mount_marker, DETECT_BUDGET, MOUNT_BUDGET, UMOUNT_STEP_BUDGET,
     };
+    use crate::deleted_open::DeletedOpenFiles;
     use crate::nfs::{start_server, start_server_on_socket, NfsServer, VfsNfs};
     use crate::vfs::Vfs;
+
+    /// How long an unmount may spend deleting, on the server, the files that
+    /// were deleted while open.
+    const LEFTOVERS_BUDGET: Duration = Duration::from_secs(5);
+
+    /// How often, and how far apart, an unmount refused as busy is retried
+    /// before it is forced: an app closing its files, or Spotlight and
+    /// Finder looking at one, take a moment.
+    const BUSY_RETRIES: u32 = 3;
+    const BUSY_PAUSE: Duration = Duration::from_millis(500);
 
     /// mount_nfs option string, minus the transport and its
     /// `port=`/`mountport=` pair, filled in per mount (see [`Address`]). Verified live on this
@@ -358,16 +369,6 @@ mod macos_impl {
     ///     hang an app sees on a dead server. A READ slower than that is
     ///     answered `NFS3ERR_JUKEBOX` and resent by the client (see
     ///     `nfs::READ_JUKEBOX_AFTER`). `hard` was the alternative, rejected
-    /// How long an unmount may spend deleting, on the server, the files that
-    /// were deleted while open.
-    const LEFTOVERS_BUDGET: Duration = Duration::from_secs(5);
-
-    /// How often, and how far apart, an unmount refused as busy is retried
-    /// before it is forced: an app closing its files, or Spotlight and
-    /// Finder looking at one, take a moment.
-    const BUSY_RETRIES: u32 = 3;
-    const BUSY_PAUSE: Duration = Duration::from_millis(500);
-
     ///     because a dead server would then hang every app touching the
     ///     mount until `deadtimeout`, and because `deadtimeout` also counts
     ///     a merely slow RPC as "unresponsive" and would zombie a live mount.
@@ -552,11 +553,13 @@ mod macos_impl {
         mount_opts: &str,
         socket: Option<PathBuf>,
     ) -> Result<MountedVfs> {
+        let fs = fs.with_deleted_open_journal(cache_dir.join("deleted-open.json"));
+        let deleted_open = fs.deleted_open();
         let vfs = fs.vfs();
+        let mountpoint = &resolve_mountpoint_for_comparison(mountpoint);
         if let Err(err) = cleanup_stale_mount(mountpoint, cache_dir).await {
             tracing::warn!(
                 mountpoint = %mountpoint.display(),
-        let mountpoint = &resolve_mountpoint_for_comparison(mountpoint);
                 ?err,
                 "vfs mount: pre-clean failed, attempting to mount anyway"
             );
@@ -598,11 +601,15 @@ mod macos_impl {
         // Finder window shows (`crate::nudge`).
         vfs.start_nudging(crate::nudge::touch_through(mountpoint.to_path_buf()));
 
+        let leftovers = deleted_open.clone();
+        tokio::spawn(async move { leftovers.remove_leftovers().await });
+
         Ok(MountedVfs {
             mountpoint: mountpoint.to_path_buf(),
             cache_dir: cache_dir.to_path_buf(),
             stopped: server.stopped(),
             server_task: Some(server),
+            deleted_open,
             vfs,
         })
     }
@@ -777,6 +784,8 @@ mod macos_impl {
         cache_dir: PathBuf,
         server_task: Option<NfsServer>,
         stopped: tokio::sync::watch::Receiver<Option<String>>,
+        /// Files deleted while open, to remove once unmounted.
+        deleted_open: Arc<DeletedOpenFiles>,
         /// Held to stop its folder refreshes (`crate::nudge`) before the
         /// mount goes away.
         vfs: Arc<Vfs>,
@@ -806,6 +815,9 @@ mod macos_impl {
             remove_mount_marker(&self.cache_dir);
             if let Some(task) = self.server_task.take() {
                 task.abort();
+            }
+            if tokio::time::timeout(LEFTOVERS_BUDGET, self.deleted_open.remove_all()).await.is_err() {
+                tracing::warn!(drive = %self.vfs.drive_label(), "vfs: deleted files are still on the server, the next mount removes them");
             }
             tracing::info!(drive = %self.vfs.drive_label(), mountpoint = %self.mountpoint.display(), "vfs: unmounted");
             Ok(())
@@ -873,6 +885,7 @@ mod macos_impl {
     /// apart via the `cache_dir`-scoped port marker before this
     /// force-unmounts anything. Returns whether anything was cleaned.
     pub async fn cleanup_stale_mount(mountpoint: &Path, cache_dir: &Path) -> Result<bool> {
+        let mountpoint = &resolve_mountpoint_for_comparison(mountpoint);
         if !is_our_nfs_mount(mountpoint, cache_dir).await? {
             return Ok(false);
         }
@@ -885,7 +898,6 @@ mod macos_impl {
     /// server's address found there, whether the mount is one of ours whose
     /// server is gone. `mountpoint` is resolved through its symlinks first
     /// (see [`resolve_mountpoint_for_comparison`]) and never touched. The
-        let mountpoint = &resolve_mountpoint_for_comparison(mountpoint);
     /// stale/not-stale decision itself is [`super::is_stale`].
     async fn is_our_nfs_mount(mountpoint: &Path, cache_dir: &Path) -> Result<bool> {
         let canonical = resolve_mountpoint_for_comparison(mountpoint).to_string_lossy().into_owned();
@@ -965,6 +977,22 @@ mod macos_impl {
         !matches!(connected, Err(err) if matches!(err.kind(), ConnectionRefused | NotFound))
     }
 
+    /// Writes back to the server what the kernel still holds for the volume
+    /// at `mountpoint`: `umount -f` throws that away, and an app that has a
+    /// file open may not have flushed it yet. Returns whether it worked.
+    fn flush_volume(mountpoint: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+
+        // <unistd.h>; not in the `libc` crate.
+        extern "C" {
+            fn sync_volume_np(path: *const libc::c_char, flags: libc::c_int) -> libc::c_int;
+        }
+        const SYNC_VOLUME_WAIT: libc::c_int = 0x02;
+        let Ok(path) = std::ffi::CString::new(mountpoint.as_os_str().as_bytes()) else { return false };
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        unsafe { sync_volume_np(path.as_ptr(), SYNC_VOLUME_WAIT) == 0 }
+    }
+
     /// Escalating unmount for an explicit, live `unmount()` call: plain
     /// `umount` (again a few times while it is busy, flushing the volume in
     /// between), then `umount -f`, then `diskutil unmount force` — the
@@ -1012,22 +1040,6 @@ mod macos_impl {
         if run_ok_bounded(
             "/sbin/umount",
             vec![OsString::from("-f"), path.clone()],
-    /// Writes back to the server what the kernel still holds for the volume
-    /// at `mountpoint`: `umount -f` throws that away, and an app that has a
-    /// file open may not have flushed it yet. Returns whether it worked.
-    fn flush_volume(mountpoint: &Path) -> bool {
-        use std::os::unix::ffi::OsStrExt;
-
-        // <unistd.h>; not in the `libc` crate.
-        extern "C" {
-            fn sync_volume_np(path: *const libc::c_char, flags: libc::c_int) -> libc::c_int;
-        }
-        const SYNC_VOLUME_WAIT: libc::c_int = 0x02;
-        let Ok(path) = std::ffi::CString::new(mountpoint.as_os_str().as_bytes()) else { return false };
-        // SAFETY: `path` is a NUL-terminated string that outlives the call.
-        unsafe { sync_volume_np(path.as_ptr(), SYNC_VOLUME_WAIT) == 0 }
-    }
-
             UMOUNT_STEP_BUDGET,
         )
         .await
@@ -1068,6 +1080,16 @@ mod macos_impl {
         if run_ok("/sbin/umount", &[path]) {
             return Ok(());
         }
+        for _ in 0..BUSY_RETRIES {
+            if !flush_volume(mountpoint) {
+                break;
+            }
+            std::thread::sleep(BUSY_PAUSE);
+            if run_ok("/sbin/umount", &[path]) {
+                return Ok(());
+            }
+        }
+        flush_volume(mountpoint);
         if run_ok("/sbin/umount", &[OsStr::new("-f"), path]) {
             return Ok(());
         }
@@ -1100,16 +1122,6 @@ mod macos_impl {
         #[test]
         fn a_socket_mount_is_stale_only_when_ours_and_unserved() {
             let dir = tempfile::tempdir().unwrap();
-        for _ in 0..BUSY_RETRIES {
-            if !flush_volume(mountpoint) {
-                break;
-            }
-            std::thread::sleep(BUSY_PAUSE);
-            if run_ok("/sbin/umount", &[path]) {
-                return Ok(());
-            }
-        }
-        flush_volume(mountpoint);
             let ours = dir.path().join("cloudreve-00ff.sock");
             let source = format!("<{}>:/", ours.display());
             assert_eq!(mount_owner_alive(&source, "/m", None), Some(false), "no socket left");
@@ -1339,6 +1351,7 @@ mod linux_impl {
         volume_name: &str,
         cache_dir: &Path,
     ) -> Result<MountedVfs> {
+        let mountpoint = &resolve_mountpoint_for_comparison(mountpoint);
         if let Err(err) = cleanup_stale_mount(mountpoint, cache_dir).await {
             tracing::warn!(
                 mountpoint = %mountpoint.display(),
@@ -1351,7 +1364,6 @@ mod linux_impl {
         let drive = vfs.drive_label();
         let (stopped_tx, stopped) = tokio::sync::watch::channel(None);
         let deliberate = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mountpoint = &resolve_mountpoint_for_comparison(mountpoint);
         let fs = VfsFuse::new(vfs.clone(), rt).with_end_notifier(SessionEndNotifier {
             tx: stopped_tx,
             deliberate: deliberate.clone(),
@@ -1519,6 +1531,7 @@ mod linux_impl {
     /// two-instance fix) — see the module doc's "Stale-mount detection"
     /// section for the detection strategy and its known limitations.
     pub async fn cleanup_stale_mount(mountpoint: &Path, cache_dir: &Path) -> Result<bool> {
+        let mountpoint = &resolve_mountpoint_for_comparison(mountpoint);
         let mount_table_match = is_our_fuse_mount(mountpoint).await?;
         if !mount_table_match {
             return Ok(false);
@@ -1531,7 +1544,6 @@ mod linux_impl {
                 // ENOTCONN ("Transport endpoint is not connected") — proof
                 // nobody serves it, whoever mounted it.
                 None if is_disconnected(mountpoint).await => Some(false),
-        let mountpoint = &resolve_mountpoint_for_comparison(mountpoint);
                 None => None,
             };
         if !super::is_stale(mount_table_match, marker_owner_alive) {
@@ -1712,18 +1724,6 @@ mod tests {
         assert_eq!(resolve_mountpoint_for_comparison(root), root);
     }
 
-    /// An ordinary, non-symlinked, existing path resolves to itself
-    /// (canonicalize is idempotent on an already-canonical path).
-    #[test]
-    fn an_ordinary_existing_path_resolves_to_its_own_canonical_form() {
-        let dir = tempfile::tempdir().unwrap();
-        let mountpoint = dir.path().join("mnt");
-        std::fs::create_dir(&mountpoint).unwrap();
-
-        let resolved = resolve_mountpoint_for_comparison(&mountpoint);
-        let expected = std::fs::canonicalize(dir.path()).unwrap().join("mnt");
-        assert_eq!(resolved, expected);
-    }
     /// The drive folder itself is a symlink (moved to another disk): the OS
     /// lists the mount under what it points at, so that is what must be
     /// looked for — relative and chained links included.
@@ -1749,6 +1749,18 @@ mod tests {
         assert_eq!(resolve_mountpoint_for_comparison(&looping), looping);
     }
 
+    /// An ordinary, non-symlinked, existing path resolves to itself
+    /// (canonicalize is idempotent on an already-canonical path).
+    #[test]
+    fn an_ordinary_existing_path_resolves_to_its_own_canonical_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let mountpoint = dir.path().join("mnt");
+        std::fs::create_dir(&mountpoint).unwrap();
+
+        let resolved = resolve_mountpoint_for_comparison(&mountpoint);
+        let expected = std::fs::canonicalize(dir.path()).unwrap().join("mnt");
+        assert_eq!(resolved, expected);
+    }
 
     // -----------------------------------------------------------------
     // Phase 4 (this task), Step 1(b): the two-instance false-positive fix

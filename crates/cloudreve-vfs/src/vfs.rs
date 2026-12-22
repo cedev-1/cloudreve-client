@@ -2267,6 +2267,20 @@ impl Vfs {
         Ok(())
     }
 
+    /// `fsync(2)`: what was written through `h` survives a power cut once
+    /// this returns. A file without local changes has nothing to flush.
+    pub async fn sync(&self, h: FileHandle) -> Result<()> {
+        let of = self.open_file(h).await?;
+        let Some(data) = self.drafts.lock().await.data_path(&of.key.remote_path) else { return Ok(()) };
+        tokio::task::spawn_blocking(move || sync_draft(&data)).await.context("fsync task panicked")?
+    }
+
+    /// Whether `node` has local changes not uploaded yet.
+    pub(crate) async fn has_draft_of(&self, node: NodeId) -> bool {
+        let Ok(Some(attr)) = self.tree.getattr(node).await else { return false };
+        self.drafts.lock().await.state(&attr.remote_path).is_some()
+    }
+
     /// Lists a directory the way frontends must from phase 3 on: the real
     /// server-backed listing (`VfsTree::readdir`), overlaid with (a) any
     /// locally-created entries not yet confirmed by the server

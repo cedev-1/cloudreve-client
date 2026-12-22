@@ -1,0 +1,229 @@
+//! Files deleted while an app still has them open, on the NFS mount.
+//!
+//! POSIX keeps such a file readable until its last close, which NFSv3 (no
+//! OPEN, no CLOSE) cannot do: the macOS client renames it to `.nfs.<id>`
+//! instead, and removes that when the last descriptor closes. Passed on as
+//! is, that put `.nfs.*` files in the cloud: scratch files uploaded under
+//! that name, and leftovers for good when the app or the Mac stopped before
+//! the close.
+//!
+//! So while one is open it is not listed, and its local changes are not
+//! uploaded: a facade handle kept on it holds the upload back exactly like
+//! an app's would. Its bytes stay readable all along. A file the server
+//! already has IS renamed there meanwhile — deleting it at once would lose
+//! what the app has not read yet. Every such path is written down before
+//! the rename, and what is left is deleted at unmount or at the next mount.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Result;
+
+use crate::tree::NodeId;
+use crate::vfs::{FileHandle, Vfs};
+
+/// Whether the macOS client made this name up for a deleted open file:
+/// `.nfs.` then hexadecimal counters (`nfs_vnops.c`, `nfs_sillyrename`).
+pub(crate) fn is_deleted_open_name(name: &str) -> bool {
+    name.strip_prefix(".nfs.")
+        .is_some_and(|id| id.len() >= 4 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.'))
+}
+
+struct DeletedFile {
+    parent: NodeId,
+    name: String,
+    path: String,
+    /// Keeps the file's draft, if it has one, from being uploaded.
+    held: Option<FileHandle>,
+}
+
+pub(crate) struct DeletedOpenFiles {
+    vfs: Arc<Vfs>,
+    journal: Option<PathBuf>,
+    /// The remote paths in the journal.
+    paths: std::sync::Mutex<BTreeSet<String>>,
+    files: tokio::sync::Mutex<HashMap<NodeId, DeletedFile>>,
+    /// Held across a rename to a `.nfs.` name and across the removal of each
+    /// leftover, so a leftover's name reused meanwhile is never deleted.
+    renaming: tokio::sync::Mutex<()>,
+}
+
+impl DeletedOpenFiles {
+    /// `journal` holds the paths across restarts; without one (tests) they
+    /// are only remembered in memory.
+    pub(crate) fn new(vfs: Arc<Vfs>, journal: Option<PathBuf>) -> Arc<Self> {
+        let paths = journal
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|raw| serde_json::from_slice::<Vec<String>>(&raw).ok())
+            .unwrap_or_default();
+        Arc::new(Self {
+            vfs,
+            journal,
+            paths: std::sync::Mutex::new(paths.into_iter().collect()),
+            files: Default::default(),
+            renaming: Default::default(),
+        })
+    }
+
+    /// The client deletes `name`, still open: renames it to `new_name`, a
+    /// [`is_deleted_open_name`] name in the same folder.
+    pub(crate) async fn rename(&self, parent: NodeId, name: &str, new_name: &str) -> Result<()> {
+        let _renaming = self.renaming.lock().await;
+        let folder = self.vfs.tree().getattr(parent).await?;
+        let node = self.vfs.lookup(parent, name).await?.map(|(id, _)| id);
+        let path = folder.map(|folder| format!("{}/{new_name}", folder.remote_path));
+        if let Some(path) = &path {
+            // First: a crash right after the rename must find it. A rename
+            // that then fails leaves a path to nothing, dropped later.
+            self.update_journal(|paths| paths.insert(path.clone()));
+        }
+        self.vfs.rename(parent, name, parent, new_name).await?;
+        if let (Some(node), Some(path)) = (node, path) {
+            let file = DeletedFile { parent, name: new_name.to_string(), path, held: None };
+            self.files.lock().await.insert(node, file);
+            self.hold_back_upload(node).await;
+        }
+        Ok(())
+    }
+
+    /// Call after anything that may have started a draft for `node`, before
+    /// the handle that did it closes (the last close queues the upload).
+    pub(crate) async fn hold_back_upload(&self, node: NodeId) {
+        let mut files = self.files.lock().await;
+        let Some(file) = files.get_mut(&node) else { return };
+        if file.held.is_some() || !self.vfs.has_draft_of(node).await {
+            return;
+        }
+        match self.vfs.open(node).await {
+            Ok(handle) => file.held = Some(handle),
+            Err(err) => {
+                tracing::warn!(drive = %self.vfs.drive_label(), err = %format!("{err:#}"), "vfs: cannot hold back the upload of a deleted file");
+            }
+        }
+    }
+
+    /// The client's last descriptor on a deleted file closed.
+    pub(crate) async fn remove(&self, parent: NodeId, name: &str) -> Result<()> {
+        let deleted = {
+            let mut files = self.files.lock().await;
+            let node = files.iter().find(|(_, f)| f.parent == parent && f.name == name).map(|(node, _)| *node);
+            node.and_then(|node| files.remove(&node).map(|file| (node, file)))
+        };
+        let Some((node, mut file)) = deleted else {
+            return self.vfs.unlink(parent, name).await;
+        };
+        if let Some(handle) = file.held.take() {
+            // Queues the upload; the unlink right below cancels it.
+            crate::frontend_util::close_logged(&self.vfs, handle).await;
+        }
+        match self.vfs.unlink(parent, name).await {
+            Ok(()) => {
+                self.update_journal(|paths| paths.remove(&file.path));
+                Ok(())
+            }
+            Err(err) => {
+                // The client ignores this. Still hidden, and in the journal:
+                // removed at unmount or at the next mount.
+                self.files.lock().await.insert(node, file);
+                self.hold_back_upload(node).await;
+                Err(err)
+            }
+        }
+    }
+
+    /// The deleted files of folder `dir`, not to be listed.
+    pub(crate) async fn in_folder(&self, dir: NodeId) -> HashSet<NodeId> {
+        self.files.lock().await.iter().filter(|(_, f)| f.parent == dir).map(|(node, _)| *node).collect()
+    }
+
+    /// Deletes what earlier mounts left behind.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) async fn remove_leftovers(&self) {
+        let paths: Vec<String> = self.paths.lock().unwrap().iter().cloned().collect();
+        for path in paths {
+            let _renaming = self.renaming.lock().await;
+            if self.files.lock().await.values().any(|f| f.path == path) {
+                continue; // open right now
+            }
+            match self.remove_path(&path).await {
+                Ok(()) => self.update_journal(|paths| paths.remove(&path)),
+                Err(err) => {
+                    tracing::warn!(drive = %self.vfs.drive_label(), err = %format!("{err:#}"), "vfs: a deleted file could not be removed yet");
+                }
+            }
+        }
+    }
+
+    /// Unmounted: no descriptor is left, every deleted file can go.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) async fn remove_all(&self) {
+        let files: Vec<(NodeId, String)> =
+            self.files.lock().await.values().map(|f| (f.parent, f.name.clone())).collect();
+        for (parent, name) in files {
+            if let Err(err) = self.remove(parent, &name).await {
+                tracing::warn!(drive = %self.vfs.drive_label(), err = %format!("{err:#}"), "vfs: a deleted file could not be removed yet");
+            }
+        }
+        self.remove_leftovers().await;
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    async fn remove_path(&self, path: &str) -> Result<()> {
+        let mut folder = self.vfs.tree().root();
+        let Some(root) = self.vfs.tree().getattr(folder).await? else { return Ok(()) };
+        let Some(relative) = path.strip_prefix(&root.remote_path) else { return Ok(()) };
+        let mut names: Vec<&str> = relative.split('/').filter(|name| !name.is_empty()).collect();
+        // Whatever the journal says, nothing else is ever deleted here.
+        let Some(name) = names.pop().filter(|name| is_deleted_open_name(name)) else { return Ok(()) };
+        for ancestor in names {
+            match self.vfs.lookup(folder, ancestor).await? {
+                Some((node, _)) => folder = node,
+                None => return Ok(()), // gone with its folder
+            }
+        }
+        match self.vfs.lookup(folder, name).await? {
+            Some((_, attr)) if !attr.is_dir => self.vfs.unlink(folder, name).await,
+            _ => Ok(()),
+        }
+    }
+
+    fn update_journal(&self, change: impl FnOnce(&mut BTreeSet<String>) -> bool) {
+        let mut paths = self.paths.lock().unwrap();
+        if !change(&mut paths) {
+            return;
+        }
+        let Some(journal) = &self.journal else { return };
+        let written = if paths.is_empty() {
+            std::fs::remove_file(journal).or_else(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(err),
+            })
+        } else {
+            let temporary = journal.with_extension("tmp");
+            serde_json::to_vec(&paths.iter().collect::<Vec<_>>())
+                .map_err(std::io::Error::other)
+                .and_then(|raw| std::fs::write(&temporary, raw))
+                .and_then(|()| std::fs::rename(&temporary, journal))
+        };
+        if let Err(err) = written {
+            tracing::warn!(journal = %journal.display(), %err, "vfs: cannot record the deleted open files");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_clients_own_names_are_recognized() {
+        for name in [".nfs.20051026.0f3c", ".nfs.00000001.0001"] {
+            assert!(is_deleted_open_name(name), "{name}");
+        }
+        for name in [".nfs", ".nfs.", ".nfs.txt", ".nfs.notes.txt", "x.nfs.00000001", ".nfs-00000001"] {
+            assert!(!is_deleted_open_name(name), "{name}");
+        }
+    }
+}

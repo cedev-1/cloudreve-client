@@ -61,6 +61,10 @@
 //! whatever was deleted, renamed or added between two calls (positions in
 //! the snapshot, used before, slid at every deletion: `rm -r` of a big
 //! folder left files behind).
+//!
+//! ## Files deleted while open
+//!
+//! See `crate::deleted_open`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,6 +88,7 @@ use crate::frontend_util::{
 };
 use crate::appledouble::ROOT_SIDECAR_NAME;
 use crate::cache::BLOCK_SIZE;
+use crate::deleted_open::{is_deleted_open_name, DeletedOpenFiles};
 use crate::tree::{NodeAttr, NodeId};
 use crate::vfs::Vfs;
 
@@ -183,6 +188,7 @@ pub struct VfsNfs {
     listings: Pending<u64, Listing>,
     /// GETATTRs.
     attrs: Pending<u64, Option<NodeAttr>>,
+    deleted_open: Arc<DeletedOpenFiles>,
     /// Recent exclusive CREATEs: (parent fileid, name) -> (verifier, fileid),
     /// so a resent one is recognized — see `create_exclusive`.
     exclusive_creates: Mutex<HashMap<(u64, String), RecentCreate>>,
@@ -199,6 +205,7 @@ impl VfsNfs {
     #[doc(hidden)]
     pub fn with_read_jukebox_after(vfs: Arc<Vfs>, read_jukebox_after: Duration) -> Self {
         Self {
+            deleted_open: DeletedOpenFiles::new(vfs.clone(), None),
             vfs,
             read_jukebox_after,
             read_log: None,
@@ -235,6 +242,19 @@ impl VfsNfs {
         }
     }
 
+    /// Remembers the files deleted while open (`crate::deleted_open`) in
+    /// `journal`, so they do not outlive a crash on the server.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn with_deleted_open_journal(mut self, journal: std::path::PathBuf) -> Self {
+        self.deleted_open = DeletedOpenFiles::new(self.vfs.clone(), Some(journal));
+        self
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn deleted_open(&self) -> Arc<DeletedOpenFiles> {
+        self.deleted_open.clone()
+    }
+
     /// The same adapter with nothing in flight: a second server for a mount
     /// attempt the first one failed.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -242,6 +262,7 @@ impl VfsNfs {
         Self {
             read_log: self.read_log.clone(),
             rpc_counts: self.rpc_counts.clone(),
+            deleted_open: self.deleted_open.clone(),
             ..Self::with_read_jukebox_after(self.vfs.clone(), self.read_jukebox_after)
         }
     }
@@ -625,6 +646,7 @@ impl NfsReadFileSystem for VfsNfs {
         self.count(|c| &c.readdirplus);
         let dir = NodeId(dirid.as_u64());
         let vfs = self.vfs.clone();
+        let deleted_open = self.deleted_open.clone();
         let listing = self
             .listings
             .ask(dir.0, self.listing_budget(), move || async move {
@@ -640,6 +662,8 @@ impl NfsReadFileSystem for VfsNfs {
                         listing.push(sidecar);
                     }
                 }
+                let hidden = deleted_open.in_folder(dir).await;
+                listing.retain(|(id, _)| !hidden.contains(id));
                 listing.sort_unstable_by_key(|(id, _)| id.0);
                 Ok::<_, nfsstat3>(Arc::new(listing))
             })
@@ -700,9 +724,11 @@ impl NfsFileSystem for VfsNfs {
         // pretending to honor a value it can't keep.
         if let Nfs3Option::Some(size) = setattr.size {
             let vfs = self.vfs.clone();
+            let deleted_open = self.deleted_open.clone();
             self.apply(Change::Resize { node: node.0, size }, Arc::default(), async move {
                 let handle = vfs.open(node).await.map_err(|e| to_errno(&e))?;
                 let result = vfs.truncate(handle, size).await;
+                deleted_open.hold_back_upload(node).await;
                 crate::frontend_util::close_logged(&vfs, handle).await;
                 result.map(|_| ()).map_err(|e| to_errno(&e))
             })
@@ -730,11 +756,13 @@ impl NfsFileSystem for VfsNfs {
         }
         let node = NodeId(id.as_u64());
         let vfs = self.vfs.clone();
+        let deleted_open = self.deleted_open.clone();
         let bytes = Arc::new(data.to_vec());
         let change = Change::Write { node: node.0, offset, len: data.len() as u64 };
         self.apply(change, bytes.clone(), async move {
             let handle = vfs.open(node).await.map_err(|e| to_errno(&e))?;
             let result = vfs.write(handle, offset, &bytes).await;
+            deleted_open.hold_back_upload(node).await;
             crate::frontend_util::close_logged(&vfs, handle).await;
             result.map(|_| ()).map_err(|e| to_errno(&e))
         })
@@ -850,7 +878,11 @@ impl NfsFileSystem for VfsNfs {
         if self.is_never_index(dirid, &name) {
             return Err(nfsstat3::NFS3ERR_ACCES);
         }
-        let removed = self.vfs.unlink(parent, &name).await;
+        let removed = if is_deleted_open_name(&name) {
+            self.deleted_open.remove(parent, &name).await
+        } else {
+            self.vfs.unlink(parent, &name).await
+        };
         self.forget_names();
         removed.map_err(|e| to_errno(&e))
     }
@@ -869,7 +901,11 @@ impl NfsFileSystem for VfsNfs {
         if self.is_never_index(from_dirid, &from_name) || self.is_never_index(to_dirid, &to_name) {
             return Err(nfsstat3::NFS3ERR_ACCES);
         }
-        let renamed = self.vfs.rename(from_parent, &from_name, to_parent, &to_name).await;
+        let renamed = if from_parent == to_parent && is_deleted_open_name(&to_name) {
+            self.deleted_open.rename(from_parent, &from_name, &to_name).await
+        } else {
+            self.vfs.rename(from_parent, &from_name, to_parent, &to_name).await
+        };
         self.forget_names();
         renamed.map_err(|e| to_errno(&e))
     }

@@ -2053,3 +2053,134 @@ async fn the_kernel_reconnects_to_the_socket_after_losing_its_connection() {
     assert_eq!(content.expect("the drive must work again"), b"hello world");
     assert!(!connections.lock().unwrap().is_empty(), "over a new connection");
 }
+
+/// `rm` of a file an app still has open, on the real mount: the kernel's
+/// own rename-then-remove (`crate::deleted_open`). The app keeps reading and
+/// writing it, and the server never sees any of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_deleted_while_open_stays_usable_and_its_hidden_name_never_reaches_the_server() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::fd::AsRawFd;
+
+    let env = VfsTestEnv::new().await;
+    env.set_remote_files(vec![]).await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    let vfs = new_test_vfs(&env).await;
+    let mp = tempfile::tempdir().unwrap();
+    let mountpoint = mp.path().to_path_buf();
+    let _guard = MountpointGuard(mountpoint.clone());
+    let mounted = mount::mount(vfs.clone(), &mountpoint, "CloudreveTest", env.cache_dir()).await.expect("mount");
+
+    // Before anything can be uploaded under its real name.
+    vfs.set_debounce_for_tests(Duration::from_secs(3));
+    let dir = mountpoint.clone();
+    let (content, listed) = blocking_with_timeout(move || {
+        let path = dir.join("scratch.bin");
+        let mut file = std::fs::OpenOptions::new().create_new(true).read(true).write(true).open(&path).unwrap();
+        file.write_all(b"scratch").unwrap();
+        assert_eq!(unsafe { libc::fsync(file.as_raw_fd()) }, 0);
+        std::fs::remove_file(&path).unwrap();
+        file.write_all(b" and more").unwrap();
+        assert_eq!(unsafe { libc::fsync(file.as_raw_fd()) }, 0);
+        std::thread::sleep(Duration::from_secs(4)); // past the upload delay
+        let listed: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let mut content = Vec::new();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_to_end(&mut content).unwrap();
+        (content, listed)
+    })
+    .await;
+    assert_eq!(content, b"scratch and more");
+    assert!(listed.is_empty(), "the deleted file is still listed: {listed:?}");
+
+    mounted.unmount().await.expect("unmount");
+    vfs.wait_for_writeback_idle().await;
+    assert_eq!(env.uploaded_names(), Vec::<String>::new());
+    assert!(!env.cache_dir().join("deleted-open.json").exists(), "nothing is left to remove later");
+}
+
+/// The app crashed with a deleted file still open: its hidden copy on the
+/// server goes at the next mount. A file that merely sits next to it stays,
+/// whatever the record says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_open_file_left_by_a_crash_is_removed_at_the_next_mount() {
+    let env = VfsTestEnv::new().await;
+    env.set_remote_files(vec![remote_file(".nfs.00000007.01ab", 4, "e1"), remote_file("keep.txt", 4, "e2")]).await;
+    env.expect_namespace_ops().await;
+    let vfs = new_test_vfs(&env).await;
+    let recorded = [".nfs.00000007.01ab", ".nfs.00000008.01ab", "keep.txt"].map(|n| format!("{}/{n}", common::REMOTE_BASE));
+    std::fs::write(env.cache_dir().join("deleted-open.json"), serde_json::to_vec(&recorded).unwrap()).unwrap();
+
+    let mp = tempfile::tempdir().unwrap();
+    let _guard = MountpointGuard(mp.path().to_path_buf());
+    let mounted = mount::mount(vfs, mp.path(), "CloudreveTest", env.cache_dir()).await.expect("mount");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while env.cache_dir().join("deleted-open.json").exists() {
+        assert!(std::time::Instant::now() < deadline, "leftovers still recorded");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    mounted.unmount().await.expect("unmount");
+
+    assert_eq!(env.delete_call_count(), 1);
+    assert_eq!(env.last_deleted_uris(), vec![recorded[0].clone()]);
+}
+
+/// Quitting while an app has a file open and unflushed: the unmount must
+/// give what it wrote to the draft before forcing.
+#[tokio::test(flavor = "multi_thread")]
+async fn unmounting_with_a_file_open_for_writing_keeps_what_was_written() {
+    use std::io::Write;
+
+    let env = VfsTestEnv::new().await;
+    env.set_remote_files(vec![]).await;
+    env.expect_uploads().await;
+    // The empty file may go up before its content does.
+    env.list_uploaded_files();
+    let vfs = new_test_vfs(&env).await;
+    let mp = tempfile::tempdir().unwrap();
+    let mountpoint = mp.path().to_path_buf();
+    let _guard = MountpointGuard(mountpoint.clone());
+    let mounted = mount::mount(vfs.clone(), &mountpoint, "CloudreveTest", env.cache_dir()).await.expect("mount");
+
+    let path = mountpoint.join("report.txt");
+    let file = blocking_with_timeout(move || {
+        let mut file = std::fs::File::create(&path).unwrap();
+        // Less than one write of the mount: the kernel keeps it for now.
+        file.write_all(b"typed just before quitting").unwrap();
+        file
+    })
+    .await;
+    mounted.unmount().await.expect("a busy drive must still unmount");
+    assert_eq!(mount_table_entry_count(&mountpoint), 0);
+    let _ = blocking_with_timeout(move || drop(file)).await;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while env.uploaded_content("report.txt").as_deref() != Some(&b"typed just before quitting"[..]) {
+        assert!(std::time::Instant::now() < deadline, "got {:?}", env.uploaded_content("report.txt"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The drive folder is a symlink to another place: mounting, recognizing
+/// the live mount and unmounting all follow it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_folder_that_is_a_symlink_mounts_and_its_dead_mount_is_cleaned() {
+    let env = VfsTestEnv::new().await;
+    let vfs = new_test_vfs(&env).await;
+    let base = tempfile::tempdir().unwrap();
+    let target = base.path().join("target");
+    let link = base.path().join("Cloud");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let _guard = MountpointGuard(target.clone());
+
+    leave_a_dead_mount(vfs.clone(), link.clone(), env.cache_dir().to_path_buf(), false).await;
+    assert!(mount::cleanup_stale_mount(&link, env.cache_dir()).await.unwrap(), "not recognized through the link");
+    assert_eq!(mount_table_entry_count(&target), 0);
+
+    let mounted = mount::mount(vfs, &link, "CloudreveTest", env.cache_dir()).await.expect("mount");
+    assert_eq!(mount_table_entry_count(&target), 1);
+    mounted.unmount().await.expect("unmount");
+    assert_eq!(mount_table_entry_count(&target), 0);
+}
