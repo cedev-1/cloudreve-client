@@ -432,7 +432,7 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
                 if db_entry.is_gone_from_server() && !db_entry.is_locally_modified(&local_path) {
                     continue;
                 }
-                if db_entry.is_synced_copy(&local_path) {
+                if mount.inventory.is_synced_copy(db_entry, &local_path) {
                     // Deleted just now, with this computer listening: the
                     // copy here goes too, by the download task. Marked as
                     // kept, it would stay for good.

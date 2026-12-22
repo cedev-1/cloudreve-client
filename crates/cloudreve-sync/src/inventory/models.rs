@@ -81,10 +81,14 @@ impl FileMetadata {
         self.metadata.get(LOCAL_MTIME_KEY).and_then(|v| v.parse().ok())
     }
 
-    /// Whether the local file is exactly what was last synced: the server had
-    /// it too, so removing it here with the server's copy loses nothing.
-    pub fn is_synced_copy(&self, local_path: &std::path::Path) -> bool {
+    /// See `InventoryDb::is_synced_copy`, which also knows about uploads.
+    ///
+    /// No etag, no version on the server: the row was made from a file still
+    /// being uploaded (earlier versions did that). An empty file may have
+    /// none either, but holds nothing to lose.
+    pub(super) fn is_synced_copy(&self, local_path: &std::path::Path) -> bool {
         self.conflict_state.is_none()
+            && (!self.etag.is_empty() || self.size == 0)
             && self.etag != NEVER_SYNCED_ETAG
             && !self.is_gone_from_server()
             && !self.is_locally_modified(local_path)
@@ -443,6 +447,21 @@ mod tests {
             shared: false,
             size,
             conflict_state: None,
+        }
+    }
+
+    /// An empty file created on the server has no content, hence maybe no
+    /// etag: deleted there, it must still be deleted here.
+    #[test]
+    fn only_an_empty_file_is_synced_without_an_etag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        for (content, synced) in [(&b""[..], true), (&b"content"[..], false)] {
+            std::fs::write(&path, content).unwrap();
+            let mut meta = synced_metadata(&path);
+            assert!(meta.is_synced_copy(&path));
+            meta.etag.clear();
+            assert_eq!(meta.is_synced_copy(&path), synced, "{} bytes", content.len());
         }
     }
 

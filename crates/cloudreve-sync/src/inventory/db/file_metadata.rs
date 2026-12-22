@@ -106,6 +106,13 @@ impl InventoryDb {
         row.map(FileMetadata::try_from).transpose()
     }
 
+    /// Whether the local file is exactly what was last synced: the server had
+    /// it too, so removing it here with the server's copy loses nothing. Not
+    /// one whose upload was cut short: what the server had was unfinished.
+    pub fn is_synced_copy(&self, file: &FileMetadata, local_path: &std::path::Path) -> bool {
+        file.is_synced_copy(local_path) && matches!(self.has_upload_session(&file.local_path), Ok(false))
+    }
+
     /// Batch delete file metadata by local path
     pub fn batch_delete_by_path(&self, paths: Vec<&str>) -> Result<bool> {
         if paths.is_empty() {

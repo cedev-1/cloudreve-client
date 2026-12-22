@@ -458,7 +458,7 @@ impl Mount {
         for file in files {
             let file = self.inventory.known_spelling(sync_root, &file);
             let Some(path_str) = file.to_str() else { continue };
-            let synced = matches!(self.inventory.query_by_path(path_str), Ok(Some(meta)) if meta.is_synced_copy(&file));
+            let synced = matches!(self.inventory.query_by_path(path_str), Ok(Some(meta)) if self.inventory.is_synced_copy(&meta, &file));
             if !synced {
                 tracing::info!(target: "drive::remote_events", path = %file.display(), "Keeping a local file of a folder moved on the server: changed here since the last sync");
                 continue;

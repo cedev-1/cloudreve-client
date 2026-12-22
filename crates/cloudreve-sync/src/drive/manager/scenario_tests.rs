@@ -1233,3 +1233,58 @@ async fn a_full_sync_leaves_a_file_to_the_event_that_waits_for_it() {
     let row = app.manager.inventory.query_by_path(app.dir().join("a.txt").to_str().unwrap()).unwrap();
     assert!(row.expect("tracked").is_gone_from_server());
 }
+
+impl App {
+    /// `name` as a version before this one left it: its upload cut short,
+    /// and the unfinished file the server listed taken for the synced one.
+    async fn adopted_from_an_unfinished_upload(&self, id: &str, name: &str, content: &[u8], etag: &str) {
+        self.cloud.stall_uploads(true);
+        let path = self.write(name, content);
+        until("the upload to start", || self.cloud.uploading().contains(&name.to_string())).await;
+        let mount = self.manager.get_drive(id).await.unwrap();
+        mount.task_queue.cancel_by_path(&path).await.unwrap();
+        self.cloud.stall_uploads(false);
+        let row = crate::inventory::MetadataEntry::new(uuid::Uuid::parse_str(id).unwrap(), path.to_str().unwrap(), false)
+            .with_etag(etag)
+            .with_size(content.len() as i64)
+            .with_local_mtime(crate::inventory::local_mtime_secs(&path));
+        self.manager.inventory.upsert(&row).unwrap();
+    }
+}
+
+/// Such a file is sent, whether the server still lists the unfinished
+/// upload or has dropped it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_taken_for_synced_while_its_upload_was_unfinished_is_sent() {
+    for expired in [false, true] {
+        for etag in ["", "an-unfinished-version"] {
+            let what = format!("expired: {expired}, etag: {etag:?}");
+            let (app, id) = synced().await;
+            app.adopted_from_an_unfinished_upload(&id, "photo.raw", b"only here", etag).await;
+            if expired {
+                app.cloud.expire_uploads();
+            }
+
+            app.sync(&id).await;
+            app.sync(&id).await;
+
+            assert_eq!(app.cloud.content("photo.raw").as_deref(), Some(b"only here".as_slice()), "{what}");
+            assert_eq!(app.read("photo.raw"), b"only here", "{what}");
+            assert!(app.conflicts(&id).is_empty(), "{what}");
+        }
+    }
+}
+
+/// Nor is it deleted here when told that the server no longer has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_never_fully_sent_is_not_deleted_with_its_unfinished_upload() {
+    let (app, id) = synced().await;
+    app.adopted_from_an_unfinished_upload(&id, "photo.raw", b"only here", "").await;
+    app.cloud.expire_uploads();
+
+    app.server_event(&id, "photo.raw").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    app.idle(&id).await;
+
+    assert_eq!(app.read("photo.raw"), b"only here");
+}
