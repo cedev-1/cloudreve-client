@@ -217,16 +217,30 @@ impl InventoryDb {
             .context("Failed to count the files of a drive")
     }
 
-    /// The local paths of the files (not folders) a drive tracks.
-    pub fn tracked_files(&self, drive_id: &str) -> Result<Vec<std::path::PathBuf>> {
-        let mut conn = self.connection()?;
-        let paths = file_metadata_dsl::file_metadata
-            .filter(file_metadata_dsl::drive_id.eq(drive_id))
-            .filter(file_metadata_dsl::is_folder.eq(false))
-            .select(file_metadata_dsl::local_path)
-            .load::<String>(&mut conn)
-            .context("Failed to list the files of a drive")?;
-        Ok(paths.into_iter().map(Into::into).collect())
+    /// Hands the local paths of the files (not folders) a drive tracks to
+    /// `done`, until it answers `true`. Read a page at a time: the first file
+    /// often settles what the caller wants to know.
+    pub fn visit_tracked_files(&self, drive_id: &str, mut done: impl FnMut(&std::path::Path) -> bool) -> Result<()> {
+        let mut last_id = i64::MIN;
+        loop {
+            let page = {
+                let mut conn = self.connection()?;
+                file_metadata_dsl::file_metadata
+                    .filter(file_metadata_dsl::drive_id.eq(drive_id))
+                    .filter(file_metadata_dsl::is_folder.eq(false))
+                    .filter(file_metadata_dsl::id.gt(last_id))
+                    .order(file_metadata_dsl::id.asc())
+                    .limit(500)
+                    .select((file_metadata_dsl::id, file_metadata_dsl::local_path))
+                    .load::<(i64, String)>(&mut conn)
+                    .context("Failed to list the files of a drive")?
+            };
+            let Some((id, _)) = page.last() else { return Ok(()) };
+            last_id = *id;
+            if page.iter().any(|(_, path)| done(std::path::Path::new(path))) {
+                return Ok(());
+            }
+        }
     }
 
     /// Query all file metadata entries for a specific drive

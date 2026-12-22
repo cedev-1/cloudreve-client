@@ -352,7 +352,7 @@ impl Mount {
         let paused = config.paused;
         let resume_on_start = config.mode == DriveMode::FullMirror
             && !paused
-            && sync_root::check(&config.sync_path, config.sync_root_id, || inventory.tracked_files(&config.id)).is_ok();
+            && sync_root::check(&config.sync_path, config.sync_root_id, &inventory, &config.id).is_ok();
         let task_queue = TaskQueue::new(
             config.id.clone(),
             cr_client.clone(),
@@ -497,7 +497,7 @@ impl Mount {
             (config.sync_path.clone(), config.sync_root_id)
         };
         let (inventory, id) = (self.inventory.clone(), self.id.clone());
-        tokio::task::spawn_blocking(move || sync_root::check(&sync_path, known, || inventory.tracked_files(&id)))
+        tokio::task::spawn_blocking(move || sync_root::check(&sync_path, known, &inventory, &id))
             .await
             .context("Sync folder check panicked")?
     }

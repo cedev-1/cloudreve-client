@@ -1,5 +1,6 @@
 use crate::drive::event_blocker::EventBlocker;
 use crate::drive::ignore::IgnoreMatcher;
+use crate::drive::sync_root::{self, SyncRootGone};
 use crate::events::SummaryNotifier;
 use crate::inventory::{InventoryDb, NewTaskRecord, TaskRecord, TaskStatus, TaskUpdate};
 use crate::tasks::download::DownloadTask;
@@ -241,11 +242,17 @@ impl TaskQueue {
     /// disk. Reported as a connection error, so the task is parked and
     /// replayed once the folder is back.
     fn check_sync_root(&self) -> Result<()> {
-        let expected = self.sync_root_id.load(Ordering::SeqCst);
-        match crate::drive::sync_root::root_id(&self.sync_path) {
-            Some(current) if expected == 0 || current == expected => Ok(()),
-            _ => Err(std::io::Error::from(std::io::ErrorKind::NotConnected))
-                .with_context(|| format!("Sync folder is not reachable: {}", self.sync_path.display())),
+        let gone = || -> Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::NotConnected))
+                .with_context(|| format!("Sync folder is not reachable: {}", self.sync_path.display()))
+        };
+        if !self.sync_path.is_dir() {
+            return gone();
+        }
+        let known = Some(self.sync_root_id.load(Ordering::SeqCst)).filter(|id| *id != 0);
+        match sync_root::check(&self.sync_path, known, &self.inventory, &self.drive_id) {
+            Err(err) if err.downcast_ref::<SyncRootGone>().is_some() => gone(),
+            checked => checked,
         }
     }
 

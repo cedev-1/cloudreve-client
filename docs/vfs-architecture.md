@@ -201,7 +201,8 @@ do (`locales/app.yaml`, `mountError*`).
   remounts and clears the error.
 - A mirror drive whose sync folder cannot be opened, or is no longer the one
   that was synced (`drive::sync_root` in `cloudreve-sync`), is kept and
-  reported the same way.
+  reported the same way. A folder is known by its inode; the root of a volume,
+  whose inode is the same on every disk, must also hold a synced file.
 
 ## Refreshing open windows
 
