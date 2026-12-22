@@ -1,5 +1,7 @@
 mod command_handlers;
 pub(crate) mod favicon;
+#[cfg(test)]
+mod scenario_tests;
 mod types;
 
 pub use types::*;
@@ -988,6 +990,10 @@ impl DriveManager {
             anyhow::bail!("File has no pending conflict: {}", local_path);
         }
 
+        // A transfer still queued from before the choice would stand in for
+        // the one that carries it (one active task per path and kind).
+        mount.task_queue.cancel_by_path(local_path).await?;
+
         match resolution {
             ConflictResolution::KeepLocal => {
                 // Override tells the upload task to skip the etag check
@@ -999,7 +1005,7 @@ impl DriveManager {
                     .await?;
             }
             ConflictResolution::KeepRemote => {
-                self.inventory.mark_as_conflicted(local_path, None)?;
+                self.inventory.release_conflict(local_path)?;
                 // force_override: the user explicitly chose to overwrite local changes
                 mount
                     .task_queue
@@ -1018,7 +1024,7 @@ impl DriveManager {
                         .enqueue(TaskPayload::upload(copy_path))
                         .await?;
                 }
-                self.inventory.mark_as_conflicted(local_path, None)?;
+                self.inventory.release_conflict(local_path)?;
                 // The original path no longer exists locally (renamed above),
                 // but force_override keeps this robust if a copy reappears.
                 mount

@@ -928,6 +928,14 @@ impl Mount {
                     // recorded mtime), it was likely written by a download task.
                     if let Some(path_str) = path.to_str() {
                         if let Ok(Some(db_entry)) = self.inventory.query_by_path(path_str) {
+                            if db_entry.conflict_state == Some(crate::inventory::ConflictState::Pending) {
+                                tracing::debug!(
+                                    target: "drive::mounts",
+                                    path = %path.display(),
+                                    "Skipping upload: file has an unresolved conflict"
+                                );
+                                continue;
+                            }
                             if !db_entry.is_locally_modified(&path) {
                                 tracing::debug!(
                                     target: "drive::mounts",

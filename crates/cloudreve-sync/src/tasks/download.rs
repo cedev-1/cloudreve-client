@@ -246,7 +246,7 @@ impl<'a> DownloadTask<'a> {
                 let synced_copy = self
                     .inventory_meta
                     .as_ref()
-                    .is_some_and(|meta| !meta.is_locally_modified(&local_path));
+                    .is_some_and(|meta| meta.is_synced_copy(&local_path));
                 if local_path.exists() && !local_path.is_dir() && !synced_copy {
                     info!(target: "tasks::download", task_id = %self.task.task_id, path = %local_path.display(), "Keeping a local file the server never had in this state");
                 } else if local_path.exists() && !local_path.is_dir() {
@@ -303,7 +303,9 @@ impl<'a> DownloadTask<'a> {
         // If the local inventory already tracks this exact remote entity (same etag),
         // the file is already in sync — skip the download to avoid a needless
         // re-download that would generate FS events and trigger a re-upload loop.
-        if let Some(ref meta) = self.inventory_meta {
+        // Not when the user picked the server's version of a conflict: the etag
+        // says nothing about what the local file holds then.
+        if let Some(meta) = self.inventory_meta.as_ref().filter(|_| !self.task.payload.force_override) {
             if let Some(ref remote_etag) = file_info.primary_entity {
                 if !meta.etag.is_empty() && meta.etag == *remote_etag {
                     debug!(target: "tasks::download", task_id = %self.task.task_id, path = %local_path.display(), "Local file already matches remote etag, skipping download");
@@ -317,7 +319,7 @@ impl<'a> DownloadTask<'a> {
         // `force_override` is set when the user explicitly resolved the conflict.
         if !self.task.payload.force_override {
             if let Some(ref meta) = self.inventory_meta {
-                if matches!(meta.conflict_state, Some(ConflictState::Pending)) {
+                if meta.conflict_state.is_some() && local_path.exists() {
                     info!(target: "tasks::download", task_id = %self.task.task_id, path = %local_path.display(), "Skipping download: file has an unresolved conflict");
                     return Ok(());
                 }

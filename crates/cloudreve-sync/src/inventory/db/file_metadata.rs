@@ -256,6 +256,25 @@ impl InventoryDb {
         rows.into_iter().map(FileMetadata::try_from).collect()
     }
 
+    /// The user gave up the local version of a conflicted file: clears the
+    /// conflict, and makes the row match no server version
+    /// (`NEVER_SYNCED_ETAG`). Should the download that follows not get
+    /// through, the next sync still sees two different files instead of a
+    /// local edit to upload.
+    pub fn release_conflict(&self, path: &str) -> Result<bool> {
+        let mut conn = self.connection()?;
+        let rows_affected = diesel::update(
+            file_metadata_dsl::file_metadata.filter(file_metadata_dsl::local_path.eq(path)),
+        )
+        .set((
+            file_metadata_dsl::conflict_state.eq(None::<String>),
+            file_metadata_dsl::etag.eq(crate::inventory::NEVER_SYNCED_ETAG),
+        ))
+        .execute(&mut conn)
+        .context("Failed to release a conflict")?;
+        Ok(rows_affected > 0)
+    }
+
     /// Mark a file as conflicted by setting its conflict_state.
     /// Pass `None` to clear the conflict state.
     ///

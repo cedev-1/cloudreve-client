@@ -4,7 +4,7 @@ use crate::events::SummaryNotifier;
 use crate::utils::toast::send_conflict_toast;
 use crate::{
     drive::utils::local_path_to_cr_uri,
-    inventory::{local_mtime_secs, ConflictState, FileMetadata, InventoryDb, MetadataEntry},
+    inventory::{local_mtime_secs, ConflictState, FileMetadata, InventoryDb, MetadataEntry, NEVER_SYNCED_ETAG},
     tasks::queue::QueuedTask,
     uploader::{ProgressCallback, ProgressUpdate, UploadParams, Uploader, UploaderConfig},
 };
@@ -137,6 +137,25 @@ impl<'a> UploadTask<'a> {
         let path_str = self.task.payload.local_path.to_str().context("invalid path")?;
         self.inventory_meta = self.inventory.query_by_path(path_str).context("failed to query inventory")?;
 
+        // Whatever queued this upload (a save, a task left from before): while
+        // the user has not picked a version, neither may replace the other.
+        let unresolved = self
+            .inventory_meta
+            .as_ref()
+            .is_some_and(|m| matches!(m.conflict_state, Some(ConflictState::Pending)));
+        if unresolved && !self.task.payload.force_override {
+            info!(target: "tasks::upload", task_id = %self.task.task_id, path = %self.task.payload.local_path_display(), "Skipping upload: file has an unresolved conflict");
+            return Ok(());
+        }
+        // Saved again right after the user picked the server's version, which
+        // is not here yet: two different files once more.
+        if self.previous_version() == NEVER_SYNCED_ETAG && !self.task.payload.force_override {
+            warn!(target: "tasks::upload", task_id = %self.task.task_id, path = %self.task.payload.local_path_display(), "Conflict detected: edited while the server version is being fetched");
+            self.inventory.mark_as_conflicted(path_str, Some(ConflictState::Pending))?;
+            send_conflict_toast(self.drive_id, &self.task.payload.local_path, None);
+            return Ok(());
+        }
+
         let upload_res = match (
             is_directory,
             file_size == 0 && !self.task.payload.force_override,
@@ -188,6 +207,15 @@ impl<'a> UploadTask<'a> {
         }
     }
 
+    /// The server version this upload replaces, checked by the server; empty
+    /// for a new file, or when the user chose to override the server's.
+    fn previous_version(&self) -> String {
+        match &self.inventory_meta {
+            Some(meta) if !matches!(meta.conflict_state, Some(ConflictState::Override)) => meta.etag.clone(),
+            _ => String::new(),
+        }
+    }
+
     async fn clear_file_content(&mut self) -> Result<()> {
         info!(target: "tasks::upload", task_id = %self.task.task_id, path = %self.task.payload.local_path_display(), "Clearing file content");
         let uri = local_path_to_cr_uri(
@@ -195,10 +223,8 @@ impl<'a> UploadTask<'a> {
             self.sync_path.clone(),
             self.remote_base.clone(),
         ).context("failed to compute remote URI")?.to_string();
-        let etag = self.inventory_meta.as_ref()
-            .ok_or_else(|| anyhow::anyhow!("inventory metadata required for clear_file_content but none found"))?
-            .etag.clone();
-        let res = self.cr_client.update_file(&FileUpdateService { uri, previous: Some(etag) }, Bytes::new()).await;
+        let previous = Some(self.previous_version()).filter(|v| !v.is_empty());
+        let res = self.cr_client.update_file(&FileUpdateService { uri, previous }, Bytes::new()).await;
         match res {
             Ok(file) => self.file_uploaded(&file),
             Err(e) => Err(e.into()),
@@ -220,15 +246,7 @@ impl<'a> UploadTask<'a> {
             self.remote_base.clone(),
         ).context("failed to compute remote URI")?.to_string();
 
-        let previous_version = if let Some(meta) = &self.inventory_meta {
-            if matches!(meta.conflict_state, Some(ConflictState::Override)) {
-                String::new()
-            } else {
-                meta.etag.clone()
-            }
-        } else {
-            String::new()
-        };
+        let previous_version = self.previous_version();
 
         let params = UploadParams {
             local_path: self.task.payload.local_path.clone(),

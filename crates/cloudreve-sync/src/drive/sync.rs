@@ -416,10 +416,15 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
                     let parse_ts = |s: &str| -> i64 {
                         chrono::DateTime::parse_from_rfc3339(s).map(|dt| dt.timestamp()).unwrap_or(0)
                     };
+                    let etag = if differs {
+                        crate::inventory::NEVER_SYNCED_ETAG.to_string()
+                    } else {
+                        rf.primary_entity.clone().unwrap_or_default()
+                    };
                     let entry = MetadataEntry::new(uuid, &path_str, false)
                         .with_created_at(parse_ts(&rf.created_at))
                         .with_updated_at(parse_ts(&rf.updated_at))
-                        .with_etag(rf.primary_entity.clone().unwrap_or_default())
+                        .with_etag(etag)
                         .with_size(rf.size)
                         .with_local_mtime(crate::inventory::local_mtime_secs(&local_path));
                     mount
@@ -449,6 +454,16 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
             // Already tracked and present everywhere → check for modifications
             (true, true, true) => {
                 if let (Some(db_entry), Some(rf)) = (db_map.get(rel), remote_map.get(rel)) {
+                    // The user chose this version over the server's, and the
+                    // upload did not get through (paused, app quit, refused):
+                    // queue it again (a no-op while it is still queued).
+                    if db_entry.conflict_state == Some(crate::inventory::ConflictState::Override) {
+                        mount
+                            .task_queue
+                            .enqueue(TaskPayload::upload(local_path).with_force_override(true))
+                            .await?;
+                        continue;
+                    }
                     // Files with an unresolved conflict are frozen: no transfer
                     // until the user resolves them.
                     if db_entry.conflict_state.is_some() {

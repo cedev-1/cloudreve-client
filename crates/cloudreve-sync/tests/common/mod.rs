@@ -9,6 +9,8 @@
 //! uses part of the harness, so dead_code warnings are suppressed.
 #![allow(dead_code)]
 
+pub mod cloud;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
