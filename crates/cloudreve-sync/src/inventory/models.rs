@@ -34,6 +34,18 @@ impl ConflictState {
 /// Used to detect local modifications that keep the same file size.
 pub const LOCAL_MTIME_KEY: &str = "local_mtime";
 
+/// Etag of a row whose local file was never in sync with the server: a file
+/// that was already there under the same name (its conflict awaits the
+/// user), or one the user chose to give up for the server's version. No server
+/// version ever matches it, so nothing takes the two for the same file: not
+/// a download (it would be skipped), not an upload (it would overwrite the
+/// server's), not a local delete or rename (it would act on the server's).
+pub const NEVER_SYNCED_ETAG: &str = "never-synced";
+
+/// Metadata map key of a file deleted on the server while this computer was
+/// not listening, and kept here (see `FileMetadata::is_gone_from_server`).
+pub const GONE_FROM_SERVER_KEY: &str = "gone_from_server";
+
 /// Read the mtime (unix seconds) of a local file, if available.
 pub fn local_mtime_secs(path: &std::path::Path) -> Option<i64> {
     std::fs::metadata(path)
@@ -67,6 +79,22 @@ impl FileMetadata {
     /// The local file mtime (unix seconds) recorded at last sync, if any.
     pub fn local_mtime(&self) -> Option<i64> {
         self.metadata.get(LOCAL_MTIME_KEY).and_then(|v| v.parse().ok())
+    }
+
+    /// Whether the local file is exactly what was last synced: the server had
+    /// it too, so removing it here with the server's copy loses nothing.
+    pub fn is_synced_copy(&self, local_path: &std::path::Path) -> bool {
+        self.conflict_state.is_none()
+            && self.etag != NEVER_SYNCED_ETAG
+            && !self.is_gone_from_server()
+            && !self.is_locally_modified(local_path)
+    }
+
+    /// Deleted on the server, kept here: this is the only copy. Not sent
+    /// back as long as it stays unchanged — whoever deleted it meant to; a
+    /// change makes it a new file.
+    pub fn is_gone_from_server(&self) -> bool {
+        self.metadata.contains_key(GONE_FROM_SERVER_KEY)
     }
 
     /// Whether the local file diverged from the last synced state.

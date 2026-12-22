@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,24 @@ static UPLOAD_PROBLEM_THROTTLE: LazyLock<Throttle> =
 /// until the user acts: once an hour per drive.
 static MASS_DELETE_THROTTLE: LazyLock<Throttle> =
     LazyLock::new(|| Throttle::new(Duration::from_secs(3600)));
+
+/// Mirror drives: conflicts found within this long of each other are told in
+/// one notification...
+const CONFLICT_BATCH: Duration = Duration::from_secs(3);
+/// ...and a drive that keeps finding some speaks at most this often: a drive
+/// added on a folder that already has thousands of files compares them for
+/// minutes.
+const CONFLICT_PAUSE: Duration = Duration::from_secs(60);
+
+/// The conflicts of a drive not told to the user yet.
+#[derive(Default)]
+struct ConflictBatch {
+    first: Option<PathBuf>,
+    count: usize,
+    last_sent: Option<Instant>,
+}
+
+static CONFLICTS: LazyLock<Mutex<HashMap<String, ConflictBatch>>> = LazyLock::new(Default::default);
 
 /// Rate limiter keyed by an arbitrary string (a drive id, in practice).
 /// Keeps a bulk operation from producing one notification per file.
@@ -122,6 +140,52 @@ pub fn send_conflict_toast(drive_id: &str, path: &Path, conflict_copy: Option<&P
         body.push_str(&t!("conflictCopySaved", copy = copy.display().to_string()));
     }
     push_notification(t!("conflictToastTitle"), body);
+}
+
+/// A conflict in a mirror drive, for the user to resolve in the app: told
+/// with the others found around the same time, as one notification.
+pub fn queue_conflict_toast(drive_id: &str, path: &Path) {
+    let delay = {
+        let mut conflicts = CONFLICTS.lock().expect("conflict batch mutex poisoned");
+        let batch = conflicts.entry(drive_id.to_string()).or_default();
+        batch.count += 1;
+        if batch.count > 1 {
+            return; // Already on its way.
+        }
+        batch.first = Some(path.to_path_buf());
+        let rest = batch.last_sent.map_or(Duration::ZERO, |t| CONFLICT_PAUSE.saturating_sub(t.elapsed()));
+        rest.max(CONFLICT_BATCH)
+    };
+    let drive_id = drive_id.to_string();
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn(async move {
+                tokio::time::sleep(delay).await;
+                send_queued_conflicts(&drive_id);
+            });
+        }
+        Err(_) => send_queued_conflicts(&drive_id),
+    }
+}
+
+fn send_queued_conflicts(drive_id: &str) {
+    let (first, count) = {
+        let mut conflicts = CONFLICTS.lock().expect("conflict batch mutex poisoned");
+        let Some(batch) = conflicts.get_mut(drive_id) else { return };
+        batch.last_sent = Some(Instant::now());
+        (batch.first.take(), std::mem::take(&mut batch.count))
+    };
+    let Some(first) = first else { return };
+    if count == 1 {
+        send_conflict_toast(drive_id, &first, None);
+        return;
+    }
+    if ConfigManager::try_get().is_some_and(|config| !config.notify_file_conflict()) {
+        tracing::debug!(target: "toast", "Conflict notification suppressed by config");
+        return;
+    }
+    tracing::warn!(target: "toast", drive_id, count, "File conflicts notification");
+    push_notification(t!("conflictsToastTitle", count = count.to_string()), t!("conflictsToastMessage"));
 }
 
 /// Warn that a sync needs more room than the volume has. Throttled to at most

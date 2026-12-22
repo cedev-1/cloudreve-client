@@ -161,6 +161,51 @@ impl InventoryDb {
             .collect()
     }
 
+    /// Whether anything is tracked at or below `path`.
+    fn tracks(&self, path: &std::path::Path) -> bool {
+        let Some(path) = path.to_str() else { return false };
+        let Ok(mut conn) = self.connection() else { return false };
+        // Everything below `path` sorts between `path/` and `path0` ('0' is
+        // the character after '/').
+        let found: Option<i64> = file_metadata_dsl::file_metadata
+            .filter(
+                file_metadata_dsl::local_path.eq(path).or(file_metadata_dsl::local_path
+                    .ge(format!("{path}/"))
+                    .and(file_metadata_dsl::local_path.lt(format!("{path}0")))),
+            )
+            .select(file_metadata_dsl::id)
+            .first(&mut conn)
+            .optional()
+            .ok()
+            .flatten();
+        found.is_some()
+    }
+
+    /// `path`, as reported by the disk or its watcher, the way the inventory
+    /// (hence the server) spells it: see `drive::utils::name_key`. A name not
+    /// tracked in any spelling is given in NFC, what every other system
+    /// writes. Only the part under `root` is looked at.
+    pub fn known_spelling(&self, root: &std::path::Path, path: &std::path::Path) -> std::path::PathBuf {
+        use unicode_normalization::UnicodeNormalization;
+        let rel = match path.strip_prefix(root) {
+            Ok(rel) if cfg!(target_os = "macos") && !rel.to_str().is_none_or(str::is_ascii) => rel,
+            _ => return path.to_path_buf(),
+        };
+        let mut out = root.to_path_buf();
+        for part in rel.iter() {
+            let Some(name) = part.to_str().filter(|n| !n.is_ascii()) else {
+                out.push(part);
+                continue;
+            };
+            let nfc: String = name.nfc().collect();
+            let nfd: String = name.nfd().collect();
+            let known = [name, nfc.as_str(), nfd.as_str()].into_iter().find(|n| self.tracks(&out.join(n)));
+            let spelling = known.unwrap_or(nfc.as_str());
+            out.push(spelling);
+        }
+        out
+    }
+
     /// How many files (not folders) a drive tracks.
     pub fn count_files_for_drive(&self, drive_id: &str) -> Result<i64> {
         let mut conn = self.connection()?;
@@ -170,6 +215,18 @@ impl InventoryDb {
             .count()
             .get_result(&mut conn)
             .context("Failed to count the files of a drive")
+    }
+
+    /// The local paths of the files (not folders) a drive tracks.
+    pub fn tracked_files(&self, drive_id: &str) -> Result<Vec<std::path::PathBuf>> {
+        let mut conn = self.connection()?;
+        let paths = file_metadata_dsl::file_metadata
+            .filter(file_metadata_dsl::drive_id.eq(drive_id))
+            .filter(file_metadata_dsl::is_folder.eq(false))
+            .select(file_metadata_dsl::local_path)
+            .load::<String>(&mut conn)
+            .context("Failed to list the files of a drive")?;
+        Ok(paths.into_iter().map(Into::into).collect())
     }
 
     /// Query all file metadata entries for a specific drive
@@ -254,6 +311,43 @@ impl InventoryDb {
             .load::<FileMetadataRow>(&mut conn)
             .context("Failed to query conflicted files")?;
         rows.into_iter().map(FileMetadata::try_from).collect()
+    }
+
+    /// Records that `file` is no longer on the server, or is there again.
+    /// See `FileMetadata::is_gone_from_server`.
+    pub fn set_gone_from_server(&self, file: &FileMetadata, gone: bool) -> Result<()> {
+        let mut metadata = file.metadata.clone();
+        if gone {
+            metadata.insert(crate::inventory::GONE_FROM_SERVER_KEY.to_string(), "1".to_string());
+        } else {
+            metadata.remove(crate::inventory::GONE_FROM_SERVER_KEY);
+        }
+        let json = serde_json::to_string(&metadata).context("Failed to serialize metadata map")?;
+        let mut conn = self.connection()?;
+        diesel::update(file_metadata_dsl::file_metadata.filter(file_metadata_dsl::id.eq(file.id)))
+            .set(file_metadata_dsl::metadata.eq(json))
+            .execute(&mut conn)
+            .context("Failed to record a file deleted on the server")?;
+        Ok(())
+    }
+
+    /// The user gave up the local version of a conflicted file: clears the
+    /// conflict, and makes the row match no server version
+    /// (`NEVER_SYNCED_ETAG`). Should the download that follows not get
+    /// through, the next sync still sees two different files instead of a
+    /// local edit to upload.
+    pub fn release_conflict(&self, path: &str) -> Result<bool> {
+        let mut conn = self.connection()?;
+        let rows_affected = diesel::update(
+            file_metadata_dsl::file_metadata.filter(file_metadata_dsl::local_path.eq(path)),
+        )
+        .set((
+            file_metadata_dsl::conflict_state.eq(None::<String>),
+            file_metadata_dsl::etag.eq(crate::inventory::NEVER_SYNCED_ETAG),
+        ))
+        .execute(&mut conn)
+        .context("Failed to release a conflict")?;
+        Ok(rows_affected > 0)
     }
 
     /// Mark a file as conflicted by setting its conflict_state.

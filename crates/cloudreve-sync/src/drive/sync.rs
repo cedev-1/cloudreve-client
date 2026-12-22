@@ -1,8 +1,8 @@
 use crate::drive::mounts::{DriveMode, Mount};
 use crate::drive::propagate;
-use crate::drive::utils::{is_partial_download, remote_path_to_local_relative_path};
-use crate::inventory::{MetadataEntry, FileMetadata};
-use crate::tasks::TaskPayload;
+use crate::drive::utils::{crosses_symlink, is_partial_download, name_key, remote_path_to_local_relative_path};
+use crate::inventory::FileMetadata;
+use crate::tasks::{TaskPayload, untracked};
 use crate::utils::disk_space;
 use crate::utils::toast::send_low_disk_space_toast;
 use anyhow::{Context, Result};
@@ -164,13 +164,19 @@ async fn warn_if_sync_will_not_fit(mount: &Mount, local_root: &PathBuf, needed: 
 ///   goes as one item; nothing is deleted when it is a mass deletion (see
 ///   `drive::propagate`). A local rename made offline shows up as this plus
 ///   `(false, true, false)` for the new name: offline renames are not paired.
-/// - `(true, true, false)` : deleted from server → keep the local copy, forget tracking
+/// - `(true, true, false)` : deleted from server → keep the local copy, and do not
+///   send it back while it stays unchanged. (Deleted while this computer is
+///   listening, it is removed here too, by the download task; found out
+///   later, it is not: nothing tells a deletion from a server restored from
+///   an old backup, and the local copy may be the last one.) Changed here
+///   since, or never synced: forgotten, so it goes up as a new file
 /// - `(true, false, false)` : deleted from both → clean DB entry
 /// - `(false, true, false)` : new local file → upload
 /// - `(false, false, true)` : new remote file → download
 /// - `(false, true, true)` : exists on both sides, not yet tracked → mark as synced in DB
-///   when the sizes match, else flag a conflict (a folder that already had
-///   files when the drive was added, or a drive re-added on its old folder)
+///   when it is the same file, else flag a conflict (a folder that already
+///   had files when the drive was added, or a drive re-added on its old
+///   folder). See `tasks::untracked` for how the two are told apart.
 /// - `(true, true, true)` : already in sync, SSE handles live changes
 ///
 /// Paths a queued delete or move is about to act on are left alone.
@@ -194,56 +200,72 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
         tracing::info!(target: "drive::sync", id = %mount.id, "Sync skipped: drive is paused");
         return Ok(());
     }
+    if mount.mount_problem().is_some() {
+        tracing::info!(target: "drive::sync", id = %mount.id, "Sync skipped: the sync folder is not usable");
+        return Ok(());
+    }
     tracing::info!(target: "drive::sync", id = %mount.id, remote = remote_path, "Starting 3-way full sync");
 
     let remote_base = CrUri::new(remote_path)?;
 
-    // 1. Remote state: relative_path → FileResponse
+    // The three states are matched by `name_key`; `spelling` gives back the
+    // path to act on, as the server (else the inventory) writes it.
+
+    // 1. Remote state, listed
     let remote_files = list_remote_recursive(&mount.cr_client, &remote_base).await?;
-    let remote_map: HashMap<PathBuf, &FileResponse> = remote_files
-        .iter()
-        .filter(|f| f.file_type != file_type::FOLDER)
-        .filter_map(|f| {
-            let uri = CrUri::new(&f.path).ok()?;
-            match remote_path_to_local_relative_path(&uri, &remote_base) {
-                Ok(rel) => Some((rel, f)),
-                Err(e) => {
-                    tracing::warn!(target: "drive::sync", id = %mount.id, error = %format_args!("{e:#}"), "Skipping a listed entry with an unsafe path");
-                    None
-                }
-            }
-        })
-        .collect();
 
     // 2. Local state
     let local_files = walk_local(local_root.clone()).await?;
     let local_set: HashSet<PathBuf> = local_files
         .iter()
-        .filter_map(|p| p.strip_prefix(local_root).ok().map(|r| r.to_path_buf()))
+        .filter_map(|p| p.strip_prefix(local_root).ok().map(name_key))
         .collect();
+    // After the walk: a disk unplugged on the way must not read as files
+    // deleted by the user (see `drive::sync_root`).
+    mount.check_sync_root().await?;
 
     // 3. DB state (last known synced state)
     let db_entries = load_db_entries(mount.inventory.clone(), mount.id.clone()).await?;
-    let db_set: HashSet<PathBuf> = db_entries
-        .iter()
-        .filter(|e| !e.is_folder)
-        .filter_map(|e| {
-            PathBuf::from(&e.local_path)
-                .strip_prefix(local_root)
-                .ok()
-                .map(|r| r.to_path_buf())
-        })
-        .collect();
-    let db_map: HashMap<PathBuf, &FileMetadata> = db_entries
-        .iter()
-        .filter(|e| !e.is_folder)
-        .filter_map(|e| {
-            PathBuf::from(&e.local_path)
-                .strip_prefix(local_root)
-                .ok()
-                .map(|r| (r.to_path_buf(), e))
-        })
-        .collect();
+    let mut db_map: HashMap<PathBuf, &FileMetadata> = HashMap::new();
+    for entry in db_entries.iter().filter(|e| !e.is_folder) {
+        let Ok(rel) = Path::new(&entry.local_path).strip_prefix(local_root) else { continue };
+        let key = name_key(rel);
+        // Both spellings tracked for one local file: go by the NFC one.
+        if rel == key || !db_map.contains_key(&key) {
+            db_map.insert(key, entry);
+        }
+    }
+    let db_set: HashSet<PathBuf> = db_map.keys().cloned().collect();
+
+    let mut remote_map: HashMap<PathBuf, &FileResponse> = HashMap::new();
+    let mut spelling: HashMap<PathBuf, PathBuf> = HashMap::new();
+    for f in remote_files.iter().filter(|f| f.file_type != file_type::FOLDER) {
+        let Ok(uri) = CrUri::new(&f.path) else { continue };
+        let rel = match remote_path_to_local_relative_path(&uri, &remote_base) {
+            Ok(rel) => rel,
+            Err(e) => {
+                tracing::warn!(target: "drive::sync", id = %mount.id, error = %format_args!("{e:#}"), "Skipping a listed entry with an unsafe path");
+                continue;
+            }
+        };
+        let key = name_key(&rel);
+        // The server can hold both spellings as two files, this folder only
+        // one: the one it was synced with, else the NFC one. The other is
+        // left alone on the server.
+        if remote_map.contains_key(&key) {
+            let tracked = db_map.get(&key).map(|e| PathBuf::from(&e.local_path));
+            let preferred = match &tracked {
+                Some(path) => *path == local_root.join(&rel),
+                None => rel == key,
+            };
+            tracing::warn!(target: "drive::sync", id = %mount.id, path = %rel.display(), "Two files on the server differ only by how an accent is written, syncing one of them");
+            if !preferred {
+                continue;
+            }
+        }
+        remote_map.insert(key.clone(), f);
+        spelling.insert(key, rel);
+    }
 
     // Warn up front if the whole sync cannot fit. This does not stop the sync:
     // whatever fits is still worth downloading, and the per-file guard in the
@@ -260,11 +282,13 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
         .collect();
 
     // Remote folders, for deleting a folder gone locally as one item.
-    let remote_folders: HashSet<PathBuf> = remote_files
+    let folder_spelling: HashMap<PathBuf, PathBuf> = remote_files
         .iter()
         .filter(|f| f.file_type == file_type::FOLDER)
         .filter_map(|f| remote_path_to_local_relative_path(&CrUri::new(&f.path).ok()?, &remote_base).ok())
+        .map(|rel| (name_key(&rel), rel))
         .collect();
+    let remote_folders: HashSet<PathBuf> = folder_spelling.keys().cloned().collect();
     // Paths a queued delete or move is about to act on: planning anything
     // else for them now would turn a rename into a delete plus an upload.
     let busy = propagate::busy_paths(mount)?;
@@ -289,7 +313,18 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
     };
 
     for rel in &all_paths {
-        let local_path = local_root.join(rel);
+        let tracked_path = db_map.get(rel).map(|e| PathBuf::from(&e.local_path));
+        let local_path = match (spelling.get(rel), &tracked_path) {
+            (Some(remote_rel), _) => local_root.join(remote_rel),
+            (None, Some(tracked)) => tracked.clone(),
+            // New here: in the folder the server has, however it writes it.
+            (None, None) => rel
+                .ancestors()
+                .skip(1)
+                .find_map(|dir| Some((folder_spelling.get(dir)?, rel.strip_prefix(dir).ok()?)))
+                .map(|(dir, rest)| local_root.join(dir).join(rest))
+                .unwrap_or_else(|| local_root.join(rel)),
+        };
         let in_remote = remote_map.contains_key(rel);
         let in_local = local_set.contains(rel);
         let in_db = db_set.contains(rel);
@@ -312,6 +347,21 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
         }
         if propagate::is_busy(&busy, &local_path) {
             continue;
+        }
+        // Behind a link, which the walk does not follow: not deleted here
+        // (it was synced by a version that did follow it, or the user moved
+        // the folder away and left a link), nor missing.
+        if !in_local && crosses_symlink(local_root, &local_path) {
+            continue;
+        }
+        // The server's file is now spelled the other way: its row follows,
+        // every task looks it up by the server's spelling.
+        if let Some(tracked) = tracked_path.filter(|t| *t != local_path) {
+            let tracked = tracked.to_string_lossy().to_string();
+            mount
+                .inventory
+                .rename_path(&tracked, &path_str)
+                .context("Failed to respell a file in the inventory")?;
         }
 
         match (in_db, in_local, in_remote) {
@@ -348,8 +398,18 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
                     mount.task_queue.enqueue(download_payload(local_path, rf)).await?;
                 }
             }
-            // Deleted from server (still local) → keep local copy, forget tracking
+            // Deleted from server (still local) → keep the local copy; only
+            // one with changes the server never had goes back up
             (true, true, false) => {
+                let Some(db_entry) = db_map.get(rel) else { continue };
+                if db_entry.is_gone_from_server() && !db_entry.is_locally_modified(&local_path) {
+                    continue;
+                }
+                if db_entry.is_synced_copy(&local_path) {
+                    tracing::info!(target: "drive::sync", path = %rel.display(), "Deleted on the server, keeping the local copy without sending it back");
+                    mount.inventory.set_gone_from_server(db_entry, true)?;
+                    continue;
+                }
                 mount
                     .inventory
                     .batch_delete_by_path(vec![&path_str])
@@ -405,50 +465,59 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
                     mount.task_queue.enqueue(payload).await?;
                 }
             }
-            // Exists on both sides but not tracked → mark as synced in DB (no
-            // transfer needed). Sizes that differ mean two different files:
-            // the user picks one, as for an edit on both sides.
+            // Exists on both sides but not tracked → one file, marked as
+            // synced in DB, or two: the user picks one, as for an edit on
+            // both sides.
             (false, true, true) => {
                 if let (Some(rf), Some(uuid)) = (remote_map.get(rel), drive_uuid) {
-                    let local_size = std::fs::metadata(&local_path).ok().map(|m| m.len());
-                    // A listed size is final only once the upload is done.
-                    let differs = !is_uploading(rf) && local_size.is_some_and(|len| len != rf.size as u64);
-                    let parse_ts = |s: &str| -> i64 {
-                        chrono::DateTime::parse_from_rfc3339(s).map(|dt| dt.timestamp()).unwrap_or(0)
-                    };
-                    let entry = MetadataEntry::new(uuid, &path_str, false)
-                        .with_created_at(parse_ts(&rf.created_at))
-                        .with_updated_at(parse_ts(&rf.updated_at))
-                        .with_etag(rf.primary_entity.clone().unwrap_or_default())
-                        .with_size(rf.size)
-                        .with_local_mtime(crate::inventory::local_mtime_secs(&local_path));
-                    mount
-                        .inventory
-                        .upsert(&entry)
-                        .context("Failed to mark existing file as synced in inventory")?;
-                    if differs {
-                        tracing::warn!(
-                            target: "drive::sync",
-                            path = %rel.display(),
-                            local_size,
-                            remote_size = rf.size,
-                            "Conflict detected: a file not yet synced differs between local and remote"
-                        );
-                        mount
-                            .inventory
-                            .mark_as_conflicted(
-                                &path_str,
-                                Some(crate::inventory::ConflictState::Pending),
-                            )
-                            .context("Failed to persist conflict state in inventory")?;
-                        crate::utils::toast::send_conflict_toast(&mount.id, &local_path, None);
-                        mount.task_queue.notifier().notify();
+                    // The server has no content to compare with yet: this
+                    // file's own upload most of the time.
+                    if is_uploading(rf) {
+                        continue;
+                    }
+                    match untracked::same_at_a_glance(&local_path, rf) {
+                        Ok(Some(same)) => {
+                            untracked::track(&mount.inventory, uuid, &local_path, rf, same)?;
+                            if !same {
+                                tracing::warn!(
+                                    target: "drive::sync",
+                                    path = %rel.display(),
+                                    remote_size = rf.size,
+                                    "Conflict detected: a file not yet synced differs between local and remote"
+                                );
+                                crate::utils::toast::queue_conflict_toast(&mount.id, &local_path);
+                                mount.task_queue.notifier().notify();
+                            }
+                        }
+                        // Same size, changed at different times: the download
+                        // task compares them, and only transfers what that takes.
+                        Ok(None) => {
+                            mount.task_queue.enqueue(download_payload(local_path, rf)).await?;
+                        }
+                        // Gone since the walk: the next sync sees it.
+                        Err(e) => {
+                            tracing::debug!(target: "drive::sync", path = %rel.display(), error = %format_args!("{e:#}"), "Skipping a file that cannot be read");
+                        }
                     }
                 }
             }
             // Already tracked and present everywhere → check for modifications
             (true, true, true) => {
                 if let (Some(db_entry), Some(rf)) = (db_map.get(rel), remote_map.get(rel)) {
+                    if db_entry.is_gone_from_server() {
+                        // Restored from the server's trash: synced as before.
+                        mount.inventory.set_gone_from_server(db_entry, false)?;
+                    }
+                    // The user chose this version over the server's, and the
+                    // upload did not get through (paused, app quit, refused):
+                    // queue it again (a no-op while it is still queued).
+                    if db_entry.conflict_state == Some(crate::inventory::ConflictState::Override) {
+                        mount
+                            .task_queue
+                            .enqueue(TaskPayload::upload(local_path).with_force_override(true))
+                            .await?;
+                        continue;
+                    }
                     // Files with an unresolved conflict are frozen: no transfer
                     // until the user resolves them.
                     if db_entry.conflict_state.is_some() {
@@ -483,11 +552,7 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
                                 Some(crate::inventory::ConflictState::Pending),
                             )
                             .context("Failed to persist conflict state in inventory")?;
-                        crate::utils::toast::send_conflict_toast(
-                            &mount.id,
-                            &local_path,
-                            None,
-                        );
+                        crate::utils::toast::queue_conflict_toast(&mount.id, &local_path);
                         mount.task_queue.notifier().notify();
                         continue;
                     }
@@ -565,6 +630,7 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
                 |rel| !ignore.is_match(local_root.join(rel)),
             );
             for unit in units {
+                let unit = spelling.get(&unit).or(folder_spelling.get(&unit)).unwrap_or(&unit);
                 mount.task_queue.enqueue(TaskPayload::delete(local_root.join(unit))).await?;
             }
         }
@@ -704,6 +770,10 @@ fn walk_dir_recursive(dir: &Path, device: Option<u64>, files: &mut Vec<PathBuf>)
     for entry in std::fs::read_dir(dir).context("Failed to read directory")? {
         let entry = entry?;
         let path = entry.path();
+        // Links are not followed: see `crosses_symlink`.
+        if entry.file_type()?.is_symlink() {
+            continue;
+        }
         if path.is_dir() {
             if device.is_some() && device_of(&path) != device {
                 tracing::debug!(target: "drive::sync", path = %path.display(), "Not scanning a volume mounted inside the sync folder");

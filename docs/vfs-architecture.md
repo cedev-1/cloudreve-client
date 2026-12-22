@@ -185,6 +185,9 @@ do (`locales/app.yaml`, `mountError*`).
   `StatusSummary::mount_errors`; a notification is shown. Its `Vfs` still runs,
   so drafts from the last session keep uploading. "Retry" (`resume_sync`)
   remounts and clears the error.
+- A mirror drive whose sync folder cannot be opened, or is no longer the one
+  that was synced (`drive::sync_root` in `cloudreve-sync`), is kept and
+  reported the same way.
 
 ## Refreshing open windows
 

@@ -8,6 +8,8 @@ When you add a drive, you choose how its files are kept on your computer:
 - **Download everything** — every file is copied to your computer and kept in sync. Files open without internet, but use as much disk space as your cloud.
 - **Files on demand** (Beta) — all your files and folders show up in the drive folder right away, but they use no disk space until you open them. Opening a file downloads it; files you opened recently stay on your computer, so they open instantly next time.
 
+The drive's folder cannot be your home folder itself, nor any folder that holds the app's own data (`~/.cloudreve`), which includes your sign-in: pick or create a folder inside your home folder.
+
 The choice is made when you add the drive and cannot be changed afterwards. To switch, remove the drive and add it again (your files stay in the cloud).
 
 ## What to expect
@@ -22,6 +24,16 @@ The choice is made when you add the drive and cannot be changed afterwards. To s
 - **Finder tags and other file metadata** (macOS) and file-manager view settings are kept on this computer only and are forgotten when the app quits.
 - **Removing the drive** empties the folder on this computer; your files stay in the cloud. If some changes are not uploaded yet, the app warns you first.
 
+## A "Download everything" drive on a folder that already has files
+
+The files already in the folder are matched with those in your cloud by name:
+
+- **Only on one side**: uploaded, or downloaded.
+- **The same file on both sides**: kept, nothing is transferred. When the sizes match but not the modification dates, the app compares the contents: small files entirely, large ones (over 768 KB) at their start, middle and end, so it does not have to download them again.
+- **Two different files with the same name**: neither is replaced. The popup lists them and lets you keep your version, the cloud's, or both.
+
+The same applies later, whenever a file arrives under a name already taken on the other side. On macOS, a name with accents is the same whichever of the two ways of writing accents it uses.
+
 ## Deleting and renaming in a "Download everything" drive
 
 This follows the drive's **Delete and rename in the cloud too** switch, on by default when you add a drive and changeable at any time in **Settings › Drives**. Drives added with an older version keep it off until you turn it on: an update never starts deleting in your cloud by itself. When it is off, nothing you delete here is deleted from your cloud, and a renamed file is uploaded again under its new name. When it is on:
@@ -30,7 +42,27 @@ This follows the drive's **Delete and rename in the cloud too** switch, on by de
 - **Renaming or moving** a file or folder inside the drive renames or moves it in your cloud (no second copy under the new name). A rename made while the app was closed is applied as a delete of the old name plus an upload of the new one; the old version stays in the trash.
 - **Changed elsewhere first**: if a file you deleted here was changed on the server since it was last synced, the server's version wins: it is downloaded back instead of deleted.
 - **Many files at once**: deleting 200 files or more at once, or more than half of the drive, looks like an accident. Nothing is deleted from your cloud and you get a notification; if it was intended, delete them on the web interface.
-- Nothing is deleted from your cloud while the drive is paused (deletions made meanwhile are sent when it resumes), nor when the sync folder itself is missing (an unplugged disk, a folder deleted or moved away). Ignored files (system junk, your ignore patterns) never cause a deletion.
+- Nothing is deleted from your cloud while the drive is paused (deletions made meanwhile are sent when it resumes), nor when the sync folder itself is missing (an unplugged disk, a folder deleted or moved away): see below. Ignored files (system junk, your ignore patterns) never cause a deletion.
+
+### Deleting in the cloud
+
+A file deleted from the web or another device while the app is running and connected is deleted from this computer too, unless you changed it since it was last synced.
+
+If it was deleted while the app was closed or offline, the copy on this computer is **kept**, because it may be the last one, but it is not sent back to your cloud. Delete it here if you no longer need it. If you do want it back in your cloud, save it again or rename it: it is then uploaded as a new file. A file you had already changed is uploaded by itself.
+
+### What is not synced
+
+Symbolic links inside the folder are not followed: neither a linked folder's content nor a linked file is sent to your cloud. If you replace a synced folder with a link to it, its copy in the cloud stays there and simply stops being updated.
+
+### When the sync folder is missing
+
+If the folder of a "Download everything" drive is gone, or is suddenly another, empty folder (a disk that is not mounted), the drive stops and says so, with a **Retry** button. Nothing is deleted in your cloud and nothing is downloaded to the wrong disk. Plug the disk back in, or put the folder back: the drive starts again within five minutes, or right away with **Retry**. If the folder is gone for good, remove the drive and add it again.
+
+Emptying the folder yourself is different: the folder is still the same one, so your deletions are sent to your cloud as described above, even if the app was closed.
+
+## Pausing
+
+A paused drive stays paused until you resume it, also after quitting or restarting the app. While it is paused, the folder of a "Files on demand" drive is empty; a "Download everything" drive keeps its files but does not sync them.
 
 ## Requirements
 

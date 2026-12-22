@@ -9,6 +9,8 @@
 //! uses part of the harness, so dead_code warnings are suppressed.
 #![allow(dead_code)]
 
+pub mod cloud;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -220,6 +222,8 @@ impl TestEnv {
             ignore_patterns,
             max_file_size_mb,
             sse_client_id: Uuid::new_v4().to_string(),
+            // What `Mount::start` records, for the envs that skip it.
+            sync_root_id: cloudreve_sync::drive::sync_root::root_id(&sync_dir),
             mode,
             ..Default::default()
         };

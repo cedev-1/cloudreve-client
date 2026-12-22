@@ -7,12 +7,12 @@ use crate::tasks::remote_ops::RemoteOps;
 use crate::tasks::types::{TaskKind, TaskPayload, TaskProgress};
 use crate::tasks::upload::UploadTask;
 use anyhow::{Context, Result, anyhow};
-use cloudreve_api::Client;
+use cloudreve_api::{ApiError, Client};
 use dashmap::DashMap;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::{
     Mutex, Notify, Semaphore,
     mpsc::{self, UnboundedReceiver, UnboundedSender},
@@ -49,6 +49,45 @@ fn without_offline_flags(state: Option<&Value>) -> Option<Value> {
         }
     }
     Some(state)
+}
+
+/// `custom_state` of a failed download: the server lists the file but no
+/// longer has its content. Only a new version can change that.
+const CONTENT_MISSING_KEY: &str = "content_missing";
+/// `custom_state` of a failed download: how many times in a row this version
+/// failed for a reason that can pass (an error page, a cut transfer, an
+/// expired link, a full disk).
+const FAILURES_KEY: &str = "failures";
+
+/// What a download that failed for good (this time) remembers for the syncs
+/// to come: see `retry_delay_secs`.
+fn failed_download_state(state: Option<&Value>, err: &anyhow::Error) -> Value {
+    let mut state = without_offline_flags(state).filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+    // 40081, "Entity not exist".
+    let missing = err
+        .chain()
+        .any(|cause| matches!(cause.downcast_ref::<ApiError>(), Some(ApiError::BatchError { .. })));
+    if missing {
+        state[CONTENT_MISSING_KEY] = Value::Bool(true);
+    } else {
+        state[FAILURES_KEY] = serde_json::json!(failures(Some(&state)) + 1);
+    }
+    state
+}
+
+fn failures(state: Option<&Value>) -> u64 {
+    state.and_then(|s| s.get(FAILURES_KEY)).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// How long after failing `failures` times in a row a download may be tried
+/// again: at the next sync the first time, then after 10 minutes, 20, ... up
+/// to 6 hours, so a lasting problem does not fill the task list every five
+/// minutes.
+fn retry_delay_secs(failures: u64) -> i64 {
+    match failures {
+        0 | 1 => 0,
+        n => (600i64 << (n - 2).min(6)).min(6 * 3600),
+    }
 }
 
 /// Whether a replayed task touches an ignored path: its own, or the source
@@ -104,6 +143,11 @@ pub struct TaskQueue {
     /// it runs, so one queued while it was on, then replayed after it was
     /// turned off (reconnection, next launch), touches nothing.
     propagate_deletes: AtomicBool,
+    /// The folder the drive started on (`drive::sync_root::root_id`), 0 when
+    /// not known. See `check_sync_root`.
+    sync_root_id: AtomicU64,
+    /// Whether the previous run's tasks were replayed (once per queue).
+    leftovers_resumed: AtomicBool,
 }
 
 impl TaskQueue {
@@ -157,11 +201,13 @@ impl TaskQueue {
             task_paths: DashMap::new(),
             ignore: std::sync::RwLock::new(ignore.clone()),
             propagate_deletes: AtomicBool::new(propagate_deletes),
+            sync_root_id: AtomicU64::new(0),
+            leftovers_resumed: AtomicBool::new(false),
         });
 
         queue.spawn_dispatcher(command_rx).await;
         if resume_on_start
-            && let Err(err) = queue.resume_incomplete_tasks(ignore).await
+            && let Err(err) = queue.resume_leftover_tasks(ignore).await
         {
             warn!(
                 target: "tasks::queue",
@@ -171,6 +217,33 @@ impl TaskQueue {
             );
         }
         queue
+    }
+
+    /// `resume_incomplete_tasks`, once: when the queue is built, or when the
+    /// drive comes up later (its folder was missing at launch).
+    pub async fn resume_leftover_tasks(self: &Arc<Self>, ignore: &IgnoreMatcher) -> Result<()> {
+        if self.leftovers_resumed.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.resume_incomplete_tasks(ignore).await
+    }
+
+    /// See the `sync_root_id` field.
+    pub fn set_sync_root_id(&self, id: Option<u64>) {
+        self.sync_root_id.store(id.unwrap_or(0), Ordering::SeqCst);
+    }
+
+    /// The disk can be unplugged between two tasks, before anything else
+    /// notices: a download would then create the folder again on the system
+    /// disk. Reported as a connection error, so the task is parked and
+    /// replayed once the folder is back.
+    fn check_sync_root(&self) -> Result<()> {
+        let expected = self.sync_root_id.load(Ordering::SeqCst);
+        match crate::drive::sync_root::root_id(&self.sync_path) {
+            Some(current) if expected == 0 || current == expected => Ok(()),
+            _ => Err(std::io::Error::from(std::io::ErrorKind::NotConnected))
+                .with_context(|| format!("Sync folder is not reachable: {}", self.sync_path.display())),
+        }
     }
 
     /// See the `ignore` field.
@@ -213,21 +286,24 @@ impl TaskQueue {
         &self.drive_id
     }
 
-    pub async fn enqueue(&self, payload: TaskPayload) -> Result<String> {
+    pub async fn enqueue(&self, mut payload: TaskPayload) -> Result<String> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(anyhow!("task queue is shutting down"));
         }
 
-        // A download that permanently failed for this exact remote version
-        // (same etag) will fail again: don't re-enqueue it on every sync.
-        // A new etag (remote file changed) makes it eligible again, and
-        // force_override (explicit user action) always bypasses this.
+        // A download whose content the server no longer has, for this exact
+        // remote version (same etag), will fail again: don't re-enqueue it on
+        // every sync. A new etag (remote file changed) makes it eligible
+        // again, and force_override (explicit user action) always bypasses
+        // this. One that failed for a reason that can pass is tried again,
+        // less and less often (`retry_delay_secs`).
         if payload.kind == TaskKind::Download && !payload.force_override {
             if let Some(etag) = payload
                 .custom_state
                 .as_ref()
                 .and_then(|s| s.get("remote_etag"))
                 .and_then(|v| v.as_str())
+                .map(str::to_string)
             {
                 let latest = self.inventory.latest_task_for_path(
                     &self.drive_id,
@@ -240,15 +316,26 @@ impl TaskQueue {
                         .as_ref()
                         .and_then(|s| s.get("remote_etag"))
                         .and_then(|v| v.as_str());
-                    if prev.status == TaskStatus::Failed && prev_etag == Some(etag) {
-                        debug!(
-                            target: "tasks::queue",
-                            drive = %self.drive_id,
-                            path = %payload.local_path_display(),
-                            etag = %etag,
-                            "Skipping download: already failed permanently for this remote version"
-                        );
-                        return Ok(prev.id);
+                    if prev.status == TaskStatus::Failed && prev_etag == Some(etag.as_str()) {
+                        let state = prev.custom_state.as_ref();
+                        let missing = state.is_some_and(|s| s.get(CONTENT_MISSING_KEY).is_some());
+                        let failed = failures(state);
+                        let waited = chrono::Utc::now().timestamp() - prev.updated_at;
+                        if missing || waited < retry_delay_secs(failed) {
+                            debug!(
+                                target: "tasks::queue",
+                                drive = %self.drive_id,
+                                path = %payload.local_path_display(),
+                                etag = %etag,
+                                missing,
+                                failed,
+                                "Skipping download: already failed for this remote version"
+                            );
+                            return Ok(prev.id);
+                        }
+                        if let Some(state) = payload.custom_state.as_mut() {
+                            state[FAILURES_KEY] = serde_json::json!(failed);
+                        }
                     }
                 }
             }
@@ -891,6 +978,8 @@ impl TaskQueue {
                     TaskUpdate {
                         status: Some(TaskStatus::Failed),
                         error: Some(Some(format!("{:?}", err))),
+                        custom_state: (task.payload.kind == TaskKind::Download)
+                            .then(|| Some(failed_download_state(task.payload.custom_state.as_ref(), &err))),
                         ..Default::default()
                     },
                 ) {
@@ -921,6 +1010,7 @@ impl TaskQueue {
             "Executing task"
         );
 
+        self.check_sync_root()?;
         match &task.payload.kind {
             TaskKind::Upload => {
                 let mut task_executor = UploadTask::new(
@@ -1197,4 +1287,16 @@ enum QueueCommand {
 pub struct QueuedTask {
     pub task_id: String,
     pub payload: TaskPayload,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_download_that_keeps_failing_is_tried_less_and_less_often() {
+        let minutes: Vec<i64> = (1..=9).map(|n| retry_delay_secs(n) / 60).collect();
+        assert_eq!(minutes, vec![0, 10, 20, 40, 80, 160, 320, 360, 360]);
+        assert_eq!(retry_delay_secs(10_000), 21_600);
+    }
 }

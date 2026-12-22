@@ -74,8 +74,8 @@
 //!   not all known deletes only the known files and downloads the rest.
 //! - **The sync folder must be there.** A vanished sync folder (unmounted
 //!   volume, deleted folder) makes every file look deleted: nothing is
-//!   deleted then, live or offline (`walk_local` refuses to scan it, and
-//!   the executors refuse to run).
+//!   deleted then, live or offline (see `drive::sync_root`; the task queue
+//!   refuses to run anything either).
 //! - **Paused or removed drives** delete nothing: the watcher is stopped,
 //!   `full_sync` and `perform_sync` return early, and pausing cancels the
 //!   queued tasks (the next sync recomputes them from the inventory).
@@ -286,12 +286,12 @@ impl Mount {
             return Ok(uploads);
         }
         let sync_root = self.get_sync_path().await;
-        if !sync_root.is_dir() {
+        if let Err(e) = self.check_sync_root().await {
             tracing::warn!(
                 target: "drive::propagate",
                 id = %self.id,
-                path = %sync_root.display(),
-                "Sync folder is not reachable: not deleting anything on the server"
+                error = %format_args!("{e:#}"),
+                "Not deleting anything on the server"
             );
             return Ok(Vec::new());
         }

@@ -11,7 +11,11 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use cloudreve_api::{Client, api::ExplorerApi, models::explorer::FileURLService};
+use cloudreve_api::{
+    Client,
+    api::ExplorerApi,
+    models::explorer::{FileResponse, file_type, metadata::UPLOAD_SESSION_ID},
+};
 use dashmap::DashMap;
 use futures::StreamExt;
 use tokio::io::AsyncWriteExt;
@@ -20,14 +24,15 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    drive::utils::{is_inside, local_path_to_cr_uri},
+    drive::utils::{crosses_symlink, is_inside, local_path_to_cr_uri},
     events::SummaryNotifier,
     inventory::{local_mtime_secs, ConflictState, FileMetadata, InventoryDb, MetadataEntry},
     tasks::queue::QueuedTask,
-    utils::{disk_space, toast::send_conflict_toast},
+    utils::{disk_space, toast::queue_conflict_toast},
 };
 
 use super::types::TaskProgress;
+use super::untracked;
 
 /// How long a download may wait for a connection, and for the next byte: a
 /// server gone silent fails the task instead of holding its worker forever.
@@ -217,6 +222,12 @@ impl<'a> DownloadTask<'a> {
             anyhow::bail!("refusing to download outside the sync folder: {}", local_path.display());
         }
 
+        // Nor through a link, wherever it leads.
+        if crosses_symlink(&self.sync_path, &local_path) {
+            info!(target: "tasks::download", task_id = %self.task.task_id, path = %local_path.display(), "Skipping download: a symbolic link is in the way");
+            return Ok(());
+        }
+
         // Compute remote URI
         let uri = local_path_to_cr_uri(local_path.clone(), self.sync_path.clone(), self.remote_base.clone())
             .context("failed to compute remote URI")?
@@ -251,7 +262,7 @@ impl<'a> DownloadTask<'a> {
                 let synced_copy = self
                     .inventory_meta
                     .as_ref()
-                    .is_some_and(|meta| !meta.is_locally_modified(&local_path));
+                    .is_some_and(|meta| meta.is_synced_copy(&local_path));
                 if local_path.exists() && !local_path.is_dir() && !synced_copy {
                     info!(target: "tasks::download", task_id = %self.task.task_id, path = %local_path.display(), "Keeping a local file the server never had in this state");
                 } else if local_path.exists() && !local_path.is_dir() {
@@ -289,6 +300,13 @@ impl<'a> DownloadTask<'a> {
             Err(e) => return Err(anyhow::Error::from(e).context("failed to get remote file info")),
         };
 
+        // A local file never synced from here is in the way: this download
+        // must not replace it. Before the size limit, which is about what to
+        // transfer (see `tasks::untracked`: at most a few samples).
+        if self.inventory_meta.is_none() && !self.task.payload.force_override && local_path.exists() {
+            return self.settle_untracked(&local_path, &uri, &file_info).await;
+        }
+
         // Check if the remote file exceeds the drive's size limit
         if self.max_file_size_mb > 0 {
             let max_bytes = self.max_file_size_mb * 1024 * 1024;
@@ -308,7 +326,9 @@ impl<'a> DownloadTask<'a> {
         // If the local inventory already tracks this exact remote entity (same etag),
         // the file is already in sync — skip the download to avoid a needless
         // re-download that would generate FS events and trigger a re-upload loop.
-        if let Some(ref meta) = self.inventory_meta {
+        // Not when the user picked the server's version of a conflict: the etag
+        // says nothing about what the local file holds then.
+        if let Some(meta) = self.inventory_meta.as_ref().filter(|_| !self.task.payload.force_override) {
             if let Some(ref remote_etag) = file_info.primary_entity {
                 if !meta.etag.is_empty() && meta.etag == *remote_etag {
                     debug!(target: "tasks::download", task_id = %self.task.task_id, path = %local_path.display(), "Local file already matches remote etag, skipping download");
@@ -322,7 +342,7 @@ impl<'a> DownloadTask<'a> {
         // `force_override` is set when the user explicitly resolved the conflict.
         if !self.task.payload.force_override {
             if let Some(ref meta) = self.inventory_meta {
-                if matches!(meta.conflict_state, Some(ConflictState::Pending)) {
+                if meta.conflict_state.is_some() && local_path.exists() {
                     info!(target: "tasks::download", task_id = %self.task.task_id, path = %local_path.display(), "Skipping download: file has an unresolved conflict");
                     return Ok(());
                 }
@@ -338,7 +358,7 @@ impl<'a> DownloadTask<'a> {
                             warn!(target: "tasks::download", error = ?e, "Failed to mark conflict");
                         }
                     }
-                    send_conflict_toast(self.drive_id, &local_path, None);
+                    queue_conflict_toast(self.drive_id, &local_path);
                     return Ok(());
                 }
             }
@@ -364,19 +384,8 @@ impl<'a> DownloadTask<'a> {
         self.remote_file_info = Some(file_info);
 
         // Get download URL
-        let mut request = FileURLService::default();
-        request.uris.push(uri.clone());
-        if let Some(entity) = self.remote_file_info.as_ref().and_then(|f| f.primary_entity.clone()) {
-            request.entity = Some(entity);
-        }
-
-        let url_res = self.cr_client.get_file_url(&request).await.context("failed to get download URL")?;
-        let download_url = {
-            let raw = url_res.urls.first().context("no download URL")?.url.clone();
-            // The server may point its own content URLs at its internally
-            // configured SiteURL (e.g. http://localhost:5212/...).
-            self.cr_client.rewrite_url_origin(&raw)
-        };
+        let entity = self.remote_file_info.as_ref().and_then(|f| f.primary_entity.clone());
+        let download_url = untracked::download_url(&self.cr_client, &uri, entity).await?;
 
         debug!(target: "tasks::download", task_id = %self.task.task_id, url = %cloudreve_api::redact::redact_url(&download_url), size = file_size, "Got download URL");
 
@@ -411,6 +420,10 @@ impl<'a> DownloadTask<'a> {
         match result {
             Ok(()) => {
                 reporter.on_progress(&tracker.create_update());
+                if self.changed_meanwhile(&local_path) {
+                    std::fs::remove_file(&temp_path).ok();
+                    return self.keep_change_made_meanwhile(&local_path);
+                }
                 // No event blocking here: the watcher's events for this write
                 // reach `perform_sync`, whose inventory check (recorded just
                 // below, long before the watcher's 2 s debounce) recognises
@@ -445,6 +458,51 @@ impl<'a> DownloadTask<'a> {
                 Err(e)
             }
         }
+    }
+
+    /// The local file was there first: adopts it if it is the server's, else
+    /// leaves the choice to the user.
+    async fn settle_untracked(&self, local_path: &std::path::Path, uri: &str, remote: &FileResponse) -> Result<()> {
+        let uploading = remote.metadata.as_ref().is_some_and(|m| m.contains_key(UPLOAD_SESSION_ID));
+        if remote.file_type == file_type::FOLDER || uploading {
+            info!(target: "tasks::download", task_id = %self.task.task_id, path = %local_path.display(), uploading, "Skipping download: a local file is in the way");
+            return Ok(());
+        }
+        let same = untracked::is_same_file(&self.cr_client, local_path, uri, remote).await?;
+        let drive = Uuid::parse_str(self.drive_id).context("invalid drive_id")?;
+        untracked::track(&self.inventory, drive, local_path, remote, same)?;
+        if same {
+            info!(target: "tasks::download", task_id = %self.task.task_id, path = %local_path.display(), "The local file is the server's: tracked as synced");
+        } else {
+            warn!(target: "tasks::download", task_id = %self.task.task_id, path = %local_path.display(), "Conflict detected: a local file never synced differs from the server's");
+            queue_conflict_toast(self.drive_id, local_path);
+        }
+        Ok(())
+    }
+
+    /// The user created or saved the file while its content was coming in.
+    fn changed_meanwhile(&self, local_path: &std::path::Path) -> bool {
+        if self.task.payload.force_override {
+            return false;
+        }
+        match &self.inventory_meta {
+            Some(meta) => meta.is_locally_modified(local_path),
+            None => local_path.exists(),
+        }
+    }
+
+    fn keep_change_made_meanwhile(&self, local_path: &std::path::Path) -> Result<()> {
+        warn!(target: "tasks::download", task_id = %self.task.task_id, path = %local_path.display(), "Conflict detected: local file changed while the server's was being downloaded");
+        if self.inventory_meta.is_some() {
+            let path_str = local_path.to_str().context("invalid path")?;
+            self.inventory.mark_as_conflicted(path_str, Some(ConflictState::Pending))?;
+        } else {
+            let remote = self.remote_file_info.as_ref().context("remote file info not available")?;
+            let drive = Uuid::parse_str(self.drive_id).context("invalid drive_id")?;
+            untracked::track(&self.inventory, drive, local_path, remote, false)?;
+        }
+        queue_conflict_toast(self.drive_id, local_path);
+        Ok(())
     }
 
     async fn download_to_temp(

@@ -1,10 +1,10 @@
 use std::{path::PathBuf, str::FromStr, sync::Arc, time::SystemTime};
 
 use crate::events::SummaryNotifier;
-use crate::utils::toast::send_conflict_toast;
+use crate::utils::toast::queue_conflict_toast;
 use crate::{
-    drive::utils::local_path_to_cr_uri,
-    inventory::{local_mtime_secs, ConflictState, FileMetadata, InventoryDb, MetadataEntry},
+    drive::utils::{crosses_symlink, local_path_to_cr_uri},
+    inventory::{ConflictState, FileMetadata, InventoryDb, MetadataEntry, NEVER_SYNCED_ETAG},
     tasks::queue::QueuedTask,
     uploader::{ProgressCallback, ProgressUpdate, UploadParams, Uploader, UploaderConfig},
 };
@@ -14,7 +14,7 @@ use cloudreve_api::{
     ApiError, Client,
     api::ExplorerApi,
     error::ErrorCode,
-    models::explorer::{CreateFileService, FileResponse, FileUpdateService, file_type},
+    models::explorer::{CreateFileService, FileResponse, FileUpdateService, file_type, metadata::UPLOAD_SESSION_ID},
 };
 use dashmap::DashMap;
 use tokio_util::sync::CancellationToken;
@@ -22,6 +22,17 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::types::TaskProgress;
+use super::untracked;
+
+/// The server refused because a file already has this name.
+fn is_name_taken(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ApiError>(),
+            Some(ApiError::ApiError { code, .. }) if *code == ErrorCode::ObjectExisted as i32
+        )
+    })
+}
 
 pub struct InMemoryProgressReporter {
     task_id: String,
@@ -130,12 +141,42 @@ impl<'a> UploadTask<'a> {
             return Ok(());
         }
 
+        if crosses_symlink(&self.sync_path, &self.task.payload.local_path) {
+            info!(target: "tasks::upload", task_id = %self.task.task_id, path = %self.task.payload.local_path_display(), "Skipping upload: behind a symbolic link");
+            return Ok(());
+        }
+
         let is_directory = local_info.is_directory;
         let file_size = local_info.file_size;
         self.local_info = Some(local_info);
 
         let path_str = self.task.payload.local_path.to_str().context("invalid path")?;
         self.inventory_meta = self.inventory.query_by_path(path_str).context("failed to query inventory")?;
+
+        // Deleted on the server, then changed here: a new file, with no
+        // version there to replace.
+        if self.inventory_meta.as_ref().is_some_and(|m| m.is_gone_from_server()) {
+            self.inventory_meta = None;
+        }
+
+        // Whatever queued this upload (a save, a task left from before): while
+        // the user has not picked a version, neither may replace the other.
+        let unresolved = self
+            .inventory_meta
+            .as_ref()
+            .is_some_and(|m| matches!(m.conflict_state, Some(ConflictState::Pending)));
+        if unresolved && !self.task.payload.force_override {
+            info!(target: "tasks::upload", task_id = %self.task.task_id, path = %self.task.payload.local_path_display(), "Skipping upload: file has an unresolved conflict");
+            return Ok(());
+        }
+        // Saved again right after the user picked the server's version, which
+        // is not here yet: two different files once more.
+        if self.previous_version() == NEVER_SYNCED_ETAG && !self.task.payload.force_override {
+            warn!(target: "tasks::upload", task_id = %self.task.task_id, path = %self.task.payload.local_path_display(), "Conflict detected: edited while the server version is being fetched");
+            self.inventory.mark_as_conflicted(path_str, Some(ConflictState::Pending))?;
+            queue_conflict_toast(self.drive_id, &self.task.payload.local_path);
+            return Ok(());
+        }
 
         let upload_res = match (
             is_directory,
@@ -148,7 +189,48 @@ impl<'a> UploadTask<'a> {
             (false, false, _) => self.upload_file_with_uploader().await,
         };
 
+        // The name is taken by a file this computer never saw: not this
+        // upload's to replace.
+        let name_taken = upload_res.as_ref().is_err_and(is_name_taken);
+        if name_taken && self.inventory_meta.is_none() && !self.task.payload.force_override {
+            return self.settle_untracked(upload_res).await;
+        }
+
         self.handle_error(upload_res).await
+    }
+
+    /// Adopts the server's file if it is this one (an upload that landed
+    /// without its answer), else leaves the choice to the user.
+    async fn settle_untracked(&mut self, refused: Result<()>) -> Result<()> {
+        let local_path = self.task.payload.local_path.clone();
+        let uri = local_path_to_cr_uri(local_path.clone(), self.sync_path.clone(), self.remote_base.clone())
+            .context("failed to compute remote URI")?
+            .to_string();
+        let remote = self.remote_info(uri.clone()).await?;
+        let uploading = remote.metadata.as_ref().is_some_and(|m| m.contains_key(UPLOAD_SESSION_ID));
+        if remote.file_type == file_type::FOLDER || uploading {
+            return refused;
+        }
+        let same = untracked::is_same_file(&self.cr_client, &local_path, &uri, &remote).await?;
+        let drive = Uuid::from_str(self.drive_id).context("invalid drive_id")?;
+        untracked::track(&self.inventory, drive, &local_path, &remote, same)?;
+        if !same {
+            warn!(target: "tasks::upload", task_id = %self.task.task_id, path = %local_path.display(), "Conflict detected: the server has another file under this name");
+            queue_conflict_toast(self.drive_id, &local_path);
+        }
+        Ok(())
+    }
+
+    async fn remote_info(&self, uri: String) -> Result<FileResponse> {
+        self.cr_client
+            .get_file_info(&cloudreve_api::models::explorer::GetFileInfoService {
+                uri: Some(uri),
+                id: None,
+                extended: None,
+                folder_summary: None,
+            })
+            .await
+            .context("failed to get remote file info")
     }
 
     async fn handle_error(&mut self, r: Result<()>) -> Result<()> {
@@ -176,15 +258,20 @@ impl<'a> UploadTask<'a> {
                         warn!(target: "tasks::upload", error = ?mark_err, "Failed to mark conflict");
                     }
 
-                    send_conflict_toast(
-                        self.drive_id,
-                        &self.task.payload.local_path,
-                        None,
-                    );
+                    queue_conflict_toast(self.drive_id, &self.task.payload.local_path);
                 }
 
                 Err(e)
             }
+        }
+    }
+
+    /// The server version this upload replaces, checked by the server; empty
+    /// for a new file, or when the user chose to override the server's.
+    fn previous_version(&self) -> String {
+        match &self.inventory_meta {
+            Some(meta) if !matches!(meta.conflict_state, Some(ConflictState::Override)) => meta.etag.clone(),
+            _ => String::new(),
         }
     }
 
@@ -195,10 +282,8 @@ impl<'a> UploadTask<'a> {
             self.sync_path.clone(),
             self.remote_base.clone(),
         ).context("failed to compute remote URI")?.to_string();
-        let etag = self.inventory_meta.as_ref()
-            .ok_or_else(|| anyhow::anyhow!("inventory metadata required for clear_file_content but none found"))?
-            .etag.clone();
-        let res = self.cr_client.update_file(&FileUpdateService { uri, previous: Some(etag) }, Bytes::new()).await;
+        let previous = Some(self.previous_version()).filter(|v| !v.is_empty());
+        let res = self.cr_client.update_file(&FileUpdateService { uri, previous }, Bytes::new()).await;
         match res {
             Ok(file) => self.file_uploaded(&file),
             Err(e) => Err(e.into()),
@@ -220,15 +305,7 @@ impl<'a> UploadTask<'a> {
             self.remote_base.clone(),
         ).context("failed to compute remote URI")?.to_string();
 
-        let previous_version = if let Some(meta) = &self.inventory_meta {
-            if matches!(meta.conflict_state, Some(ConflictState::Override)) {
-                String::new()
-            } else {
-                meta.etag.clone()
-            }
-        } else {
-            String::new()
-        };
+        let previous_version = self.previous_version();
 
         let params = UploadParams {
             local_path: self.task.payload.local_path.clone(),
@@ -253,42 +330,7 @@ impl<'a> UploadTask<'a> {
             Arc::clone(&self.notifier),
         );
 
-        let upload_result = uploader.upload(params.clone(), progress).await;
-
-        match upload_result {
-            Err(e) if e.chain().any(|cause| {
-                matches!(
-                    cause.downcast_ref::<ApiError>(),
-                    Some(ApiError::ApiError { code, .. })
-                        if *code == ErrorCode::ObjectExisted as i32
-                )
-            }) => {
-                tracing::info!(
-                    target: "tasks::upload",
-                    task_id = %self.task.task_id,
-                    path = %self.task.payload.local_path_display(),
-                    "File already exists on server, retrying with overwrite"
-                );
-                let retry_params = UploadParams {
-                    overwrite: true,
-                    ..params
-                };
-                let retry_progress = InMemoryProgressReporter::new(
-                    self.task.task_id.clone(),
-                    Arc::clone(&self.progress_map),
-                    Arc::clone(&self.notifier),
-                );
-                let retry_config = UploaderConfig::default();
-                let retry_uploader = Uploader::new(
-                    self.cr_client.clone(),
-                    self.inventory.clone(),
-                    retry_config,
-                ).with_cancel_token(self.cancel_token.clone());
-                retry_uploader.upload(retry_params, retry_progress).await.context("upload failed (retry with overwrite)")?;
-            }
-            Err(e) => return Err(e).context("upload failed"),
-            Ok(()) => {}
-        }
+        uploader.upload(params, progress).await.context("upload failed")?;
 
         self.finalize_upload().await
     }
@@ -300,16 +342,7 @@ impl<'a> UploadTask<'a> {
             self.remote_base.clone(),
         ).context("failed to compute remote URI")?.to_string();
 
-        let file_info = self.cr_client
-            .get_file_info(&cloudreve_api::models::explorer::GetFileInfoService {
-                uri: Some(uri),
-                id: None,
-                extended: None,
-                folder_summary: None,
-            })
-            .await
-            .context("failed to get file info after upload")?;
-
+        let file_info = self.remote_info(uri).await.context("upload done, but not confirmed")?;
         self.file_uploaded(&file_info)
     }
 
@@ -348,12 +381,20 @@ impl<'a> UploadTask<'a> {
                 .map(|dt| dt.timestamp())
                 .unwrap_or(0)
         };
+        // The time read before the upload, not now: a save made meanwhile was
+        // not (all) sent, and must still show as a change.
+        let sent_mtime = self
+            .local_info
+            .as_ref()
+            .and_then(|info| info.last_modified)
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
         let entry = MetadataEntry::new(drive_id, local_path_str, is_folder)
             .with_created_at(parse_ts(&file.created_at))
             .with_updated_at(parse_ts(&file.updated_at))
             .with_etag(file.primary_entity.clone().unwrap_or_default())
             .with_size(file.size)
-            .with_local_mtime(local_mtime_secs(&self.task.payload.local_path));
+            .with_local_mtime(sent_mtime);
         self.inventory.upsert(&entry).context("failed to update inventory")?;
 
         Ok(())

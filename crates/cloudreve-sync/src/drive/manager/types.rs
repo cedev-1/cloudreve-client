@@ -9,6 +9,13 @@ pub struct DriveState {
     pub drives: Vec<DriveConfig>,
 }
 
+/// `DriveState` as it is in `drives.json`, entries unparsed: one this
+/// version cannot read neither hides the others nor gets lost.
+#[derive(Serialize, Deserialize, Default)]
+pub(super) struct SavedDrives {
+    pub drives: Vec<serde_json::Value>,
+}
+
 /// What the UI is told about a drive: a `DriveConfig` without its OAuth
 /// tokens (and the other fields no window shows). The webviews never need
 /// the tokens, and whatever reaches a web page is one injected script away
@@ -68,7 +75,7 @@ pub struct StatusSummary {
     /// counting rules.
     #[serde(default)]
     pub pending_uploads: HashMap<String, u64>,
-    /// On-demand drives whose folder is not mounted, by drive id: the
+    /// Drives whose folder could not be mounted or opened, by drive id: the
     /// plain-language reason and what to do (`Mount::mount_problem`).
     #[serde(default)]
     pub mount_errors: HashMap<String, String>,
@@ -198,7 +205,7 @@ pub struct DriveInfo {
     pub capacity: Option<CapacitySummary>,
     /// Full mirror vs. on-demand (D1)
     pub mode: DriveMode,
-    /// On-demand only: why the drive folder is not mounted, in plain
+    /// Why the drive folder could not be mounted or opened, in plain
     /// language (what happened and what to do), when `status` is
     /// `MountFailed`.
     pub mount_error: Option<String>,
@@ -230,7 +237,7 @@ pub enum DriveInfoStatus {
     CredentialExpired,
     /// Network connection is offline
     Offline,
-    /// On-demand drive whose folder could not be mounted: see
+    /// Drive whose folder could not be mounted or opened: see
     /// `DriveInfo::mount_error` for the explanation shown to the user.
     MountFailed,
 }

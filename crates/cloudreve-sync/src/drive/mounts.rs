@@ -2,6 +2,7 @@ use crate::drive::commands::{ManagerCommand, MountCommand};
 use crate::drive::event_blocker::EventBlocker;
 use crate::drive::ignore::IgnoreMatcher;
 use crate::drive::sync::group_fs_events;
+use crate::drive::sync_root;
 use crate::drive::upload_health::{self, UploadHealth};
 use crate::drive::vfs_mode::{self, MountTestHook};
 use crate::events::SummaryNotifier;
@@ -93,6 +94,17 @@ pub struct DriveConfig {
     /// drive window). Ignored for an on-demand drive.
     #[serde(default)]
     pub propagate_deletes: bool,
+
+    /// Mirror drives: which folder was synced last (see
+    /// `drive::sync_root`). Declared before `extra` like `mode`. `None` until
+    /// the drive has started once with a version that records it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_root_id: Option<u64>,
+
+    /// Paused by the user, until they resume it: also after a restart.
+    /// Declared before `extra` like `mode`.
+    #[serde(default)]
+    pub paused: bool,
 
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -235,11 +247,12 @@ pub struct Mount {
     /// Test-only: see `vfs_mode::MountTestHook`'s doc. `None` on every
     /// production path.
     vfs_mount_test_hook: Mutex<Option<Arc<MountTestHook>>>,
-    /// On-demand mode only: why the drive is not mounted right now, in
-    /// plain language for the user (see `vfs_mode::mount_problem_message`),
-    /// or `None` when it is mounted (or paused on purpose). Set when
-    /// mounting fails at launch or on "Retry"; the drive stays listed and
-    /// saved instead of vanishing — see `DriveManager::add_drive_inner`.
+    /// Why the drive's folder is not usable right now, in plain language for
+    /// the user (see `vfs_mode::mount_problem_message` for an on-demand
+    /// drive, `sync_folder_problem_message` for a mirror), or `None` when it
+    /// is (or the drive is paused on purpose). Set when starting fails at
+    /// launch or on "Retry"; the drive stays listed and saved instead of
+    /// vanishing — see `DriveManager::add_drive_inner`.
     mount_problem: Arc<std::sync::Mutex<Option<String>>>,
     /// On-demand only: the server behind the current mount died on its own
     /// (`MountedVfs::server_stopped`). "Retry" must then drop that dead
@@ -270,9 +283,12 @@ pub struct Mount {
     /// before treating the connection as dead and reconnecting.
     /// Defaults to 120 s; tests override with a short value.
     pub sse_idle_timeout_secs: std::sync::atomic::AtomicU64,
-    /// Runtime-only pause flag (not persisted). When true, sync operations
-    /// are skipped and background workers are stopped.
+    /// Pause flag, `DriveConfig::paused` as it is now. When true, sync
+    /// operations are skipped and background workers are stopped.
     pub paused: std::sync::atomic::AtomicBool,
+    /// Launched paused, never started since: `start()`'s last step (the
+    /// sidebar) is still to do. See `start_paused`.
+    launched_paused: std::sync::atomic::AtomicBool,
 }
 
 impl Mount {
@@ -330,7 +346,13 @@ impl Mount {
         // one caller (here), so threading a bool straight through avoids a
         // second constructor or a wrapper type just to skip one internal
         // call. See `TaskQueue::new`'s own doc for the disclosure.
-        let resume_on_start = config.mode == DriveMode::FullMirror;
+        // Nor does a mirror whose folder is not there: a download would
+        // create it again on the wrong disk (`bring_up_mirror` replays them).
+        // A paused drive's tasks wait for its resume, the same way.
+        let paused = config.paused;
+        let resume_on_start = config.mode == DriveMode::FullMirror
+            && !paused
+            && sync_root::check(&config.sync_path, config.sync_root_id, || inventory.tracked_files(&config.id)).is_ok();
         let task_queue = TaskQueue::new(
             config.id.clone(),
             cr_client.clone(),
@@ -379,7 +401,31 @@ impl Mount {
             ignore_matcher: RwLock::new(ignore_matcher),
             status_flags: Mutex::new(MountStatusFlags::new()),
             sse_idle_timeout_secs: std::sync::atomic::AtomicU64::new(120),
-            paused: std::sync::atomic::AtomicBool::new(false),
+            paused: std::sync::atomic::AtomicBool::new(paused),
+            launched_paused: std::sync::atomic::AtomicBool::new(paused),
+        }
+    }
+
+    /// Instead of `start()`, for a drive the user left paused: nothing is
+    /// mounted, watched or synced. An on-demand drive still gets its facade,
+    /// as when it is paused while running: the changes not uploaded yet are
+    /// counted, and go on uploading.
+    pub async fn start_paused(&self) {
+        tracing::info!(target: "drive::mounts", id = %self.id, "Drive left paused, not started");
+        let mode = self.config.read().await.mode;
+        if mode == DriveMode::OnDemand
+            && let Err(e) = self.build_on_demand().await
+        {
+            // Built at the resume then (`remount_on_demand`).
+            tracing::warn!(target: "drive::mounts", id = %self.id, error = %format_args!("{e:#}"), "Failed to prepare a paused on-demand drive");
+        }
+    }
+
+    /// After the first successful resume of a drive launched paused: what
+    /// `start()` does once a drive is up.
+    pub async fn finish_late_start(&self) {
+        if self.launched_paused.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.apply_sidebar_at_start().await;
         }
     }
 
@@ -394,16 +440,7 @@ impl Mount {
 
         match mode {
             DriveMode::FullMirror => {
-                // Ensure the local sync directory exists
-                if !sync_path.exists() {
-                    crate::utils::secure_fs::create_private_dir_all(&sync_path).with_context(|| {
-                        format!("Failed to create sync directory: {}", sync_path.display())
-                    })?;
-                    tracing::info!(target: "drive::mounts", path = %sync_path.display(), "Created sync directory");
-                }
-
-                // Start filesystem watcher
-                self.start_fs_watcher(&sync_path).await?;
+                self.start_mirror().await?;
             }
             DriveMode::OnDemand => {
                 self.start_on_demand(&sync_path).await?;
@@ -416,6 +453,114 @@ impl Mount {
 
         tracing::info!(target: "drive::mounts", id = %self.id, path = %sync_path.display(), "Mount started");
         Ok(())
+    }
+
+    /// The `FullMirror` half of `start()`, also a resume and a "Retry":
+    /// makes sure the sync folder is there, then watches it.
+    pub async fn start_mirror(&self) -> Result<()> {
+        self.check_sync_root().await?;
+        let sync_path = self.get_sync_path().await;
+        // Ensure the local sync directory exists
+        if !sync_path.exists() {
+            crate::utils::secure_fs::create_private_dir_all(&sync_path).with_context(|| {
+                format!("Failed to create sync directory: {}", sync_path.display())
+            })?;
+            tracing::info!(target: "drive::mounts", path = %sync_path.display(), "Created sync directory");
+        }
+
+        // Start filesystem watcher
+        self.start_fs_watcher(&sync_path).await?;
+
+        let root_id = sync_root::root_id(&sync_path);
+        self.task_queue.set_sync_root_id(root_id);
+        let mut config = self.config.write().await;
+        if config.sync_root_id != root_id {
+            config.sync_root_id = root_id;
+            drop(config);
+            let _ = self.manager_command_tx.send(ManagerCommand::PersistConfig);
+        }
+        Ok(())
+    }
+
+    /// Test-only: lets a test stop the watcher, to be the only one queueing
+    /// tasks.
+    #[cfg(test)]
+    pub(crate) fn fs_watcher_for_tests(&self) -> &Mutex<Option<FsWatcher>> {
+        &self.fs_watcher
+    }
+
+    /// See `drive::sync_root`.
+    pub(crate) async fn check_sync_root(&self) -> Result<()> {
+        let (sync_path, known) = {
+            let config = self.config.read().await;
+            (config.sync_path.clone(), config.sync_root_id)
+        };
+        let (inventory, id) = (self.inventory.clone(), self.id.clone());
+        tokio::task::spawn_blocking(move || sync_root::check(&sync_path, known, || inventory.tracked_files(&id)))
+            .await
+            .context("Sync folder check panicked")?
+    }
+
+    /// Everything a running mirror drive needs, at a resume, a "Retry", or
+    /// when its folder is back: the folder, the workers, the tasks left from
+    /// before, and a full sync to catch up. The caller records a failure
+    /// (`set_mount_problem`).
+    pub async fn bring_up_mirror(self: &Arc<Self>) -> Result<()> {
+        self.start_mirror().await?;
+        self.set_mount_problem(None);
+        self.spawn_remote_event_processor(self.clone()).await;
+        self.spawn_periodic_sync().await;
+        self.spawn_props_refresh_task().await;
+        let ignore = self.ignore_matcher.read().await.clone();
+        if let Err(e) = self.task_queue.resume_leftover_tasks(&ignore).await {
+            tracing::warn!(target: "drive::mounts", id = %self.id, error = %format_args!("{e:#}"), "Failed to resume the tasks left from before");
+        }
+        let _ = self.command_tx.send(MountCommand::FullSync);
+        Ok(())
+    }
+
+    /// The sync folder went away while the drive was running: stop acting on
+    /// it, tell the user once, and leave a "Retry". The periodic full sync
+    /// notices when it is back.
+    async fn on_sync_root_gone(&self, err: &anyhow::Error) {
+        *self.fs_watcher.lock().await = None;
+        if self.mount_problem().is_some() {
+            return;
+        }
+        let config = self.get_config().await;
+        let message = sync_folder_problem_message(err, &config.sync_path);
+        tracing::warn!(target: "drive::mounts", id = %self.id, error = %format_args!("{err:#}"), "The sync folder is gone, sync stopped");
+        self.set_mount_problem(Some(message.clone()));
+        toast::send_warning_toast(&t!("mountFailedTitle", drive = config.name.as_str()), &message);
+    }
+
+    /// Whether a full sync may run now. Also where a drive stopped by a
+    /// missing folder starts again once it is back (that queues a full sync
+    /// of its own, so not this one).
+    async fn ready_for_full_sync(self: &Arc<Self>) -> bool {
+        if self.is_paused() {
+            return false;
+        }
+        if let Err(e) = self.check_sync_root().await {
+            self.on_sync_root_gone(&e).await;
+            return false;
+        }
+        let config = self.get_config().await;
+        let moved = config.sync_root_id.is_some() && config.sync_root_id != sync_root::root_id(&config.sync_path);
+        if !self.mirror_is_down().await && !moved {
+            return true;
+        }
+        tracing::info!(target: "drive::mounts", id = %self.id, "The sync folder is back, starting the drive again");
+        if let Err(e) = self.bring_up_mirror().await {
+            self.on_sync_root_gone(&e).await;
+        }
+        false
+    }
+
+    /// Whether this mirror drive's folder could not be opened (see
+    /// `mount_problem`): nothing may be read from or written to it then.
+    async fn mirror_is_down(&self) -> bool {
+        self.mount_problem().is_some() && self.config.read().await.mode == DriveMode::FullMirror
     }
 
     /// Installs the backend "show in sidebar" edits go through. Called by
@@ -488,6 +633,19 @@ impl Mount {
     /// matters). Stores the resulting `Vfs`, event receiver, and OS mount
     /// handle on `self`.
     async fn start_on_demand(&self, mountpoint: &Path) -> Result<()> {
+        let (vfs, cache_dir, cap) = self.build_on_demand().await?;
+        let name = self.config.read().await.name.clone();
+
+        let hook = self.vfs_mount_test_hook.lock().await.clone();
+        let mounted = vfs_mode::attach(vfs, mountpoint, &name, &cache_dir, cap, hook.as_ref()).await?;
+        self.attached(mounted, mountpoint).await;
+
+        Ok(())
+    }
+
+    /// `start_on_demand` up to the attach: the facade, its cache folder and
+    /// the cap that applies to it.
+    async fn build_on_demand(&self) -> Result<(Arc<Vfs>, PathBuf, u64)> {
         let cache_dir = vfs_mode::cache_dir_for(&self.id)?;
         let cap = vfs_mode::effective_cache_cap(&cache_dir);
 
@@ -524,11 +682,7 @@ impl Mount {
             }
         }
 
-        let hook = self.vfs_mount_test_hook.lock().await.clone();
-        let mounted = vfs_mode::attach(vfs, mountpoint, &name, &cache_dir, cap, hook.as_ref()).await?;
-        self.attached(mounted, mountpoint).await;
-
-        Ok(())
+        Ok((vfs, cache_dir, cap))
     }
 
     /// D5: re-attaches the on-demand vfs after a pause, reusing the SAME
@@ -687,10 +841,6 @@ impl Mount {
         *self.vfs_mount_test_hook.lock().await = Some(hook);
     }
 
-    /// Public wrapper for restarting the FS watcher (used by resume).
-    pub async fn start_fs_watcher_public(&self, sync_path: &PathBuf) -> Result<()> {
-        self.start_fs_watcher(sync_path).await
-    }
 
     async fn start_fs_watcher(&self, sync_path: &PathBuf) -> Result<()> {
         let command_tx = self.command_tx.clone();
@@ -787,6 +937,15 @@ impl Mount {
                         if mount.is_paused() {
                             return;
                         }
+                        let root = mount.get_sync_path().await;
+                        let known = |p: PathBuf| mount.inventory.known_spelling(&root, &p);
+                        let changed = changed.into_iter().map(known).collect();
+                        let deleted = deleted.into_iter().map(known).collect();
+                        let renamed = renamed
+                            .into_iter()
+                            .map(|(from, to)| (known(from), known(to)))
+                            .filter(|(from, to)| from != to)
+                            .collect();
                         let uploads = match mount.propagate_local_removals(changed, deleted, renamed).await {
                             Ok(uploads) => uploads,
                             Err(e) => {
@@ -837,6 +996,9 @@ impl Mount {
                             );
                             return;
                         }
+                        if !mount_clone.ready_for_full_sync().await {
+                            return;
+                        }
                         if let Err(e) = mount_clone.re_enqueue_offline_tasks().await {
                             tracing::warn!(target: "drive::mounts", error = %format_args!("{e:#}"), "Failed to re-enqueue offline tasks");
                         }
@@ -883,6 +1045,10 @@ impl Mount {
             tracing::info!(target: "drive::mounts", id = %self.id, "Incremental sync skipped: drive is paused");
             return Ok(());
         }
+        if self.mirror_is_down().await {
+            tracing::info!(target: "drive::mounts", id = %self.id, "Incremental sync skipped: the sync folder is not usable");
+            return Ok(());
+        }
 
         tracing::debug!(target: "drive::mounts", id = %self.id, mode = ?mode, paths = local_paths.len(), "Incremental sync triggered");
 
@@ -896,6 +1062,9 @@ impl Mount {
                 let sync_root = self.config.read().await.sync_path.clone();
                 let mut expanded = Vec::with_capacity(local_paths.len());
                 for path in local_paths {
+                    if crate::drive::utils::crosses_symlink(&sync_root, &path) {
+                        continue;
+                    }
                     if path.is_dir() {
                         // The root itself would mean walking the whole drive
                         // for any change in it: its children have events of
@@ -917,6 +1086,7 @@ impl Mount {
                 // about to take there (see `propagate::moving_paths`).
                 let moving = crate::drive::propagate::moving_paths(self)?;
                 for path in expanded {
+                    let path = self.inventory.known_spelling(&sync_root, &path);
                     if !path.exists() || path.is_dir() {
                         continue;
                     }
@@ -943,6 +1113,14 @@ impl Mount {
                     // recorded mtime), it was likely written by a download task.
                     if let Some(path_str) = path.to_str() {
                         if let Ok(Some(db_entry)) = self.inventory.query_by_path(path_str) {
+                            if db_entry.conflict_state == Some(crate::inventory::ConflictState::Pending) {
+                                tracing::debug!(
+                                    target: "drive::mounts",
+                                    path = %path.display(),
+                                    "Skipping upload: file has an unresolved conflict"
+                                );
+                                continue;
+                            }
                             if !db_entry.is_locally_modified(&path) {
                                 tracing::debug!(
                                     target: "drive::mounts",
@@ -968,7 +1146,10 @@ impl Mount {
                 for path in local_paths {
                     if path.is_dir() {
                         match crate::drive::sync::walk_local(path.clone()).await {
-                            Ok(files) => expanded.extend(files),
+                            Ok(files) => {
+                                let root = self.get_sync_path().await;
+                                expanded.extend(files.iter().map(|f| self.inventory.known_spelling(&root, f)));
+                            }
                             Err(e) => {
                                 tracing::warn!(target: "drive::mounts", path = %path.display(), error = %format_args!("{e:#}"), "Failed to list a remotely changed folder");
                             }
@@ -1014,7 +1195,8 @@ impl Mount {
     /// 1). There is no local mirror for a stale on-demand task to apply
     /// to, same reasoning as the launch-time guard.
     pub async fn re_enqueue_offline_tasks(&self) -> Result<usize> {
-        if self.config.read().await.mode == DriveMode::OnDemand {
+        let mode = self.config.read().await.mode;
+        if mode == DriveMode::OnDemand || self.mirror_is_down().await {
             return Ok(0);
         }
         let matcher = self.ignore_matcher.read().await.clone();
@@ -1317,16 +1499,20 @@ impl Mount {
         self.paused.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Pause sync: sets the flag, stops background workers (SSE, periodic
+    /// Pause sync: sets the flag (the caller persists the config), stops background workers (SSE, periodic
     /// sync, props refresh, FS watcher), and cancels running tasks.
     /// The command processor stays alive so it can process Resume.
     pub async fn pause(&self) {
         self.paused.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.config.write().await.paused = true;
         tracing::info!(target: "drive::mounts", id = %self.id, "Drive paused");
 
         // D5: unmount an on-demand drive (the volume disappears — no
         // half-alive mount) rather than stop a fs watcher it never had.
-        match self.config.read().await.mode {
+        // The mode is read first: held across the unmount, which reads the
+        // config too, the guard would deadlock with a writer in between.
+        let mode = self.config.read().await.mode;
+        match mode {
             DriveMode::FullMirror => {
                 *self.fs_watcher.lock().await = None;
             }
@@ -1352,11 +1538,13 @@ impl Mount {
     }
 
     /// Resume sync: clears the flag. Callers (DriveManager) are responsible
-    /// for restarting background workers and triggering a full sync.
+    /// for restarting background workers, triggering a full sync and
+    /// persisting the config.
     /// Returns whether the drive WAS paused: of two resumes racing, only one
     /// sees `true`, so only one restarts the workers and remounts.
     pub async fn resume(&self) -> bool {
         let was_paused = self.paused.swap(false, std::sync::atomic::Ordering::SeqCst);
+        self.config.write().await.paused = false;
         if was_paused {
             tracing::info!(target: "drive::mounts", id = %self.id, "Drive resumed");
             self.summary_changed();
@@ -1379,7 +1567,8 @@ impl Mount {
 
         // D5: shutdown unmounts an on-demand drive the same way pause does
         // (Drop is only the crash net, not the primary teardown path).
-        match self.config.read().await.mode {
+        let mode = self.config.read().await.mode;
+        match mode {
             DriveMode::FullMirror => {
                 *self.fs_watcher.lock().await = None;
             }
@@ -1507,6 +1696,23 @@ fn drafts_on_disk(cache_dir: &Path) -> u64 {
             tracing::warn!(target: "drive::mounts", cache_dir = %cache_dir.display(), ?err, "failed to look for changes not uploaded");
             1
         }
+    }
+}
+
+/// What the user is told when a mirror drive's folder cannot be opened.
+pub(crate) fn sync_folder_problem_message(err: &anyhow::Error, folder: &Path) -> String {
+    let folder = folder.display().to_string();
+    if err.chain().any(|c| c.downcast_ref::<sync_root::SyncRootGone>().is_some()) {
+        return t!("syncFolderGone", folder = folder).into_owned();
+    }
+    let denied = err
+        .chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+    if denied {
+        t!("mountErrorPermission", folder = folder).into_owned()
+    } else {
+        t!("mountErrorOther", folder = folder).into_owned()
     }
 }
 

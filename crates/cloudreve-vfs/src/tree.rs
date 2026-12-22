@@ -757,6 +757,40 @@ impl VfsTree {
         }
     }
 
+    /// [`VfsTree::invalidate_path`] for everything known at once, when
+    /// server events were missed: the next readdir, lookup or getattr
+    /// anywhere refetches. Returns the folders listed so far, as paths
+    /// relative to the root (`""` for the root) — those that can be on
+    /// screen.
+    pub async fn invalidate_all(&self) -> Vec<String> {
+        let mut guard = self.inner.write().await;
+        let inner = &mut *guard;
+        // As in `invalidate_path`: only the freshness goes, the last known
+        // children stay for the re-list to diff against.
+        inner.listed_at.clear();
+        for (dir, children) in &inner.children {
+            for child in children {
+                if inner.attrs.get(child).is_some_and(|attr| !attr.is_dir) {
+                    inner.stale_files.insert(*child, *dir);
+                }
+            }
+        }
+        let Some(base) = inner.attrs.get(&ROOT).map(|attr| attr.remote_path.clone()) else {
+            return Vec::new();
+        };
+        inner
+            .children
+            .keys()
+            .filter_map(|dir| inner.attrs.get(dir))
+            .filter_map(|attr| {
+                if attr.remote_path == base {
+                    return Some(String::new());
+                }
+                attr.remote_path.strip_prefix(base.as_str())?.strip_prefix('/').map(str::to_string)
+            })
+            .collect()
+    }
+
     /// The folder whose listing a change to `remote_path` affects — its
     /// parent, or the root itself when `remote_path` is the root — as a
     /// path relative to the root (`""` for the root), provided that folder

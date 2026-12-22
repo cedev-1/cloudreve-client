@@ -135,6 +135,8 @@ fn build_drive_config(
         sidebar: Default::default(),
         // Meaningless for an on-demand drive: never stored on there.
         propagate_deletes: config.mode == DriveMode::FullMirror && config.propagate_deletes,
+        sync_root_id: None,
+        paused: false,
         extra: Default::default(),
     }
 }

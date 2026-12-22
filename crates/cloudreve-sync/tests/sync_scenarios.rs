@@ -51,12 +51,14 @@ async fn new_local_file_is_uploaded() {
     assert!(env.tasks_of_type("download").is_empty());
 }
 
-/// The same file already exists on both sides (e.g. re-adding a drive):
-/// it must be adopted as synced without transferring anything.
+/// The same file already exists on both sides (e.g. re-adding a drive), last
+/// changed at the same moment: it must be adopted as synced without
+/// transferring anything.
 #[tokio::test]
 async fn identical_file_on_both_sides_is_adopted_without_transfer() {
     let env = TestEnv::new().await;
     env.write_local("photo.jpg", &[0u8; 512]);
+    env.set_local_mtime("photo.jpg", 1_767_312_000); // 2026-01-02T00:00:00Z, as on the server
     env.set_remote_files(vec![remote_file("photo.jpg", 512, "etag-photo")])
         .await;
 
@@ -66,6 +68,22 @@ async fn identical_file_on_both_sides_is_adopted_without_transfer() {
     let entry = env.db_entry("photo.jpg").expect("file must be tracked");
     assert_eq!(entry.etag, "etag-photo");
     assert!(entry.conflict_state.is_none());
+}
+
+/// Same name and size, but changed at another moment: it may be another
+/// file. Not taken as synced before its content was compared.
+#[tokio::test]
+async fn a_same_size_file_changed_at_another_time_is_not_adopted_unchecked() {
+    let env = TestEnv::new().await;
+    env.write_local("photo.jpg", &[0u8; 512]);
+    env.set_local_mtime("photo.jpg", 1_735_689_600); // 2025-01-01
+    env.set_remote_files(vec![remote_file("photo.jpg", 512, "etag-photo")])
+        .await;
+
+    env.full_sync().await.unwrap();
+
+    assert!(env.db_entry("photo.jpg").is_none(), "nothing says these are the same file");
+    assert_eq!(env.tasks_of_type("download").len(), 1, "the task that compares them");
 }
 
 /// A drive added on a folder that already has its own files: a file with
@@ -242,8 +260,12 @@ async fn remote_deletion_preserves_local_file() {
         env.local_path("memories.jpg").exists(),
         "local file must survive a remote deletion"
     );
-    assert!(env.db_entry("memories.jpg").is_none(), "tracking forgotten");
     assert!(env.all_tasks().is_empty());
+
+    // Nor does it come back on the server at the next sync: it was deleted
+    // there on purpose.
+    env.full_sync().await.unwrap();
+    assert!(env.all_tasks().is_empty(), "the deleted file was sent back");
 }
 
 // ---------------------------------------------------------------------------

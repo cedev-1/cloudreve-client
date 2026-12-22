@@ -36,6 +36,7 @@ dashmap = "5"
 thiserror = "2.0"
 tokio-util = { version = "0.7" }
 globset = "0.4"
+unicode-normalization = "0.1"
 fs4 = { version = "1", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]

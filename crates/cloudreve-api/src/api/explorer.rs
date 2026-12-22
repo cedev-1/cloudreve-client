@@ -661,7 +661,9 @@ impl ExplorerApi for Client {
 /// A subscription handle for file events SSE stream
 pub struct FileEventSubscription {
     response: reqwest::Response,
-    buffer: String,
+    /// Bytes, not text: a chunk of the network can end in the middle of a
+    /// character.
+    buffer: Vec<u8>,
 }
 
 impl FileEventSubscription {
@@ -669,7 +671,7 @@ impl FileEventSubscription {
     fn new(response: reqwest::Response) -> Self {
         Self {
             response,
-            buffer: String::new(),
+            buffer: Vec::new(),
         }
     }
 
@@ -677,101 +679,91 @@ impl FileEventSubscription {
     /// Returns None when the stream ends.
     pub async fn next_event(&mut self) -> ApiResult<Option<FileEvent>> {
         loop {
-            // Try to parse a complete event from the buffer
-            if let Some(event) = self.try_parse_event()? {
-                return Ok(Some(event));
+            // Every complete event already received, before waiting for more:
+            // one with nothing to report must not hold up those behind it.
+            while let Some(block) = take_event_block(&mut self.buffer) {
+                if let Some(event) = parse_event(&block)? {
+                    return Ok(Some(event));
+                }
             }
 
             // Need more data from the stream
             match self.response.chunk().await {
-                Ok(Some(chunk)) => {
-                    let text = String::from_utf8_lossy(&chunk);
-                    self.buffer.push_str(&text);
-                }
-                Ok(None) => {
-                    // Stream ended
-                    // Try to parse any remaining data
-                    if !self.buffer.is_empty() {
-                        if let Some(event) = self.try_parse_event()? {
-                            return Ok(Some(event));
-                        }
-                    }
-                    return Ok(None);
-                }
+                Ok(Some(chunk)) => self.buffer.extend_from_slice(&chunk),
+                // Stream ended; what is left, if anything, is a cut event.
+                Ok(None) => return Ok(None),
                 Err(e) => {
                     return Err(crate::error::ApiError::SseStreamError(e.to_string()));
                 }
             }
         }
     }
+}
 
-    /// Try to parse a complete SSE event from the buffer
-    fn try_parse_event(&mut self) -> ApiResult<Option<FileEvent>> {
-        // SSE events are separated by double newlines
-        // Format:
-        // event:eventname
-        // data:payload
-        //
-        // (blank line)
+/// Takes the first complete SSE event (up to its blank line) out of
+/// `buffer`; `None` while there is none.
+///
+/// Format:
+/// event:eventname
+/// data:payload
+///
+/// (blank line)
+fn take_event_block(buffer: &mut Vec<u8>) -> Option<String> {
+    let end_of = |separator: &[u8]| {
+        buffer.windows(separator.len()).position(|w| w == separator).map(|pos| pos + separator.len())
+    };
+    let end = match (end_of(b"\n\n"), end_of(b"\r\n\r\n")) {
+        (Some(a), Some(b)) => a.min(b),
+        (a, b) => a.or(b)?,
+    };
+    let block: Vec<u8> = buffer.drain(..end).collect();
+    Some(String::from_utf8_lossy(&block).into_owned())
+}
 
-        // Find the end of an event (double newline)
-        let event_end = if let Some(pos) = self.buffer.find("\n\n") {
-            pos + 2
-        } else if let Some(pos) = self.buffer.find("\r\n\r\n") {
-            pos + 4
-        } else {
-            return Ok(None);
-        };
+/// The event in `block`, `None` for one with nothing to report (unknown, or
+/// empty).
+fn parse_event(block: &str) -> ApiResult<Option<FileEvent>> {
+    let mut event_type: Option<&str> = None;
+    let mut data: Option<&str> = None;
 
-        // Extract the event block
-        let event_block = self.buffer[..event_end].to_string();
-        self.buffer = self.buffer[event_end..].to_string();
-
-        // Parse the event
-        let mut event_type: Option<&str> = None;
-        let mut data: Option<&str> = None;
-
-        for line in event_block.lines() {
-            if let Some(rest) = line.strip_prefix("event:") {
-                event_type = Some(rest.trim());
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                data = Some(rest.trim());
-            }
+    for line in block.lines() {
+        if let Some(rest) = line.strip_prefix("event:") {
+            event_type = Some(rest.trim());
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            data = Some(rest.trim());
         }
+    }
 
-        // Match on event type
-        match event_type {
-            Some("resumed") => Ok(Some(FileEvent::Resumed)),
-            Some("subscribed") => Ok(Some(FileEvent::Subscribed)),
-            Some("keep-alive") | Some("keepalive") => Ok(Some(FileEvent::KeepAlive)),
-            Some("reconnect-required") => Ok(Some(FileEvent::ReconnectRequired)),
-            Some("event") => {
-                if let Some(data_str) = data {
-                    // Skip nil data
-                    if data_str == "<nil>" || data_str.is_empty() {
-                        // This shouldn't happen for "event" type, but handle gracefully
+    // Match on event type
+    match event_type {
+        Some("resumed") => Ok(Some(FileEvent::Resumed)),
+        Some("subscribed") => Ok(Some(FileEvent::Subscribed)),
+        Some("keep-alive") | Some("keepalive") => Ok(Some(FileEvent::KeepAlive)),
+        Some("reconnect-required") => Ok(Some(FileEvent::ReconnectRequired)),
+        Some("event") => {
+            if let Some(data_str) = data {
+                // Skip nil data
+                if data_str == "<nil>" || data_str.is_empty() {
+                    // This shouldn't happen for "event" type, but handle gracefully
+                    return Ok(None);
+                }
+                // Try to parse as array first (batch of events)
+                if let Ok(event_data_list) = serde_json::from_str::<Vec<FileEventData>>(data_str) {
+                    if event_data_list.is_empty() {
                         return Ok(None);
                     }
-                    // Try to parse as array first (batch of events)
-                    if let Ok(event_data_list) =
-                        serde_json::from_str::<Vec<FileEventData>>(data_str)
-                    {
-                        if event_data_list.is_empty() {
-                            return Ok(None);
-                        }
-                        return Ok(Some(FileEvent::Event(event_data_list)));
-                    }
-                    // Fall back to parsing as single event for backwards compatibility
-                    let event_data: FileEventData = serde_json::from_str(data_str)?;
-                    Ok(Some(FileEvent::Event(vec![event_data])))
-                } else {
-                    Ok(None)
+                    return Ok(Some(FileEvent::Event(event_data_list)));
                 }
-            }
-            _ => {
-                // Unknown event type, skip it
+                // Fall back to parsing as single event for backwards compatibility
+                let event_data: FileEventData = serde_json::from_str(data_str)?;
+                Ok(Some(FileEvent::Event(vec![event_data])))
+            } else {
                 Ok(None)
             }
+        }
+        _ => {
+            // Unknown event type, skip it
+            Ok(None)
         }
     }
 }

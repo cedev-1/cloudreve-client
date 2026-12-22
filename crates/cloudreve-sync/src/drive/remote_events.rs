@@ -10,12 +10,15 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use crate::drive::utils::{is_inside, safe_relative_path};
+use crate::drive::utils::{crosses_symlink, is_inside, safe_relative_path};
 
 const INITIAL_BACKOFF_SECS: u64 = 1;
 // Cap low enough that the client recovers quickly once the server is back:
 // while the SSE stream is down, only the periodic full sync keeps us in sync.
 const MAX_BACKOFF_SECS: u64 = 60;
+/// A stream open this long was working: the next reconnection starts over
+/// from the shortest delay.
+const HEALTHY_AFTER_SECS: u64 = 30;
 
 /// Exponential backoff that never gives up: a subscription failure only means
 /// the server is unreachable *right now*, going deaf for a long period (the
@@ -161,17 +164,22 @@ impl Mount {
         };
 
         loop {
+            let started = std::time::Instant::now();
             let result = s.listen_remote_events().await;
+            let lasted = started.elapsed() >= Duration::from_secs(HEALTHY_AFTER_SECS);
+            if lasted {
+                backoff.reset();
+            }
             match result {
-                ListenResult::ReconnectRequired => {
+                ListenResult::ReconnectRequired if lasted => {
                     tracing::info!(target: "drive::remote_events", "Reconnect required, re-subscribing immediately");
-                    backoff.reset();
-                    continue;
                 }
-                ListenResult::StreamEnded => {
-                    tracing::warn!(target: "drive::remote_events", "Event stream ended unexpectedly, reconnecting");
-                    backoff.reset();
-                    continue;
+                // Never at once: a proxy or a server closing every stream as
+                // soon as it opens would be asked again in a tight loop.
+                ListenResult::ReconnectRequired | ListenResult::StreamEnded => {
+                    let delay = backoff.next_delay();
+                    tracing::warn!(target: "drive::remote_events", id = %s.id, delay_secs = delay.as_secs(), "Event stream ended, reconnecting");
+                    tokio::time::sleep(delay).await;
                 }
                 ListenResult::Error(e) => {
                     let delay = backoff.next_delay();
@@ -260,14 +268,13 @@ impl Mount {
                         // (`FullSync`, already a no-op for on-demand — Task 4's
                         // guard in `mounts.rs`'s command processor). `OnDemand`
                         // has no local mirror to re-list at all: instead,
-                        // forget the root's cached listing so the very next
-                        // readdir/lookup anywhere under it refetches rather
-                        // than possibly serving a listing that predates
+                        // every folder listed so far, not only the root, is
+                        // forgotten and its open windows refreshed, rather
+                        // than possibly showing a listing that predates
                         // whatever was missed.
                         if self.config.read().await.mode == DriveMode::OnDemand {
                             if let Some(vfs) = self.vfs.lock().await.clone() {
-                                let remote_base = self.config.read().await.remote_path.clone();
-                                vfs.remote_changed(&remote_base).await;
+                                vfs.anything_may_have_changed().await;
                             }
                         } else {
                             tracing::info!(target: "drive::remote_events", "New subscription, triggering full sync");
@@ -384,9 +391,9 @@ impl Mount {
         // old local copy is removed right here, and its content under the
         // new name can only come from a listing — a download of the new path
         // is a download of a folder. Removed BEFORE that full sync, not by
-        // queued downloads: the full sync forgets the old files' inventory
-        // rows (server-deleted, kept locally), and a download running after
-        // that could no longer tell them from local work.
+        // queued downloads: the full sync marks the old files
+        // deleted on the server and kept here, and a download running after
+        // that would not remove them any more.
         let mut folder_moved = false;
 
         for event in events {
@@ -437,6 +444,10 @@ impl Mount {
     /// leaves empty. A file added or edited here since stays, with its
     /// folders: it exists nowhere else.
     async fn remove_synced_copies_under(&self, sync_root: &Path, dir: &Path) {
+        // Behind a link: not in the sync folder, not ours to remove.
+        if crosses_symlink(sync_root, dir) {
+            return;
+        }
         let files = match crate::drive::sync::walk_local(dir.to_path_buf()).await {
             Ok(files) => files,
             Err(e) => {
@@ -445,8 +456,9 @@ impl Mount {
             }
         };
         for file in files {
+            let file = self.inventory.known_spelling(sync_root, &file);
             let Some(path_str) = file.to_str() else { continue };
-            let synced = matches!(self.inventory.query_by_path(path_str), Ok(Some(meta)) if !meta.is_locally_modified(&file));
+            let synced = matches!(self.inventory.query_by_path(path_str), Ok(Some(meta)) if meta.is_synced_copy(&file));
             if !synced {
                 tracing::info!(target: "drive::remote_events", path = %file.display(), "Keeping a local file of a folder moved on the server: changed here since the last sync");
                 continue;
