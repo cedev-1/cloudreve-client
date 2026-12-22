@@ -2119,10 +2119,8 @@ impl Vfs {
         // 40004 loop). Without this, the migrated draft would keep its
         // EMPTY `base_etag` and its eventual upload would run
         // `overwrite=false` against a uri that ALREADY exists remotely —
-        // refused with 40004, treated as a plain transient failure (not a
-        // conflict — see `WriteBackQueue::process`'s conflict-copy gate,
-        // which only fires for a non-empty `base_etag`), parking the draft
-        // to retry the IDENTICAL doomed request forever.
+        // refused with 40004, and saved as a conflict copy of the very file
+        // the user asked to replace.
         //
         // The destination may itself hold unsaved edits, based on an older
         // version than the server's current one: this rename replaces those
@@ -2145,11 +2143,9 @@ impl Vfs {
         // The destination's own draft is replaced by this rename, exactly
         // like the file it belongs to. A drafted source overwrites it in
         // `DraftStore::rename` below; a remote source must drop it here, or
-        // it would keep overlaying its bytes on the renamed file and upload
-        // them over it (a never-uploaded draft adopts the now-existing
-        // remote file on its 40004). Its queued upload closes its cycle with
-        // `UploadCancelled`. An upload already in flight was refused as
-        // busy above.
+        // it would keep overlaying its bytes on the renamed file, then
+        // upload them next to it. Its queued upload closes its cycle with
+        // `UploadCancelled`. A running one was stopped above.
         {
             let mut drafts = self.drafts.lock().await;
             if drafts.state(&new_path).is_some() {

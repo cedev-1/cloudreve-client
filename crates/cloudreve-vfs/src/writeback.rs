@@ -1372,8 +1372,8 @@ impl WriteBackQueue {
     /// Marks `remote_path` as deleted while its upload is in flight
     /// (`Vfs::unlink` of a file being uploaded). Returns whether an upload
     /// was actually in flight. Its bytes may already be on the server: it
-    /// ends when it can, then deletes whatever it created and ends as `UploadCancelled` — instead
-    /// of bringing the deleted file back on the server, or reporting a
+    /// ends when it can, then deletes whatever it created and ends as
+    /// `UploadCancelled` — instead of bringing the deleted file back on the server, or reporting a
     /// failure for a file the user no longer has.
     pub fn discard_in_flight(&self, remote_path: &str) -> bool {
         let in_flight = self.in_flight.lock().unwrap();
@@ -2151,8 +2151,7 @@ impl WriteBackQueue {
             );
         }
         // `terminal`: `true` only when a folder took the file's name on
-        // the server (`upload_draft`). The draft is
-        // STILL parked `Pending` either way (see `VfsEvent`'s own
+        // the server (`upload_draft`). The draft is STILL parked `Pending` either way (see `VfsEvent`'s own
         // doc: `will_retry` describes the DRAFT's outlook, never
         // whether this terminal event itself has a successor) —
         // only the informational flag differs, so a caller
@@ -2184,9 +2183,8 @@ impl WriteBackQueue {
     ///   the draft would delete them unrecoverably (spec §5, "never lose a
     ///   byte"). The draft survives, parked `Pending`, and the caller must
     ///   re-`arm` it (return `true`) so the newer bytes upload through the
-    ///   normal machinery. A reopen inside the window cancels the
-    ///   cycle and flips it back to `Editing` exactly like any other pending
-    ///   draft.
+    ///   normal machinery. A reopen inside the window cancels the cycle and
+    ///   flips it back to `Editing` exactly like any other pending draft.
     ///
     /// For an in-place upload (`landed_etag` is `Some`), a surviving draft
     /// is also rebased onto the new etag when one is known — the server now
