@@ -523,7 +523,8 @@ impl DriveManager {
     /// 1. Stop and delete the mount (unregister sync root, cleanup inventory)
     /// 2. Remove the drive from the manager's drive map
     ///
-    /// Note: The caller is responsible for calling `persist()` after this to save the config.
+    /// Note: The caller is responsible for calling `persist()` after this to save the config
+    /// (done here when the removal fails halfway).
     pub async fn remove_drive(&self, id: &str) -> Result<Option<DriveConfig>> {
         let mut write_guard = self.drives.write().await;
         self.saved_drives.lock().unwrap().retain(|entry| entry_id(entry) != id);
@@ -542,7 +543,16 @@ impl DriveManager {
         self.summary_notifier.notify_coalesced();
 
         // Delete the mount (unregister sync root, cleanup, etc.)
-        mount.delete().await.context("Failed to delete mount")?;
+        let deleted = mount.delete().await.context("Failed to delete mount");
+        // Stopped, its cache gone: saved as removed even so (the caller only
+        // saves a success), or it would be back at the next launch, half
+        // deleted. What could not be cleaned up is this app's own records;
+        // the files here and in the cloud are untouched.
+        if deleted.is_err()
+            && let Err(e) = self.persist().await
+        {
+            tracing::warn!(target: "drive::manager", drive_id = %id, error = %format_args!("{e:#}"), "Failed to save a removed drive");
+        }
 
         // Broadcast no_drive event if no drives remain
         if self.drives.read().await.is_empty() {
@@ -550,6 +560,7 @@ impl DriveManager {
             // Stop heartbeat when there are no drives to monitor
             self.heartbeat_manager.stop().await;
         }
+        deleted?;
 
         tracing::info!(target: "drive::manager", drive_id = %id, "Drive removed successfully");
 

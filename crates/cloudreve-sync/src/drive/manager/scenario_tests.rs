@@ -408,6 +408,31 @@ async fn removing_a_drive_takes_it_out_of_the_file() {
     assert_eq!(app.saved_ids(), vec![keep.id]);
 }
 
+/// The cleanup of a removed drive fails halfway: it is stopped and its
+/// cache is gone, so it must not come back at the next launch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_whose_removal_fails_halfway_does_not_come_back() {
+    use diesel::RunQueryDsl;
+    let (app, id) = synced().await;
+    let other = drive("Other", &app.cloud.uri(), app.root.path().join("Other"), DriveMode::FullMirror);
+    app.manager.add_drive(other.clone()).await.unwrap();
+    app.manager.persist().await.unwrap();
+    assert_eq!(app.saved_ids().len(), 2);
+    {
+        let mut conn = app.manager.inventory.connection().unwrap();
+        diesel::sql_query("ALTER TABLE file_metadata RENAME TO unavailable").execute(&mut conn).unwrap();
+    }
+
+    // As the `remove_drive` command does, which does not save after an error.
+    let failed = app.manager.remove_drive_checked(&id, false).await.expect_err("the cleanup cannot work");
+
+    assert!(matches!(failed, RemoveDriveError::Failed { .. }), "{failed:?}");
+    assert!(app.manager.get_drive(&id).await.is_none());
+    assert_eq!(app.saved_ids(), vec![other.id]);
+    assert_eq!(app.read("a.txt"), b"a.txt", "the files on this computer stay");
+    assert_eq!(app.cloud.names(), vec!["a.txt", "b.txt", "docs/c.txt"]);
+}
+
 /// A drive written by a newer version, with something this one does not
 /// know: the others still work, and it is not lost for that newer version.
 #[tokio::test(flavor = "multi_thread")]
