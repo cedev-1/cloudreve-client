@@ -52,7 +52,8 @@
       "stateMismatch": "Error de autenticación: discordancia de estado. Por favor, inténtelo de nuevo.",
       "addDriveFailed": "Error al agregar: {{message}}",
       "userIdMismatch": "La cuenta utilizada para la reautorización no coincide con el propietario original de la unidad. Por favor, inicie sesión con la misma cuenta."
-    }
+    },
+    "folderWillMerge": "Esta carpeta no está vacía: sus archivos se combinarán con su nube y se subirán a ella."
   },
   "popup": {
     "allDrives": "Todas",

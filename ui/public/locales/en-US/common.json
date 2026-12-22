@@ -52,7 +52,8 @@
       "stateMismatch": "Authentication failed: state mismatch. Please try again.",
       "addDriveFailed": "Failed to add drive: {{message}}",
       "userIdMismatch": "The account used for reauthorization does not match the original drive owner. Please sign in with the same account."
-    }
+    },
+    "folderWillMerge": "This folder is not empty: its files will be merged with your cloud and uploaded to it."
   },
   "popup": {
     "allDrives": "All",

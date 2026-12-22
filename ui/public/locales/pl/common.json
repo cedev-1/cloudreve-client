@@ -52,7 +52,8 @@
       "stateMismatch": "Uwierzytelnianie nie powiodło się: niezgodność stanu. Spróbuj ponownie.",
       "addDriveFailed": "Dodawanie nie powiodło się: {{message}}",
       "userIdMismatch": "Konto użyte do ponownej autoryzacji nie odpowiada pierwotnemu właścicielowi dysku. Proszę zalogować się tym samym kontem."
-    }
+    },
+    "folderWillMerge": "Ten folder nie jest pusty: jego pliki zostaną połączone z chmurą i do niej wysłane."
   },
   "popup": {
     "allDrives": "Wszystkie",

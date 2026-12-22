@@ -52,7 +52,8 @@
       "stateMismatch": "Échec de l'authentification : incohérence d'état. Veuillez réessayer.",
       "addDriveFailed": "Échec de l'ajout : {{message}}",
       "userIdMismatch": "Le compte utilisé pour la réautorisation ne correspond pas au propriétaire d'origine du disque. Veuillez vous connecter avec le même compte."
-    }
+    },
+    "folderWillMerge": "Ce dossier n'est pas vide : ses fichiers seront fusionnés avec votre cloud et y seront envoyés."
   },
   "popup": {
     "allDrives": "Tous",

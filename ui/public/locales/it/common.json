@@ -52,7 +52,8 @@
       "stateMismatch": "Autenticazione fallita: stato non corrispondente. Riprova.",
       "addDriveFailed": "Aggiunta fallita: {{message}}",
       "userIdMismatch": "L'account utilizzato per la riautorizzazione non corrisponde al proprietario originale dell'unità. Effettua l'accesso con lo stesso account."
-    }
+    },
+    "folderWillMerge": "Questa cartella non è vuota: i suoi file verranno uniti al tuo cloud e caricati."
   },
   "popup": {
     "allDrives": "Tutte",

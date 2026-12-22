@@ -52,7 +52,8 @@
       "stateMismatch": "인증 실패: 상태 불일치. 다시 시도해 주세요.",
       "addDriveFailed": "추가 실패: {{message}}",
       "userIdMismatch": "재인증에 사용된 계정이 원래 드라이브 소유자와 일치하지 않습니다. 동일한 계정으로 로그인해 주세요."
-    }
+    },
+    "folderWillMerge": "이 폴더는 비어 있지 않습니다. 폴더의 파일이 클라우드와 병합되어 업로드됩니다."
   },
   "popup": {
     "allDrives": "전체",

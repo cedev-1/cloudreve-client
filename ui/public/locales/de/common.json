@@ -52,7 +52,8 @@
       "stateMismatch": "Authentifizierung fehlgeschlagen: Statuskonflikt. Bitte versuchen Sie es erneut.",
       "addDriveFailed": "Hinzufügen fehlgeschlagen: {{message}}",
       "userIdMismatch": "Das für die erneute Autorisierung verwendete Konto stimmt nicht mit dem ursprünglichen Laufwerksbesitzer überein. Bitte melden Sie sich mit demselben Konto an."
-    }
+    },
+    "folderWillMerge": "Dieser Ordner ist nicht leer: Seine Dateien werden mit Ihrer Cloud zusammengeführt und dorthin hochgeladen."
   },
   "popup": {
     "allDrives": "Alle",

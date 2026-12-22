@@ -52,7 +52,8 @@
       "stateMismatch": "驗證失敗：狀態不符。請重試。",
       "addDriveFailed": "新增失敗：{{message}}",
       "userIdMismatch": "重新授權使用的帳戶與原雲端硬碟擁有者不一致，請使用相同帳戶登入。"
-    }
+    },
+    "folderWillMerge": "此資料夾不為空：其中的檔案將與您的雲端合併並上傳。"
   },
   "popup": {
     "allDrives": "全部",

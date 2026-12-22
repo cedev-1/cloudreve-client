@@ -52,7 +52,8 @@
       "stateMismatch": "认证失败：状态不匹配。请重试。",
       "addDriveFailed": "添加失败：{{message}}",
       "userIdMismatch": "重新授权使用的账户与原云盘所有者不一致，请使用相同账户登录。"
-    }
+    },
+    "folderWillMerge": "此文件夹不为空：其中的文件将与您的云端合并并上传。"
   },
   "popup": {
     "allDrives": "全部",
