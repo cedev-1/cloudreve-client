@@ -56,7 +56,7 @@ crates/cloudreve-sync/       the app side
    early. A failed listing (offline) keeps serving the last known content.
    One listing per folder is under way at a time, shared by every request
    (`Flight` in `tree.rs`). A folder already known is served as it is after
-   `LISTING_GRACE` (2 s) if the server is slow or silent, unless it was
+   `LISTING_GRACE` (1 s) if the server is slow or silent, unless it was
    changed from here since. An answer never undoes a rename, an upload or a
    creation made after it was requested.
 2. `open` asks the server for nothing; the first read that has to download

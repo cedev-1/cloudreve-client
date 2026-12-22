@@ -33,10 +33,11 @@ pub const LISTING_TTL: Duration = Duration::from_secs(5);
 /// How long a request waits for the new listing of a folder whose content is
 /// already known, before being answered from what is known. The listing goes
 /// on in the background and serves the requests after it. Long enough for an
-/// ordinary server to answer first; under the 3 s after which the macOS NFS
-/// client resends (`MOUNT_OPTS`), so that a server gone silent does not
-/// freeze folders already browsed.
-pub const LISTING_GRACE: Duration = Duration::from_secs(2);
+/// ordinary server to answer first. Short enough for the NFS adapter to still
+/// answer within the time it gives a LOOKUP or READDIRPLUS (1.5 s,
+/// `VfsNfs::listing_budget`): past that it says "try again later", and the app
+/// waits 4 s for a folder whose content is at hand.
+pub const LISTING_GRACE: Duration = Duration::from_secs(1);
 
 /// Opaque handle to a node in the tree. Allocated once per (parent, name)
 /// pair and stable for the lifetime of the `VfsTree`, so frontends (NFS on

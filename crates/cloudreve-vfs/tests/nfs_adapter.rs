@@ -913,6 +913,33 @@ async fn getattr_of_a_folder_does_not_wait_for_a_slow_refresh() {
     }
 }
 
+/// The server went silent: folders already browsed stay browsable, without
+/// the "try again later" that costs the app four seconds each time.
+#[tokio::test]
+async fn a_known_folder_is_answered_at_once_while_the_server_is_silent() {
+    let env = VfsTestEnv::new().await;
+    env.set_remote_files(vec![remote_file("a.txt", 1, "e1")]).await;
+    let vfs = new_vfs(&env);
+    let fs = VfsNfs::new(vfs.clone()); // the timings of a real mount
+    let root = fs.root_dir();
+    assert_eq!(collect_all(&fs, &root).await.len(), 1);
+    for (what, lookup) in [("LOOKUP", true), ("READDIRPLUS", false)] {
+        env.slow_down_listing("", Duration::from_secs(6));
+        vfs.remote_changed(&format!("{}/a.txt", common::REMOTE_BASE)).await;
+        let started = std::time::Instant::now();
+        if lookup {
+            fs.lookup(&root, &fname("a.txt")).await.expect(what);
+        } else {
+            assert_eq!(collect_all(&fs, &root).await.len(), 1);
+        }
+        assert!(started.elapsed() < Duration::from_millis(1500), "{what} held {:?}", started.elapsed());
+        // The next round starts from a listing of its own.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        env.slow_down_listing("", Duration::ZERO);
+        assert_eq!(collect_all(&fs, &root).await.len(), 1);
+    }
+}
+
 /// `rm -r` deletes what one page listed, then asks for the next. With
 /// positions as cookies, the entries that slid into the deleted ones'
 /// places were skipped, and the folder was "not empty" in the end.
