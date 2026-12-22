@@ -596,3 +596,29 @@ async fn a_drive_saved_before_the_folder_was_recorded_starts_normally() {
     let file = app.drives_file();
     until("the folder to be recorded", || std::fs::read_to_string(&file).unwrap().contains("sync_root_id")).await;
 }
+
+// ------------------------------------------------------- resume
+
+/// Resuming a drive whose folder cannot be opened fails, and says why;
+/// "Retry" is then not taken for a resume of a drive already running.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_resume_can_be_retried_and_does_not_stop_the_other_drives() {
+    let (app, id) = synced().await;
+    let other = drive("Other", &app.cloud.uri(), app.root.path().join("Other"), DriveMode::FullMirror);
+    app.manager.add_drive(other.clone()).await.unwrap();
+    app.manager.pause_drive(&id).await.unwrap();
+    app.manager.pause_drive(&other.id).await.unwrap();
+    app.unplug();
+
+    app.manager.resume_drive(&id).await.expect_err("the folder is gone");
+    app.manager.resume_drive(&other.id).await.expect("the other drive is fine");
+    assert!(app.info(&id).await.mount_error.is_some());
+    assert!(!app.info(&other.id).await.paused);
+    app.manager.resume_drive(&id).await.expect_err("Retry really tries again");
+
+    app.plug_back();
+    app.cloud.put("later.txt", b"added meanwhile");
+    app.manager.resume_drive(&id).await.expect("retry");
+    let later = app.dir().join("later.txt");
+    until("the drive to sync again", || later.exists()).await;
+}

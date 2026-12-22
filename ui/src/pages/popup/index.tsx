@@ -146,13 +146,19 @@ export default function Popup() {
         // Pause/resume all drives
         const drives = summary?.drives ?? [];
         for (const drive of drives) {
-          await invoke(isPaused ? "resume_sync" : "pause_sync", { driveId: drive.id });
+          // One drive that cannot resume must not keep the others paused; the
+          // summary shows why it could not.
+          try {
+            await invoke(isPaused ? "resume_sync" : "pause_sync", { driveId: drive.id });
+          } catch (error) {
+            console.error("Failed to toggle pause:", drive.id, error);
+          }
         }
       }
-      fetchSummary();
     } catch (error) {
       console.error("Failed to toggle pause:", error);
     }
+    fetchSummary();
   };
 
   const hasActiveTasks =

@@ -805,6 +805,8 @@ impl DriveManager {
                     tracing::error!(target: "drive::manager", drive_id = %id, error = ?e, "Failed to open the drive's folder");
                     let message = folder_problem_message(mode, &e, mount.get_sync_path().await.as_path());
                     mount.set_mount_problem(Some(message.clone()));
+                    // Notices when the folder is back, as after a failed launch.
+                    mount.spawn_periodic_sync().await;
                     return Err(anyhow::anyhow!(message));
                 }
             }
