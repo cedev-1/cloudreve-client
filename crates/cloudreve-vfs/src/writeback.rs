@@ -35,6 +35,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, Mutex as TokioMutex};
 
+use crate::deleted_open::is_deleted_open_path;
+
 /// Idle time after the last write before the (Task 8) background flusher
 /// moves a draft still in `Editing` to `Pending` and queues it for upload.
 /// Lives here, not in the flusher, because the draft lifecycle it gates is
@@ -650,6 +652,12 @@ impl DraftStore {
         self.set_state(remote_path, DraftState::Editing)
     }
 
+    /// The drafts of files deleted while open (`crate::deleted_open`): never
+    /// uploaded, gone with the file's last close or at the next mount.
+    pub(crate) fn deleted_open(&self) -> Vec<String> {
+        self.entries.values().map(|e| &e.remote_path).filter(|path| is_deleted_open_path(path)).cloned().collect()
+    }
+
     /// The drafts being edited whose content is not on the server.
     pub fn editing(&self) -> Vec<String> {
         self.entries
@@ -665,7 +673,11 @@ impl DraftStore {
         let mut due = Vec::new();
         let mut later = false;
         for entry in self.entries.values() {
-            if entry.state != DraftState::Editing || entry.uploaded.is_some() || entry.diverged {
+            if entry.state != DraftState::Editing
+                || entry.uploaded.is_some()
+                || entry.diverged
+                || is_deleted_open_path(&entry.remote_path)
+            {
                 continue;
             }
             if entry.last_write.elapsed() >= idle {
@@ -896,9 +908,10 @@ impl DraftStore {
 
     /// How many files have local changes the server does not have yet:
     /// every draft, whatever its state, except those kept only for a handle
-    /// still open (`Entry::uploaded`).
+    /// still open (`Entry::uploaded`) and those of files already deleted
+    /// (`deleted_open`).
     pub fn len(&self) -> usize {
-        self.entries.values().filter(|e| e.uploaded.is_none()).count()
+        self.entries.values().filter(|e| e.uploaded.is_none() && !is_deleted_open_path(&e.remote_path)).count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -907,7 +920,7 @@ impl DraftStore {
 
     /// Remote paths of every draft waiting to be uploaded or currently
     /// being uploaded — what Task 8's flusher and startup resume loop
-    /// iterate over.
+    /// iterate over. Not those of files deleted while open (`deleted_open`).
     ///
     /// Ordering is UNSPECIFIED and MUST NOT be relied on: this iterates
     /// `entries`, a `HashMap`, so the order is arbitrary and can change
@@ -934,6 +947,7 @@ impl DraftStore {
         self.entries
             .values()
             .filter(|e| matches!(e.state, DraftState::Pending | DraftState::Uploading))
+            .filter(|e| !is_deleted_open_path(&e.remote_path))
             .map(|e| e.remote_path.clone())
             .collect()
     }
@@ -1388,8 +1402,13 @@ impl WriteBackQueue {
     }
 
     /// Queues an upload cycle for `remote_path`, to start after `delay`.
-    /// Replaces the one already queued for it, if any.
+    /// Replaces the one already queued for it, if any. The one place an
+    /// upload starts from: never for a file deleted while open
+    /// (`crate::deleted_open`), which would put it back in the cloud.
     fn schedule(&self, remote_path: String, delay: Duration) {
+        if is_deleted_open_path(&remote_path) {
+            return;
+        }
         // Held throughout: `shutdown` sets `stopped` before it drains the
         // tickets, and the task looks for its ticket only once it exists.
         let mut tickets = self.tickets.lock().unwrap();
@@ -1568,10 +1587,12 @@ impl WriteBackQueue {
     pub async fn follow_rename(&self, old_path: &str, new_path: &str) {
         if self.cancel(old_path) {
             // Closes the old path's cycle (see `VfsEvent`); `arm` below
-            // opens one under the new path.
-            let _ = self.events.send(crate::vfs::VfsEvent::UploadRenamed {
-                from: old_path.to_string(),
-                to: new_path.to_string(),
+            // opens one under the new path, unless the file was deleted
+            // while open (`schedule`).
+            let _ = self.events.send(if is_deleted_open_path(new_path) {
+                crate::vfs::VfsEvent::UploadCancelled { remote_path: old_path.to_string() }
+            } else {
+                crate::vfs::VfsEvent::UploadRenamed { from: old_path.to_string(), to: new_path.to_string() }
             });
         }
         {

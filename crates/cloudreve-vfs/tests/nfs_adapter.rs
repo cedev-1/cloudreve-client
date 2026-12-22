@@ -969,6 +969,42 @@ async fn a_scratch_file_deleted_while_open_stays_usable_and_never_reaches_the_se
     assert_eq!(env.uploaded_names(), Vec::<String>::new());
 }
 
+/// The file is gone for the user: nothing may bring it back to the cloud,
+/// neither the flush of files left open, nor a reconnect, nor the next launch
+/// after a crash.
+#[tokio::test]
+async fn a_file_deleted_while_open_is_never_uploaded_however_long_it_stays_open() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.set_remote_files(vec![]).await;
+    let vfs = new_vfs(&env);
+    vfs.set_idle_flush_for_tests(Duration::from_millis(100));
+    let fs = VfsNfs::new(vfs.clone());
+    let root = fs.root_dir();
+    let (file, _) = fs.create(&root, &fname("scratch.tmp"), sattr3::default()).await.unwrap();
+    fs.rename(&root, &fname("scratch.tmp"), &root, &fname(".nfs.00000001.0a2f")).await.unwrap();
+    fs.write(&file, 0, b"still written", stable_how::UNSTABLE).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(vfs.retry_pending_uploads().await, 0);
+    tokio::time::timeout(Duration::from_secs(5), vfs.wait_for_writeback_idle()).await.unwrap();
+    assert_eq!(env.uploaded_names(), Vec::<String>::new());
+    assert_eq!(vfs.unsynced_file_count().await, 0, "a deleted file is not waiting for its upload");
+    assert_eq!(fs.read(&file, 0, 100).await.unwrap().0, b"still written");
+
+    vfs.shutdown();
+    let relaunched = new_vfs(&env);
+    tokio::time::timeout(Duration::from_secs(5), relaunched.wait_for_writeback_idle()).await.unwrap();
+    assert_eq!(env.uploaded_names(), Vec::<String>::new());
+
+    // An app's own file of such a name would never be uploaded either.
+    assert_eq!(
+        fs.create(&root, &fname(".nfs.00000009.0001"), sattr3::default()).await.unwrap_err(),
+        nfsstat3::NFS3ERR_INVAL
+    );
+}
+
 /// A file the server has: readable until the last close, then deleted
 /// there too. Changes written to it meanwhile are nobody's to keep.
 #[tokio::test]

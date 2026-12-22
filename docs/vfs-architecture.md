@@ -156,9 +156,10 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
   and Nautilus offer to delete immediately instead of moving files into a
   hidden folder of the cloud.
 - A file deleted while open: the macOS NFS client renames it to `.nfs.<id>`
-  until the last close. `deleted_open.rs` hides it, never uploads it, and
-  records it in `<cache>/deleted-open.json`, so that what a crash leaves on the
-  server is deleted at the next mount. (While it is open, a file the server
+  until the last close. `deleted_open.rs` hides it, no upload ever starts for
+  a file of that name (idle flush, retries and relaunch included), and it is
+  recorded in `<cache>/deleted-open.json`, so that what a crash leaves, on the
+  server or as a draft, is deleted at the next mount. (While it is open, a file the server
   already had is there under that name.) On Linux deleting an open file answers
   busy.
 - Temp files editors rename onto the real name (`.goutputstream-*`,

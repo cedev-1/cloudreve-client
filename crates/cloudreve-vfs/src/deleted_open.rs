@@ -13,13 +13,16 @@
 //! already has IS renamed there meanwhile — deleting it at once would lose
 //! what the app has not read yet. Every such path is written down before
 //! the rename, and what is left is deleted at unmount or at the next mount.
+//!
+//! Whoever would start an upload asks [`is_deleted_open_path`] first: the
+//! flush of files left open, the retries, the resume at launch.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
-use cloudreve_api::models::uri::{canonical_uri, child_uri, names_under};
+use cloudreve_api::models::uri::{canonical_uri, child_uri, names_under, uri_name};
 
 use crate::tree::NodeId;
 use crate::vfs::{FileHandle, Vfs};
@@ -29,6 +32,12 @@ use crate::vfs::{FileHandle, Vfs};
 pub(crate) fn is_deleted_open_name(name: &str) -> bool {
     name.strip_prefix(".nfs.")
         .is_some_and(|id| id.len() >= 4 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.'))
+}
+
+/// [`is_deleted_open_name`] for the file at `remote_path`: nobody can see it
+/// any more, so its draft is never uploaded (`crate::writeback`).
+pub(crate) fn is_deleted_open_path(remote_path: &str) -> bool {
+    is_deleted_open_name(&uri_name(remote_path))
 }
 
 struct DeletedFile {
@@ -139,10 +148,12 @@ impl DeletedOpenFiles {
         self.files.lock().await.iter().filter(|(_, f)| f.parent == dir).map(|(node, _)| *node).collect()
     }
 
-    /// Deletes what earlier mounts left behind.
+    /// Deletes what earlier mounts left behind: what the journal names, and
+    /// the drafts of such files, which nothing else would ever end.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) async fn remove_leftovers(&self) {
-        let paths: Vec<String> = self.paths.lock().unwrap().iter().cloned().collect();
+        let mut paths = self.paths.lock().unwrap().clone();
+        paths.extend(self.vfs.deleted_open_drafts().await);
         for path in paths {
             let _renaming = self.renaming.lock().await;
             if self.files.lock().await.values().any(|f| f.path == path) {

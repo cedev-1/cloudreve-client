@@ -462,6 +462,11 @@ impl Filesystem for VfsFuse {
             reply.error(libc::EINVAL);
             return;
         };
+        // Such a file is never uploaded: see `Vfs::create`.
+        if crate::deleted_open::is_deleted_open_name(newname) {
+            reply.error(libc::EINVAL);
+            return;
+        }
         let vfs = self.vfs.clone();
         let (name, newname) = (name.to_string(), newname.to_string());
         // Spawned, like `unlink`: the facade may wait (`BUSY_GRACE`) for a

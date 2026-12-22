@@ -25,6 +25,7 @@ use cloudreve_api::models::uri::{canonical_uri, child_uri, uri_name};
 use tokio::sync::{mpsc, Mutex, RwLock};
 
 use crate::cache::{BlockCache, FileKey, BLOCK_SIZE};
+use crate::deleted_open::is_deleted_open_name;
 use crate::junk::{self, JunkKind};
 use crate::nudge::{Nudger, Perform, NUDGE_DEBOUNCE};
 use crate::tree::{NodeAttr, NodeId, VfsTree};
@@ -1707,6 +1708,12 @@ impl Vfs {
         }
         if junk_kind.is_none() {
             check_new_name(name)?;
+            // Never uploaded (`crate::deleted_open`), and only the macOS
+            // client makes such names, by renaming: an app's own file would
+            // silently stay off the server.
+            if is_deleted_open_name(name) {
+                return Err(anyhow::Error::new(InvalidNameError { name: name.to_string() }));
+            }
         }
 
         let open_lock = self.open_lock_for(&remote_path);
@@ -2513,6 +2520,12 @@ impl Vfs {
         let of = self.open_file(h).await?;
         let Some(data) = self.drafts.lock().await.data_path(&of.key.remote_path) else { return Ok(()) };
         tokio::task::spawn_blocking(move || sync_draft(&data)).await.context("fsync task panicked")?
+    }
+
+    /// The drafts of files deleted while open (`crate::deleted_open`).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) async fn deleted_open_drafts(&self) -> Vec<String> {
+        self.drafts.lock().await.deleted_open()
     }
 
     /// Whether `node` has local changes not uploaded yet.
