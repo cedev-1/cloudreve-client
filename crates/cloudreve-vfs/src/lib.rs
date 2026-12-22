@@ -20,6 +20,7 @@ pub mod fuse;
 pub mod mount;
 pub mod nfs;
 pub mod nudge;
+mod pending;
 mod ratelimit;
 pub mod tree;
 pub mod vfs;

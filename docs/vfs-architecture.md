@@ -61,9 +61,12 @@ crates/cloudreve-sync/       the app side
    bytes. The cache is capped (10 GiB, clamped down on a nearly full disk,
    512 MiB floor); open files are pinned; drafts are never evicted.
 
-On macOS a read slower than the NFS soft timeout answers `NFS3ERR_JUKEBOX`
-so the kernel retries instead of failing (`nfs.rs`). On Linux, read-side
-requests run as tasks, so one slow download never blocks the mount.
+On macOS a request slower than the NFS soft timeout (a read, a listing, the
+first write to a big file) answers `NFS3ERR_JUKEBOX` so the kernel retries
+instead of failing; the work goes on in `pending.rs`, which gives its result to
+the retry, and never to a different or newer request. On Linux, every request
+that may use the network runs as a task, so one slow download never blocks the
+mount.
 
 ## Writing
 

@@ -83,6 +83,7 @@ use nfs3_server::vfs::{
     DirEntryPlus, FileHandleU64, NextResult, NfsFileSystem, NfsReadFileSystem, ReadDirPlusIterator,
 };
 
+use crate::pending::{Change, Changes, Pending};
 use crate::frontend_util::{
     classify_error, process_gid, process_uid, to_frontend_attr, FrontendAttr, FrontendErrno,
 };
@@ -132,29 +133,23 @@ use crate::vfs::Vfs;
 /// past 9s.
 pub const READ_JUKEBOX_AFTER: Duration = Duration::from_secs(2);
 
-/// A READ answered with JUKEBOX whose client never came back (it gave up,
-/// or the app went away) is dropped after this long, so its result does
-/// not sit in [`VfsNfs`]'s in-flight map forever.
-const ABANDONED_READ_TTL: Duration = Duration::from_secs(120);
-
 /// The exact arguments of a READ RPC. The client resends a JUKEBOX'd READ
 /// with the same handle, offset and count (only the xid changes), so this
 /// is what lets a retry find the fetch its first attempt started.
 type ReadKey = (u64, u64, u32);
-type ReadResult = Result<(Vec<u8>, bool), nfsstat3>;
 
-/// Which slow mutating call a parked task belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum SlowOp {
-    Write,
-    Resize,
+/// A finished READ, with the version of the file it read: a later request
+/// may only get it while that is still the current one.
+#[derive(Clone)]
+struct ReadDone {
+    data: Vec<u8>,
+    eof: bool,
+    etag: String,
 }
 
-/// A resent WRITE carries the same handle, offset and length; a resent
-/// resize the same handle and size.
-type SlowKey = (SlowOp, u64, u64, u64);
-/// A parked slow WRITE/resize: when it was parked, and its task.
-type ParkedOp = (Instant, JoinHandle<Result<(), nfsstat3>>);
+/// One folder's listing.
+type Listing = Arc<Vec<(NodeId, NodeAttr)>>;
+
 /// An exclusive CREATE's verifier and the fileid it created.
 type RecentCreate = ([u8; 8], u64);
 
@@ -182,12 +177,17 @@ pub struct VfsNfs {
     rpc_counts: Option<Arc<RpcCounts>>,
     /// [`READ_JUKEBOX_AFTER`] in production; see [`VfsNfs::with_read_jukebox_after`].
     read_jukebox_after: Duration,
-    /// READs that outlived [`READ_JUKEBOX_AFTER`] and were answered with
-    /// JUKEBOX, still running, waiting for the client's resend.
-    slow_reads: Mutex<HashMap<ReadKey, (Instant, JoinHandle<ReadResult>)>>,
-    /// WRITEs and resizes that outlived the JUKEBOX threshold, still running,
-    /// waiting for the client's resend — see `run_or_jukebox`.
-    slow_ops: Mutex<HashMap<SlowKey, ParkedOp>>,
+    /// READs in progress, and those answered with JUKEBOX waiting for the
+    /// client's resend (`crate::pending`, as for all four below).
+    reads: Pending<ReadKey, ReadDone>,
+    /// WRITEs and resizes.
+    changes: Changes,
+    /// LOOKUPs, by folder and name, slow when the folder must be listed.
+    lookups: Pending<(u64, String), Option<u64>>,
+    /// READDIRPLUS listings, by folder.
+    listings: Pending<u64, Listing>,
+    /// GETATTRs.
+    attrs: Pending<u64, Option<NodeAttr>>,
     /// Recent exclusive CREATEs: (parent fileid, name) -> (verifier, fileid),
     /// so a resent one is recognized — see `create_exclusive`.
     exclusive_creates: Mutex<HashMap<(u64, String), RecentCreate>>,
@@ -208,9 +208,12 @@ impl VfsNfs {
             read_jukebox_after,
             read_log: None,
             rpc_counts: None,
-            slow_reads: Mutex::new(HashMap::new()),
+            reads: Pending::default(),
+            changes: Changes::default(),
+            lookups: Pending::default(),
+            listings: Pending::default(),
+            attrs: Pending::default(),
             exclusive_creates: Mutex::new(HashMap::new()),
-            slow_ops: Mutex::new(HashMap::new()),
         }
     }
 
@@ -239,6 +242,7 @@ impl VfsNfs {
 
     /// The same adapter with nothing in flight: a second server for a mount
     /// attempt the first one failed.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn fresh(&self) -> Self {
         Self {
             read_log: self.read_log.clone(),
@@ -253,31 +257,105 @@ impl VfsNfs {
     }
 
     /// Runs `op` (a WRITE or a resize) as a task; if it outlives
-    /// `read_jukebox_after`, answers JUKEBOX and parks it under `key` for
-    /// the client's resend — same scheme and reasons as READ's (see
+    /// `read_jukebox_after`, answers JUKEBOX and leaves it running for the
+    /// client's resend — same scheme and reasons as READ's (see
     /// [`READ_JUKEBOX_AFTER`]). The first write to a file not yet drafted
     /// downloads the whole file (`Vfs::write`, D2): for a big remote file
-    /// that outlived the client's soft timeout, and the app got EIO.
-    async fn run_or_jukebox(
+    /// that outlived the client's soft timeout, and the app got EIO. `data`
+    /// is what tells a resend from another write at the same place.
+    async fn apply(
         &self,
-        key: SlowKey,
+        change: Change,
+        data: Arc<Vec<u8>>,
         op: impl std::future::Future<Output = Result<(), nfsstat3>> + Send + 'static,
     ) -> Result<(), nfsstat3> {
-        let mut task = {
-            let mut slow = self.slow_ops.lock().unwrap();
-            slow.retain(|_, (since, _)| since.elapsed() < ABANDONED_READ_TTL);
-            match slow.remove(&key) {
-                Some((_, task)) => task,
-                None => tokio::spawn(op),
-            }
+        let node = change.node();
+        // Whoever asks from now on must see the change: nothing read
+        // before it may answer them. Again once it is done, for what was
+        // read meanwhile.
+        self.forget_content_of(node);
+        let running = self.changes.join_or_start(change, data, op);
+        let Some(result) = running.wait(self.read_jukebox_after).await else {
+            return Err(nfsstat3::NFS3ERR_JUKEBOX);
         };
-        match tokio::time::timeout(self.read_jukebox_after, &mut task).await {
-            Ok(joined) => joined.unwrap_or(Err(nfsstat3::NFS3ERR_IO)),
-            Err(_) => {
-                self.slow_ops.lock().unwrap().insert(key, (Instant::now(), task));
-                Err(nfsstat3::NFS3ERR_JUKEBOX)
+        self.changes.remove(&change, &running);
+        self.forget_content_of(node);
+        result
+    }
+
+    fn forget_content_of(&self, node: u64) {
+        self.reads.retain(|(read, _, _)| *read != node);
+        self.attrs.retain(|asked| *asked != node);
+    }
+
+    /// Call after creating, removing or renaming something: slow answers
+    /// about names and folders are out of date.
+    fn forget_names(&self) {
+        self.lookups.retain(|_| false);
+        self.listings.retain(|_| false);
+        self.attrs.retain(|_| false);
+    }
+
+    /// How long LOOKUP and READDIRPLUS wait for a folder to be listed, and
+    /// GETATTR for it to be refreshed. One RPC may do one of the former and
+    /// up to two GETATTRs (the server adds attributes to its replies), and
+    /// together they must stay near [`READ_JUKEBOX_AFTER`].
+    fn listing_budget(&self) -> Duration {
+        self.read_jukebox_after / 4 * 3
+    }
+
+    fn getattr_budget(&self) -> Duration {
+        self.read_jukebox_after / 4
+    }
+
+    /// `node`'s last known attributes if it is a folder, without refreshing
+    /// them. The timeout: for a file this may list its folder.
+    async fn known_folder(&self, node: NodeId) -> Option<NodeAttr> {
+        let known = tokio::time::timeout(Duration::from_millis(50), self.vfs.tree().getattr(node)).await;
+        known.ok()?.ok()?.filter(|attr| attr.is_dir)
+    }
+
+    /// Attributes of `node`. A folder whose refresh is slow (it is listed
+    /// again, `Vfs::getattr`) answers with what is known of it: the refresh
+    /// goes on, and the client asks again within a second. A file in that
+    /// case has just changed on the server, so its old size would be wrong:
+    /// JUKEBOX.
+    async fn attr_of(&self, node: NodeId) -> Result<NodeAttr, nfsstat3> {
+        if let Some(earlier) = self.attrs.get(&node.0) {
+            if let Some(known) = self.known_folder(node).await {
+                if earlier.is_running() {
+                    return Ok(known);
+                }
+                // Finished since: what is known is at least as recent.
+                self.attrs.remove(&node.0, &earlier);
             }
         }
+        let mut asked = self.ask_attr(node, self.getattr_budget()).await;
+        if matches!(asked, Err(nfsstat3::NFS3ERR_JUKEBOX)) {
+            if let Some(known) = self.known_folder(node).await {
+                return Ok(known);
+            }
+            asked = self.ask_attr(node, self.listing_budget()).await;
+        }
+        asked?.ok_or_else(|| to_nfsstat3(FrontendErrno::NotFound))
+    }
+
+    async fn ask_attr(&self, node: NodeId, budget: Duration) -> Result<Option<NodeAttr>, nfsstat3> {
+        let vfs = self.vfs.clone();
+        self.attrs
+            .ask(node.0, budget, move || async move {
+                vfs.getattr(node).await.map_err(|e| to_errno(&e))
+            })
+            .await
+    }
+
+    /// Whether `done` is still what a READ of `node` would return. Unknown
+    /// within `budget` counts as no.
+    async fn is_current(&self, node: NodeId, done: &ReadDone, budget: Duration) -> bool {
+        matches!(
+            tokio::time::timeout(budget, self.vfs.getattr(node)).await,
+            Ok(Ok(Some(attr))) if attr.etag == done.etag
+        )
     }
 
     fn is_never_index(&self, dir: &FileHandleU64, name: &str) -> bool {
@@ -439,7 +517,7 @@ fn never_index_attr() -> fattr3 {
 /// One whole READ against the facade: attrs for the eof flag, then an
 /// open/read/close of a facade handle (open-per-operation, see the module
 /// doc). Runs as its own task so it can outlive the RPC that started it.
-async fn read_once(vfs: Arc<Vfs>, node: NodeId, offset: u64, count: u32) -> ReadResult {
+async fn read_once(vfs: Arc<Vfs>, node: NodeId, offset: u64, count: u32) -> Result<ReadDone, nfsstat3> {
     let attr = vfs
         .getattr(node)
         .await
@@ -455,7 +533,7 @@ async fn read_once(vfs: Arc<Vfs>, node: NodeId, offset: u64, count: u32) -> Read
     crate::frontend_util::close_logged(&vfs, handle).await;
     let data = result.map_err(|e| to_errno(&e))?;
     let eof = offset.saturating_add(data.len() as u64) >= attr.size;
-    Ok((data.to_vec(), eof))
+    Ok(ReadDone { data: data.to_vec(), eof, etag: attr.etag })
 }
 
 impl NfsReadFileSystem for VfsNfs {
@@ -476,14 +554,19 @@ impl NfsReadFileSystem for VfsNfs {
         if self.is_never_index(dirid, &name) {
             return Ok(FileHandleU64::new(NEVER_INDEX_FILEID));
         }
-        match self.vfs.lookup(parent, &name).await {
-            Ok(Some((id, _attr))) => Ok(FileHandleU64::new(id.0)),
-            // Lookup miss: the facade's `Ok(None)`, not an error — routed
-            // through the SAME `to_nfsstat3` conversion as everything else
-            // (see the module doc and `FrontendErrno::NotFound`'s doc).
-            Ok(None) => Err(to_nfsstat3(FrontendErrno::NotFound)),
-            Err(err) => Err(to_errno(&err)),
-        }
+        let vfs = self.vfs.clone();
+        let key = (parent.0, name.clone());
+        let found = self
+            .lookups
+            .ask(key, self.listing_budget(), move || async move {
+                let found = vfs.lookup(parent, &name).await.map_err(|e| to_errno(&e))?;
+                Ok::<_, nfsstat3>(found.map(|(id, _attr)| id.0))
+            })
+            .await?;
+        // Lookup miss: the facade's `Ok(None)`, not an error — routed
+        // through the SAME `to_nfsstat3` conversion as everything else
+        // (see the module doc and `FrontendErrno::NotFound`'s doc).
+        found.map(FileHandleU64::new).ok_or_else(|| to_nfsstat3(FrontendErrno::NotFound))
     }
 
     async fn getattr(&self, id: &FileHandleU64) -> Result<fattr3, nfsstat3> {
@@ -492,11 +575,8 @@ impl NfsReadFileSystem for VfsNfs {
             return Ok(never_index_attr());
         }
         let node = NodeId(id.as_u64());
-        match self.vfs.getattr(node).await {
-            Ok(Some(attr)) => Ok(to_fattr3(&to_frontend_attr(node.0, &attr))),
-            Ok(None) => Err(to_nfsstat3(FrontendErrno::NotFound)),
-            Err(err) => Err(to_errno(&err)),
-        }
+        let attr = self.attr_of(node).await?;
+        Ok(to_fattr3(&to_frontend_attr(node.0, &attr)))
     }
 
     async fn read(
@@ -518,21 +598,27 @@ impl NfsReadFileSystem for VfsNfs {
         if id.as_u64() == NEVER_INDEX_FILEID {
             return Ok((Vec::new(), true));
         }
-        let key: ReadKey = (id.as_u64(), offset, count);
-        let mut task = {
-            let mut slow = self.slow_reads.lock().unwrap();
-            slow.retain(|_, (since, _)| since.elapsed() < ABANDONED_READ_TTL);
-            match slow.remove(&key) {
-                Some((_, task)) => task,
-                None => tokio::spawn(read_once(self.vfs.clone(), NodeId(key.0), offset, count)),
+        let node = NodeId(id.as_u64());
+        let key: ReadKey = (node.0, offset, count);
+        let started = Instant::now();
+        loop {
+            let left = self.read_jukebox_after.saturating_sub(started.elapsed());
+            let (running, joined) =
+                self.reads.join_or_start(key, read_once(self.vfs.clone(), node, offset, count));
+            let Some(result) = running.wait(left).await else {
+                return Err(nfsstat3::NFS3ERR_JUKEBOX);
+            };
+            self.reads.remove(&key, &running);
+            // Another request started it, maybe long ago: the file may have
+            // changed on the server since (a local change forgets it, see
+            // `apply`).
+            if let (true, Ok(done)) = (joined, &result) {
+                let left = self.read_jukebox_after.saturating_sub(started.elapsed());
+                if !self.is_current(node, done, left).await {
+                    continue;
+                }
             }
-        };
-        match tokio::time::timeout(self.read_jukebox_after, &mut task).await {
-            Ok(joined) => joined.unwrap_or(Err(nfsstat3::NFS3ERR_IO)),
-            Err(_) => {
-                self.slow_reads.lock().unwrap().insert(key, (Instant::now(), task));
-                Err(nfsstat3::NFS3ERR_JUKEBOX)
-            }
+            return result.map(|done| (done.data, done.eof));
         }
     }
 
@@ -543,18 +629,25 @@ impl NfsReadFileSystem for VfsNfs {
     ) -> Result<impl ReadDirPlusIterator<FileHandleU64>, nfsstat3> {
         self.count(|c| &c.readdirplus);
         let dir = NodeId(dirid.as_u64());
-        let mut listing = self.vfs.readdir(dir).await.map_err(|e| to_errno(&e))?;
-        // The root's own sidecar, the one junk file listed: otherwise the
-        // client, holding this listing, answers every lookup of it with
-        // ENOENT without asking, and the root's FinderInfo (the drive
-        // folder's custom icon) can be neither set nor read once Finder
-        // has listed the folder. See `crate::appledouble`. Last, so the
-        // cookies of the real entries do not move.
-        if dir == self.vfs.tree().root() {
-            if let Ok(Some(sidecar)) = self.vfs.lookup(dir, ROOT_SIDECAR_NAME).await {
-                listing.push(sidecar);
-            }
-        }
+        let vfs = self.vfs.clone();
+        let listing = self
+            .listings
+            .ask(dir.0, self.listing_budget(), move || async move {
+                let mut listing = vfs.readdir(dir).await.map_err(|e| to_errno(&e))?;
+                // The root's own sidecar, the one junk file listed: otherwise
+                // the client, holding this listing, answers every lookup of
+                // it with ENOENT without asking, and the root's FinderInfo
+                // (the drive folder's custom icon) can be neither set nor
+                // read once Finder has listed the folder. See
+                // `crate::appledouble`.
+                if dir == vfs.tree().root() {
+                    if let Ok(Some(sidecar)) = vfs.lookup(dir, ROOT_SIDECAR_NAME).await {
+                        listing.push(sidecar);
+                    }
+                }
+                Ok::<_, nfsstat3>(Arc::new(listing))
+            })
+            .await?;
         let start = cookie as usize;
         if start > listing.len() {
             // Per the module doc: a directory reshuffle between two paged
@@ -616,7 +709,7 @@ impl NfsFileSystem for VfsNfs {
         // pretending to honor a value it can't keep.
         if let Nfs3Option::Some(size) = setattr.size {
             let vfs = self.vfs.clone();
-            self.run_or_jukebox((SlowOp::Resize, node.0, size, 0), async move {
+            self.apply(Change::Resize { node: node.0, size }, Arc::default(), async move {
                 let handle = vfs.open(node).await.map_err(|e| to_errno(&e))?;
                 let result = vfs.truncate(handle, size).await;
                 crate::frontend_util::close_logged(&vfs, handle).await;
@@ -646,8 +739,9 @@ impl NfsFileSystem for VfsNfs {
         }
         let node = NodeId(id.as_u64());
         let vfs = self.vfs.clone();
-        let bytes = data.to_vec();
-        self.run_or_jukebox((SlowOp::Write, node.0, offset, data.len() as u64), async move {
+        let bytes = Arc::new(data.to_vec());
+        let change = Change::Write { node: node.0, offset, len: data.len() as u64 };
+        self.apply(change, bytes.clone(), async move {
             let handle = vfs.open(node).await.map_err(|e| to_errno(&e))?;
             let result = vfs.write(handle, offset, &bytes).await;
             crate::frontend_util::close_logged(&vfs, handle).await;
@@ -681,6 +775,7 @@ impl NfsFileSystem for VfsNfs {
         // `setattr`'s doc: the facade has nowhere to persist it, and D7
         // fixes every entry's reported mode regardless.
         let (node, handle) = self.vfs.create(parent, &name).await.map_err(|e| to_errno(&e))?;
+        self.forget_names();
         crate::frontend_util::close_logged(&self.vfs, handle).await;
         let attr = self
             .vfs
@@ -711,6 +806,7 @@ impl NfsFileSystem for VfsNfs {
         let key = (dirid.as_u64(), name.clone());
         match self.vfs.create(parent, &name).await {
             Ok((node, handle)) => {
+                self.forget_names();
                 crate::frontend_util::close_logged(&self.vfs, handle).await;
                 let mut recent = self.exclusive_creates.lock().unwrap();
                 if recent.len() >= 1024 {
@@ -747,6 +843,7 @@ impl NfsFileSystem for VfsNfs {
             return Err(nfsstat3::NFS3ERR_EXIST);
         }
         let node = self.vfs.mkdir(parent, &name).await.map_err(|e| to_errno(&e))?;
+        self.forget_names();
         let attr = self
             .vfs
             .getattr(node)
@@ -762,7 +859,9 @@ impl NfsFileSystem for VfsNfs {
         if self.is_never_index(dirid, &name) {
             return Err(nfsstat3::NFS3ERR_ACCES);
         }
-        self.vfs.unlink(parent, &name).await.map_err(|e| to_errno(&e))
+        let removed = self.vfs.unlink(parent, &name).await;
+        self.forget_names();
+        removed.map_err(|e| to_errno(&e))
     }
 
     async fn rename<'a>(
@@ -779,10 +878,9 @@ impl NfsFileSystem for VfsNfs {
         if self.is_never_index(from_dirid, &from_name) || self.is_never_index(to_dirid, &to_name) {
             return Err(nfsstat3::NFS3ERR_ACCES);
         }
-        self.vfs
-            .rename(from_parent, &from_name, to_parent, &to_name)
-            .await
-            .map_err(|e| to_errno(&e))
+        let renamed = self.vfs.rename(from_parent, &from_name, to_parent, &to_name).await;
+        self.forget_names();
+        renamed.map_err(|e| to_errno(&e))
     }
 
     async fn symlink<'a>(
@@ -806,7 +904,7 @@ impl NfsFileSystem for VfsNfs {
 /// Iterates one directory snapshot for `readdirplus` — see the module doc
 /// for the cookie scheme.
 struct VfsReadDirIter {
-    listing: Vec<(NodeId, NodeAttr)>,
+    listing: Listing,
     index: usize,
 }
 
