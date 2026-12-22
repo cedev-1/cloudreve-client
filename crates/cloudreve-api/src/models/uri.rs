@@ -34,6 +34,61 @@ fn decode_uri_component(s: &str) -> String {
         .to_string()
 }
 
+/// Splits a URI after its scheme and host: `("cloudreve://my", "/a/b")`.
+fn split_root(uri: &str) -> (&str, &str) {
+    let start = uri.find("://").map_or(0, |i| i + 3);
+    let end = uri[start..].find(['/', '?', '#']).map_or(uri.len(), |i| start + i);
+    uri.split_at(end)
+}
+
+/// The one spelling of `uri` to store, compare and send: every name of the
+/// path encoded by [`child_uri`]'s rules, no trailing slash. The same path has
+/// several valid spellings (`%c3` or `%C3`, `&` or `%26`), and the server does
+/// not promise which one it answers with. A `+` is a plus, never a space.
+///
+/// Reads `uri` as the server does: a raw `#` or `?` ends the path. A `%` that
+/// starts no escape, which the server refuses, stands for itself.
+pub fn canonical_uri(uri: &str) -> String {
+    let (root, rest) = split_root(uri);
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    let mut out = root.to_string();
+    for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+        let name: Vec<u8> = percent_decode_str(segment).collect();
+        out.push('/');
+        out.extend(percent_encode(&name, ENCODE_URI_COMPONENT_SET));
+    }
+    out
+}
+
+/// The URI of the entry called `name` in the folder at `parent` (itself
+/// canonical, see [`canonical_uri`]). Never join a name by hand: a raw `#`
+/// or `?` in it cuts the URI there, and a `%` makes it another name.
+pub fn child_uri(parent: &str, name: &str) -> String {
+    format!("{}/{}", parent.trim_end_matches('/'), encode_uri_component(name))
+}
+
+/// The URI of `path`, made of plain (not encoded) names separated by `/`,
+/// under the folder at `base` — `base` itself for an empty path or `/`.
+pub fn descendant_uri(base: &str, path: &str) -> String {
+    path.split('/').filter(|name| !name.is_empty()).fold(canonical_uri(base), |uri, name| child_uri(&uri, name))
+}
+
+/// The plain name of the entry at `uri`: what users see.
+pub fn uri_name(uri: &str) -> String {
+    let name = uri.rsplit('/').next().unwrap_or(uri);
+    percent_decode_str(name).decode_utf8_lossy().into_owned()
+}
+
+/// The plain names leading from the folder at `base` to `uri`, both
+/// canonical; empty for `base` itself, `None` if `uri` is not under it.
+pub fn names_under(base: &str, uri: &str) -> Option<Vec<String>> {
+    let rest = uri.strip_prefix(base)?;
+    if rest.is_empty() {
+        return Some(Vec::new());
+    }
+    Some(rest.strip_prefix('/')?.split('/').map(uri_name).collect())
+}
+
 /// Cloudreve URI prefix
 pub const CR_URI_PREFIX: &str = "cloudreve://";
 const HTTP_URI_PREFIX: &str = "http://";
@@ -503,6 +558,62 @@ pub fn new_my_uri(uid: Option<&str>) -> Result<CrUri> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_becomes_one_uri_segment_and_comes_back_unchanged() {
+        for (name, encoded) in [
+            ("report.pdf", "report.pdf"),
+            ("a b", "a%20b"),
+            ("\u{e9}", "%C3%A9"),
+            ("Invoice #1.pdf", "Invoice%20%231.pdf"),
+            ("what?", "what%3F"),
+            ("100% done", "100%25%20done"),
+            ("%20", "%2520"),
+            ("a+b", "a%2Bb"),
+            ("a&b=c", "a%26b%3Dc"),
+            ("\u{1f389}", "%F0%9F%8E%89"),
+            ("it's (ok)!~*_-.", "it's%20(ok)!~*_-."),
+        ] {
+            let uri = child_uri("cloudreve://my/sync", name);
+            assert_eq!(uri, format!("cloudreve://my/sync/{encoded}"));
+            assert_eq!(uri_name(&uri), name);
+            assert_eq!(canonical_uri(&uri), uri, "encoded twice");
+        }
+    }
+
+    #[test]
+    fn every_spelling_of_a_path_has_one_canonical_form() {
+        for spelling in [
+            "cloudreve://my/sync/caf%C3%A9%20%26%20co+/x.txt",
+            "cloudreve://my/sync/caf%c3%a9%20&%20co+/x.txt",
+            "cloudreve://my/sync/caf\u{e9} & co%2B/x.txt",
+            "cloudreve://my/sync//caf%C3%A9%20%26%20co%2b/%78.txt/",
+        ] {
+            assert_eq!(canonical_uri(spelling), "cloudreve://my/sync/caf%C3%A9%20%26%20co%2B/x.txt", "{spelling}");
+        }
+        assert_ne!(canonical_uri("cloudreve://my/a+b"), canonical_uri("cloudreve://my/a%20b"));
+    }
+
+    #[test]
+    fn the_host_part_is_kept_and_what_the_server_ignores_is_dropped() {
+        assert_eq!(canonical_uri("cloudreve://my/"), "cloudreve://my");
+        assert_eq!(canonical_uri("cloudreve://my"), "cloudreve://my");
+        assert_eq!(canonical_uri("cloudreve://k3Yz:p%40ss@share/a b"), "cloudreve://k3Yz:p%40ss@share/a%20b");
+        assert_eq!(canonical_uri("cloudreve://my/a?name=x#y"), "cloudreve://my/a");
+        assert_eq!(canonical_uri("cloudreve://my/50%"), "cloudreve://my/50%25");
+    }
+
+    #[test]
+    fn plain_paths_and_uris_convert_both_ways() {
+        let base = "cloudreve://my/My Files";
+        let uri = descendant_uri(base, "/Invoices #2026/100%.pdf");
+        assert_eq!(uri, "cloudreve://my/My%20Files/Invoices%20%232026/100%25.pdf");
+        assert_eq!(descendant_uri(base, "/"), "cloudreve://my/My%20Files");
+        let names = names_under("cloudreve://my/My%20Files", &uri);
+        assert_eq!(names, Some(vec!["Invoices #2026".to_string(), "100%.pdf".to_string()]));
+        assert_eq!(names_under("cloudreve://my/a", "cloudreve://my/a"), Some(vec![]));
+        assert_eq!(names_under("cloudreve://my/a", "cloudreve://my/ab/c"), None);
+    }
 
     #[test]
     fn new_rejects_invalid_prefix() {
