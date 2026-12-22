@@ -79,7 +79,8 @@ jobs:
           ### Installation (Linux, x86_64)
           - `.AppImage`: `chmod +x Cloudreve*.AppImage && ./Cloudreve*.AppImage`
             This is the only Linux format that can auto-update itself.
-          - `.deb`: `sudo dpkg -i *.deb` — updates must be installed manually.
+          - `.deb`: `sudo apt install ./Cloudreve*.deb` (not `dpkg -i`, which does not install
+            what the app needs) — updates must be installed manually.
           EOF
 
       # Created as a draft on purpose. A published release is immediately what

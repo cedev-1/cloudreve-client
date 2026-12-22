@@ -40,7 +40,7 @@ This follows the drive's **Delete and rename in the cloud too** switch, on by de
   - Fedora: `sudo dnf install fuse3`
   - Arch: `sudo pacman -S fuse3`
 
-  The `.deb` and `.rpm` packages pull it in automatically. Your user needs access to `/dev/fuse` (the default on desktop distributions).
+  The `.deb` package requires it: install it with `sudo apt install ./Cloudreve*.deb`, which brings FUSE along (`dpkg -i` does not, and leaves the app unconfigured without it). The `.rpm` only recommends it: `sudo dnf install ./Cloudreve*.rpm` installs it unless weak dependencies are turned off. With the AppImage, install it yourself. Your user needs access to `/dev/fuse` (the default on desktop distributions).
 
 ## Troubleshooting
 
