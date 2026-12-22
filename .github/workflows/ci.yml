@@ -129,11 +129,11 @@ jobs:
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           export HOME="$RUNNER_TEMP/test-home"
           mkdir -p "$HOME"
-          cargo test -p cloudreve-sync -p cloudreve-api -p cloudreve-uploader -p cloudreve-vfs -p cloudreve-finder-sync
+          cargo test -p cloudreve-sync -p cloudreve-api -p cloudreve-uploader -p cloudreve-vfs -p cloudreve-finder-sync --no-fail-fast
           # tauri-build requires the frontendDist directory to exist, but the
           # Rust side (and the JSON the UI reads) needs no real frontend build.
           mkdir -p ui/dist
-          cargo test -p cloudreve-desktop --lib
+          cargo test -p cloudreve-desktop --lib --no-fail-fast
 
       - name: Tests left the home directory alone
         run: |
@@ -164,22 +164,22 @@ jobs:
         run: sw_vers
 
       - name: Run tests
-        run: cargo test -p cloudreve-vfs
+        run: cargo test -p cloudreve-vfs --no-fail-fast
 
       - name: What Foundation answers on the drive (safe save, trash, tags)
         # Already run above; again with --nocapture so the log records each
         # answer, not just the verdict.
-        run: cargo test -p cloudreve-vfs --test mounted_macos_apps -- --nocapture
+        run: cargo test -p cloudreve-vfs --test mounted_macos_apps --no-fail-fast -- --nocapture
 
       - name: Finder sidebar (real LSSharedFileList and NSWorkspace)
         # Edits the runner's Finder Favorites, so it is #[ignore]d for local runs;
         # --include-ignored also runs the tests that never touch the sidebar.
         run: |
-          cargo test -p cloudreve-sync --lib sidebar
-          cargo test -p cloudreve-sync --test drive_sidebar
+          cargo test -p cloudreve-sync --lib sidebar --no-fail-fast
+          cargo test -p cloudreve-sync --test drive_sidebar --no-fail-fast
           # --nocapture: the E2E checkpoints locate a native crash, which
           # prints no panic message.
-          RUST_BACKTRACE=1 cargo test -p cloudreve-sync --test finder_sidebar_macos -- --include-ignored --nocapture --test-threads=1
+          RUST_BACKTRACE=1 cargo test -p cloudreve-sync --test finder_sidebar_macos --no-fail-fast -- --include-ignored --nocapture --test-threads=1
 
       - name: Tests left ~/.cloudreve alone
         # The runner starts without one: any here was made by a test.
@@ -231,7 +231,7 @@ jobs:
         run: cargo test -p cloudreve-vfs -p cloudreve-sync --no-run
 
       - name: Vfs facade against the server
-        run: cargo test -p cloudreve-vfs --test real_server_vfs
+        run: cargo test -p cloudreve-vfs --test real_server_vfs --no-fail-fast
 
       # One test at a time: Cloudreve 4.19.1 on SQLite deadlocks for good
       # when an event subscription is resumed while another request writes
@@ -239,16 +239,16 @@ jobs:
       # parallel drives resubscribing while other tests write hit that
       # within a minute.
       - name: Drives against the server (mirror and on-demand)
-        run: cargo test -p cloudreve-sync --test real_server_sync -- --test-threads=1
+        run: cargo test -p cloudreve-sync --test real_server_sync --no-fail-fast -- --test-threads=1
 
       # Quit with changes not uploaded, launch again: they must go out.
       - name: Relaunch with changes not uploaded yet
-        run: cargo test -p cloudreve-sync --test real_server_restart
+        run: cargo test -p cloudreve-sync --test real_server_restart --no-fail-fast
 
       - name: Drives mounted through the OS against the server
         env:
           CLOUDREVE_E2E_MOUNT: '1'
-        run: cargo test -p cloudreve-sync --test real_server_mounted -- --test-threads=1
+        run: cargo test -p cloudreve-sync --test real_server_mounted --no-fail-fast -- --test-threads=1
 
       - name: Server log
         if: failure()
@@ -301,8 +301,8 @@ jobs:
 
       - name: Extension and app tests
         run: |
-          cargo test -p cloudreve-finder-sync
-          cargo test -p cloudreve-sync --lib sidebar
+          cargo test -p cloudreve-finder-sync --no-fail-fast
+          cargo test -p cloudreve-sync --lib sidebar --no-fail-fast
 
       - name: Build the app bundle (no frontend)
         # The extension does not care about the UI: an empty page instead
