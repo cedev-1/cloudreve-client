@@ -172,6 +172,9 @@ struct Entry {
 /// A draft's content as one upload sends it.
 struct Snapshot {
     data_path: PathBuf,
+    /// The same file, open: still readable once a delete removed the draft,
+    /// to tell its bytes on the server from someone else's.
+    content: Option<fs::File>,
     size: u64,
     mtime_secs: i64,
     /// `Entry::write_seq` at that moment.
@@ -559,6 +562,7 @@ impl DraftStore {
         let hash = hash16(remote_path);
         self.entries.get(&hash).map(|e| Snapshot {
             data_path: self.data_path_for_hash(&hash),
+            content: fs::File::open(self.data_path_for_hash(&hash)).ok(),
             size: e.size,
             mtime_secs: e.last_write_unix,
             seq: e.write_seq,
@@ -1933,7 +1937,7 @@ impl WriteBackQueue {
         // `discard_in_flight`): its draft is gone, so there is nothing to
         // settle or retry — only to undo what may have landed.
         if self.is_discarded(remote_path) {
-            self.undo_discarded(remote_path, attempt, sent.size).await;
+            self.undo_discarded(remote_path, attempt, &sent).await;
             return;
         }
 
@@ -1954,7 +1958,7 @@ impl WriteBackQueue {
             other => other,
         };
         if matches!(attempt, Attempt::Failed { .. }) && self.is_discarded(remote_path) {
-            self.undo_discarded(remote_path, attempt, sent.size).await;
+            self.undo_discarded(remote_path, attempt, &sent).await;
             return;
         }
 
@@ -1990,8 +1994,8 @@ impl WriteBackQueue {
                     self.arm(remote_path.to_string());
                 }
             }
-            Attempt::Failed { .. } if self.is_superseded(remote_path) => {
-                self.finish_superseded(remote_path, sent, started).await
+            failed @ Attempt::Failed { .. } if self.is_superseded(remote_path) => {
+                self.finish_superseded(remote_path, sent, failed, started).await
             }
             Attempt::Failed { err, terminal, .. } => self.park_failed(remote_path, err, terminal).await,
             Attempt::Sent { .. } => unreachable!("resolved by confirm_upload above"),
@@ -2001,7 +2005,13 @@ impl WriteBackQueue {
     /// Ends a cycle stopped by [`Self::supersede`]: the draft goes back in
     /// the queue — unless the stop came too late and the server has it all,
     /// which the next cycle would otherwise take for someone else's edit.
-    async fn finish_superseded(&self, remote_path: &str, sent: Snapshot, started: std::time::Instant) {
+    async fn finish_superseded(
+        &self,
+        remote_path: &str,
+        sent: Snapshot,
+        failed: Attempt,
+        started: std::time::Instant,
+    ) {
         if let Ok(Some(current)) = self.server_file(remote_path).await {
             if etag_of(&current) != sent.base_etag
                 && self.already_landed(remote_path, &current).await.is_some_and(|now| now.seq == sent.seq)
@@ -2010,13 +2020,23 @@ impl WriteBackQueue {
                 return;
             }
         }
-        {
+        let discarded = {
             let mut drafts = self.drafts.lock().await;
-            if drafts.state(remote_path) == Some(DraftState::Uploading) {
+            // Deleted while the server was asked: the delete gave up waiting
+            // for this cycle, dropped the draft and left the rest to it. Under
+            // the lock it drops the draft with, so either this sees it or the
+            // draft is still there to be dropped.
+            let discarded = self.is_discarded(remote_path);
+            if !discarded && drafts.state(remote_path) == Some(DraftState::Uploading) {
                 if let Err(err) = drafts.set_state(remote_path, DraftState::Pending) {
                     tracing::warn!(remote_path, err = %format!("{err:#}"), "writeback: failed to persist a stopped upload's queued state");
                 }
             }
+            discarded
+        };
+        if discarded {
+            self.undo_discarded(remote_path, failed, &sent).await;
+            return;
         }
         let _ = self
             .events
@@ -2139,16 +2159,22 @@ impl WriteBackQueue {
 
     /// Ends a cycle whose file was deleted meanwhile: whatever this upload
     /// put on the server goes too — and only that. A refused upload leaves
-    /// someone else's file alone; one that failed may still have landed,
-    /// which the size tells well enough for a file the user just deleted.
-    async fn undo_discarded(&self, remote_path: &str, attempt: Attempt, size: u64) {
+    /// someone else's file alone; one that failed may still have landed, which
+    /// only the file's content proves. What cannot be compared stays.
+    async fn undo_discarded(&self, remote_path: &str, attempt: Attempt, sent: &Snapshot) {
         let landed = match attempt {
             Attempt::Sent { uri, .. } | Attempt::Copied { uri } => Some(uri),
             Attempt::Landed { .. } => Some(remote_path.to_string()),
             Attempt::Failed { err, copy, .. } if copy || is_name_taken(&err) => None,
             Attempt::Failed { .. } => match self.server_file(remote_path).await {
-                Ok(Some(file)) if file.size == size as i64 && file.file_type == file_type::FILE => {
-                    Some(remote_path.to_string())
+                Ok(Some(file)) if file.size == sent.size as i64 && file.file_type == file_type::FILE => {
+                    match self.same_content(remote_path, &etag_of(&file), sent).await {
+                        Ok(same) => same.then(|| remote_path.to_string()),
+                        Err(err) => {
+                            tracing::warn!(remote_path, err = %format!("{err:#}"), "writeback: failed to tell whose file took the name of a deleted one, leaving it");
+                            None
+                        }
+                    }
                 }
                 _ => None,
             },
@@ -2261,7 +2287,7 @@ impl WriteBackQueue {
     }
 
     async fn same_content(&self, remote_path: &str, etag: &str, sent: &Snapshot) -> Result<bool> {
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
         const STALLED: Duration = Duration::from_secs(60);
         let key = crate::cache::FileKey { remote_path: remote_path.to_string(), etag: etag.to_string() };
         let url = crate::vfs::fetch_download_url(&self.client, &key).await?;
@@ -2269,7 +2295,9 @@ impl WriteBackQueue {
             .await?
             .and_then(reqwest::Response::error_for_status)
             .map_err(reqwest::Error::without_url)?;
-        let mut local = tokio::fs::File::open(&sent.data_path).await?;
+        let content = sent.content.as_ref().context("the draft's content cannot be read")?;
+        let mut local = tokio::fs::File::from_std(content.try_clone()?);
+        local.seek(SeekFrom::Start(0)).await?;
         let (mut mine, mut compared) = (Vec::new(), 0u64);
         while let Some(theirs) =
             tokio::time::timeout(STALLED, response.chunk()).await?.map_err(reqwest::Error::without_url)?

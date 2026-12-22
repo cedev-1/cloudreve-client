@@ -10,6 +10,8 @@ use cloudreve_vfs::vfs::{CreatePauseHook, Vfs, VfsEvent, DEFAULT_CACHE_MAX_BYTES
 use cloudreve_vfs::writeback::DraftState;
 use common::{remote_file, uri_of, VfsTestEnv};
 use tokio::sync::mpsc::UnboundedReceiver;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, ResponseTemplate};
 
 fn open_vfs(env: &VfsTestEnv) -> (Arc<Vfs>, UnboundedReceiver<VfsEvent>) {
     let (vfs, rx) =
@@ -413,6 +415,38 @@ async fn edits_being_uploaded_survive_a_delete_the_server_refused() {
     assert_eq!(content_of(&vfs, "doc.txt").await, b"unsent edits");
 }
 
+/// A new file is deleted while a long upload of it runs, on a server slow to
+/// say what it has: the delete does not wait for the end, and the upload, seen
+/// too late to be stopped, must be undone. Someone else's file of that name,
+/// and of that size, is not ours to delete.
+#[tokio::test]
+async fn deleting_a_new_file_undoes_an_upload_that_landed_all_the_same() {
+    for theirs in [false, true] {
+        let env = VfsTestEnv::new().await;
+        env.expect_uploads().await;
+        env.expect_namespace_ops().await;
+        env.set_remote_files(vec![]).await;
+        // One chunk: the server has it all long before it answers.
+        env.slow_down_chunk_uploads(Duration::from_secs(20));
+        env.slow_down_file_info(Duration::from_secs(3));
+        let (vfs, mut rx) = open_vfs(&env);
+        let root = vfs.tree().root();
+        save_new(&vfs, "plan.txt", b"mine").await;
+        while env.remote_entry(&uri_of("plan.txt")).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if theirs {
+            env.add_remote_file("plan.txt", b"hers".to_vec(), "e-theirs").await;
+        }
+
+        vfs.unlink(root, "plan.txt").await.expect("unlink");
+        tokio::time::timeout(Duration::from_secs(20), vfs.wait_for_writeback_idle()).await.expect("never idle");
+        let expected = theirs.then(|| (4, "e-theirs".to_string()));
+        assert_eq!(env.remote_entry(&uri_of("plan.txt")), expected, "theirs: {theirs}");
+        assert!(matches!(outcome(&mut rx).await, VfsEvent::UploadCancelled { .. }));
+    }
+}
+
 /// A new file is deleted here while its upload is refused because someone
 /// else created one with the same name: theirs is not ours to delete.
 #[tokio::test]
@@ -421,12 +455,31 @@ async fn deleting_a_new_file_never_deletes_someone_elses_of_the_same_name() {
     env.expect_uploads().await;
     env.expect_namespace_ops().await;
     env.set_remote_files(vec![]).await;
-    let (vfs, _rx) = open_vfs(&env);
+    // The refusal takes longer to come than a delete waits for an upload.
+    Mock::given(method("PUT"))
+        .and(path("/api/v4/file/upload"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "code": 40004, "msg": "Object existed" }))
+                .set_delay(Duration::from_secs(4)),
+        )
+        .with_priority(1)
+        .mount(&env.server)
+        .await;
+    let (vfs, mut rx) = open_vfs(&env);
     let root = vfs.tree().root();
-    vfs.set_debounce_for_tests(Duration::from_millis(300));
-    save_new(&vfs, "plan.txt", b"mine").await;
-    env.add_remote_file("plan.txt", b"theirs".to_vec(), "e-theirs").await;
+    save_new(&vfs, "plan.txt", b"same words").await;
+    // The very same content: only the refusal says it is not ours.
+    env.add_remote_file("plan.txt", b"same words".to_vec(), "e-theirs").await;
+    while vfs.draft_state_for_tests(&uri_of("plan.txt")).await != Some(DraftState::Uploading) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await; // the request is out
+
     vfs.unlink(root, "plan.txt").await.expect("unlink");
+    assert_eq!(vfs.draft_state_for_tests(&uri_of("plan.txt")).await, None, "deleted before the refusal came");
     tokio::time::timeout(Duration::from_secs(10), vfs.wait_for_writeback_idle()).await.expect("never idle");
-    assert_eq!(env.remote_entry(&uri_of("plan.txt")), Some((6, "e-theirs".to_string())));
+    assert!(matches!(outcome(&mut rx).await, VfsEvent::UploadCancelled { .. }));
+    assert_eq!(env.remote_entry(&uri_of("plan.txt")), Some((10, "e-theirs".to_string())));
+    assert_eq!(env.delete_call_count(), 0);
 }
