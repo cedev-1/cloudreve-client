@@ -82,11 +82,14 @@ struct Entry {
     size: u64,
     state: DraftState,
     last_write_unix: i64,
-    /// Monotonic count of content mutations (`write`/`truncate`), bumped on
-    /// every one. The write-back queue snapshots it when it flips a draft to
-    /// `Uploading` and compares on success: a changed count means bytes were
+    /// Which content the draft holds: a new number, never used before in
+    /// this store, for every draft begun and every `write`/`truncate`. The
+    /// write-back queue snapshots it when it flips a draft to
+    /// `Uploading` and compares on success: a changed number means bytes were
     /// acknowledged AFTER the upload's snapshot, so the draft must survive
     /// and re-upload rather than be removed (spec §5, "never lose a byte").
+    /// Store-wide rather than counted per draft: another draft that took the
+    /// path meanwhile, written as many times, must not pass for this one.
     /// A counter, not `last_write_unix`: wall-clock seconds cannot tell a
     /// write landing in the same second as the snapshot apart from none at
     /// all. Deliberately in-memory only (never part of `DraftMeta`): the
@@ -109,6 +112,7 @@ struct Snapshot {
     mtime_secs: i64,
     /// `Entry::write_seq` at that moment.
     seq: u64,
+    base_etag: String,
 }
 
 pub struct DraftStore {
@@ -125,6 +129,8 @@ pub struct DraftStore {
     /// `entries` by `insert_entry`/`take_entry`, around every change of an
     /// entry's `remote_path` or `base_etag`.
     local_only: HashMap<String, HashMap<String, Vec<String>>>,
+    /// The last `Entry::write_seq` handed out.
+    last_seq: u64,
     /// Test-only fault injection: when `true`, the NEXT `set_state` call
     /// fails (consuming this flag) instead of persisting, without touching
     /// disk. Not `#[cfg(test)]` — see `WriteBackQueue::debounce`'s field doc
@@ -250,8 +256,9 @@ impl DraftStore {
             entries.insert(hash, entry);
         }
 
-        let mut store = Self { root: root.to_path_buf(), entries: HashMap::new(), local_only: HashMap::new(), fail_next_set_state: false, syncer };
-        for (hash, entry) in entries {
+        let mut store = Self { root: root.to_path_buf(), entries: HashMap::new(), local_only: HashMap::new(), last_seq: 0, fail_next_set_state: false, syncer };
+        for (hash, mut entry) in entries {
+            entry.write_seq = store.next_seq();
             store.insert_entry(hash, entry);
         }
         Ok(store)
@@ -293,7 +300,7 @@ impl DraftStore {
             size,
             state: DraftState::Editing,
             last_write_unix: now_unix(),
-            write_seq: 0,
+            write_seq: self.next_seq(),
             attempted: false,
         };
         write_meta(&self.root, &hash, &entry, Some(&self.syncer))?;
@@ -321,10 +328,11 @@ impl DraftStore {
         file.write_all(data)?;
         drop(file);
 
+        let seq = self.next_seq();
         let entry = self.entries.get_mut(&hash).expect("checked above");
         entry.size = entry.size.max(offset + data.len() as u64);
         entry.last_write_unix = now_unix();
-        entry.write_seq += 1;
+        entry.write_seq = seq;
         entry.attempted = false;
         write_meta(&self.root, &hash, entry, None)?;
         Ok(())
@@ -371,10 +379,11 @@ impl DraftStore {
             .with_context(|| format!("failed to set length of {}", data_path.display()))?;
         drop(file);
 
+        let seq = self.next_seq();
         let entry = self.entries.get_mut(&hash).expect("checked above");
         entry.size = size;
         entry.last_write_unix = now_unix();
-        entry.write_seq += 1;
+        entry.write_seq = seq;
         entry.attempted = false;
         write_meta(&self.root, &hash, entry, None)?;
         Ok(())
@@ -398,6 +407,7 @@ impl DraftStore {
             size: e.size,
             mtime_secs: e.last_write_unix,
             seq: e.write_seq,
+            base_etag: e.base_etag.clone(),
         })
     }
 
@@ -561,7 +571,12 @@ impl DraftStore {
         Some(entry)
     }
 
-    /// The draft's content-mutation counter — see `Entry::write_seq`'s doc.
+    fn next_seq(&mut self) -> u64 {
+        self.last_seq += 1;
+        self.last_seq
+    }
+
+    /// Which content the draft holds — see `Entry::write_seq`'s doc.
     pub fn write_seq(&self, remote_path: &str) -> Option<u64> {
         self.entries.get(&hash16(remote_path)).map(|e| e.write_seq)
     }
@@ -1266,6 +1281,13 @@ impl WriteBackQueue {
         // upload of it may have landed unconfirmed.
         let mut conflict_copy: Option<String> = None;
         let attempted = self.drafts.lock().await.attempted(remote_path);
+        // From here on, not only during the upload itself: a write landing
+        // while the checks below run must be noticed by the settling.
+        if let Err(err) =
+            self.drafts.lock().await.set_state(remote_path, DraftState::Uploading)
+        {
+            tracing::warn!(remote_path, err = %format!("{err:#}"), "writeback: failed to mark draft Uploading");
+        }
         if !base_etag.is_empty() || attempted {
             match self.server_file(remote_path).await {
                 Ok(Some(current)) if etag_of(&current) != base_etag => {
@@ -1300,12 +1322,6 @@ impl WriteBackQueue {
             Some(conflict_path) => (conflict_path.clone(), false, String::new()),
             None => (remote_path.to_string(), !base_etag.is_empty(), base_etag.clone()),
         };
-
-        if let Err(err) =
-            self.drafts.lock().await.set_state(remote_path, DraftState::Uploading)
-        {
-            tracing::warn!(remote_path, err = %format!("{err:#}"), "writeback: failed to mark draft Uploading");
-        }
 
         // `snapshot_seq` is captured in the same lock hold as the size the
         // uploader will declare: any write acknowledged after this point may
@@ -1398,7 +1414,7 @@ impl WriteBackQueue {
                 // — see `settle_uploaded_draft`.
                 self.tree.invalidate_path(&conflict_path).await;
                 self.tree.invalidate_path(remote_path).await;
-                let Some(rearm) = self.settle_uploaded_draft(remote_path, sent.seq, None).await else {
+                let Some(rearm) = self.settle_uploaded_draft(remote_path, sent.seq, &sent.base_etag, None).await else {
                     self.finish_discarded(remote_path, Some(&conflict_path)).await;
                     return;
                 };
@@ -1572,7 +1588,7 @@ impl WriteBackQueue {
                 "writeback: failed to purge stale blocks after upload"
             );
         }
-        let Some(rearm) = self.settle_uploaded_draft(remote_path, sent.seq, Some(&new_etag)).await else {
+        let Some(rearm) = self.settle_uploaded_draft(remote_path, sent.seq, &sent.base_etag, Some(&new_etag)).await else {
             self.finish_discarded(remote_path, Some(remote_path)).await;
             return;
         };
@@ -1692,8 +1708,14 @@ impl WriteBackQueue {
     /// back to `Pending`, `UploadFailed` is sent and, unless `terminal`, a
     /// retry is scheduled.
     async fn park_failed(&self, remote_path: &str, err: anyhow::Error, terminal: bool) {
-        if let Err(e) = self.drafts.lock().await.set_state(remote_path, DraftState::Pending) {
-            tracing::warn!(remote_path, err = %format!("{e:#}"), "writeback: failed to park draft back to Pending");
+        {
+            let mut drafts = self.drafts.lock().await;
+            // Anything else is another draft, begun at this path meanwhile.
+            if drafts.state(remote_path) == Some(DraftState::Uploading) {
+                if let Err(e) = drafts.set_state(remote_path, DraftState::Pending) {
+                    tracing::warn!(remote_path, err = %format!("{e:#}"), "writeback: failed to park draft back to Pending");
+                }
+            }
         }
         // Once per file per few minutes: a parked draft is retried every
         // 30 s to 10 min, each cycle ending here.
@@ -1759,6 +1781,7 @@ impl WriteBackQueue {
         &self,
         remote_path: &str,
         snapshot_seq: u64,
+        base_etag: &str,
         landed_etag: Option<&str>,
     ) -> Option<bool> {
         let mut drafts = self.drafts.lock().await;
@@ -1773,7 +1796,9 @@ impl WriteBackQueue {
         Some(match drafts.write_seq(remote_path) {
             Some(current_seq) if current_seq != snapshot_seq => {
                 if let Some(etag) = landed_etag {
-                    if !etag.is_empty() {
+                    // Only a draft based on what this upload replaced: one
+                    // based on anything else has its own conflict to check.
+                    if !etag.is_empty() && drafts.base_etag(remote_path).as_deref() == Some(base_etag) {
                         if let Err(err) = drafts.set_base_etag(remote_path, etag) {
                             tracing::warn!(
                                 remote_path,
@@ -1782,6 +1807,11 @@ impl WriteBackQueue {
                             );
                         }
                     }
+                }
+                // Another draft that took the path meanwhile has its own
+                // cycle, or a handle that will start one.
+                if drafts.state(remote_path) != Some(DraftState::Uploading) {
+                    return Some(false);
                 }
                 if let Err(err) = drafts.set_state(remote_path, DraftState::Pending) {
                     tracing::warn!(
@@ -2154,6 +2184,21 @@ mod tests {
             "a draft found Uploading after a restart must be demoted, never left/lost"
         );
         assert_eq!(s.pending(), vec!["crash-me.txt".to_string()]);
+    }
+
+    /// The path is deleted and taken again while an upload of the first
+    /// draft runs: the second one must not pass for what was uploaded.
+    #[test]
+    fn a_new_draft_at_the_same_path_never_looks_like_the_previous_one() {
+        let dir = TempDir::new().unwrap();
+        let mut s = DraftStore::open(dir.path()).unwrap();
+        s.begin("a.txt", "", DraftInit::Empty).unwrap();
+        s.write("a.txt", 0, b"first").unwrap();
+        let uploaded = s.write_seq("a.txt");
+        s.remove("a.txt").unwrap();
+        s.begin("a.txt", "", DraftInit::Empty).unwrap();
+        s.write("a.txt", 0, b"other").unwrap();
+        assert_ne!(s.write_seq("a.txt"), uploaded);
     }
 
     const FOLDER: &str = "cloudreve://my/sync/Photos";
