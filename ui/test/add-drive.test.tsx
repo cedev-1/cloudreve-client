@@ -37,6 +37,7 @@ const S = {
     localPath: "Local Path",
     browse: "Browse",
     notEmpty: "The selected folder is not empty. Please choose an empty folder.",
+    willMerge: "This folder is not empty: its files will be merged with your cloud and uploaded to it.",
     finish: "Finish",
     success: "You're all set!",
     openDrive: "Open My Cloud",
@@ -79,6 +80,7 @@ const S = {
     localPath: "Chemin local",
     browse: "Parcourir",
     notEmpty: "Le dossier sélectionné n'est pas vide. Veuillez choisir un dossier vide.",
+    willMerge: "Ce dossier n'est pas vide : ses fichiers seront fusionnés avec votre cloud et y seront envoyés.",
     finish: "Terminer",
     success: "Terminé !",
     openDrive: "Ouvrir My Cloud",
@@ -225,6 +227,7 @@ describe.each(LANGUAGES)("add drive (%s)", (lng) => {
     await user.click(screen.getByRole("switch", { name: s.propagate }));
     expect(screen.getByRole("switch", { name: s.propagate })).not.toBeChecked();
     await user.click(screen.getByRole("button", { name: s.browse }));
+    expect(screen.queryByText(s.willMerge)).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: s.finish }));
 
     expect(await screen.findByText(s.success)).toBeInTheDocument();
@@ -245,10 +248,13 @@ describe.each(LANGUAGES)("add drive (%s)", (lng) => {
     await user.click(onDemand);
     await user.click(screen.getByRole("button", { name: s.browse }));
     expect(await screen.findByText(s.notEmpty)).toBeInTheDocument();
+    expect(screen.queryByText(s.willMerge)).not.toBeInTheDocument();
     expect(finish).toBeDisabled();
 
     await user.click(mirror);
     expect(screen.queryByText(s.notEmpty)).not.toBeInTheDocument();
+    // Not refused, but not silent: these files end up in the cloud.
+    expect(screen.getByText(s.willMerge)).toBeInTheDocument();
     expect(finish).toBeEnabled();
     await user.click(onDemand);
     expect(screen.getByText(s.notEmpty)).toBeInTheDocument();

@@ -688,6 +688,11 @@ export default function AddDrive({ mode = "add" }: AddDriveProps) {
                         {t("addDrive.folderNotEmpty")}
                       </Alert>
                     )}
+                    {driveMode === "full_mirror" && folderNotEmpty && (
+                      <Alert severity="info" sx={{ mt: -1 }}>
+                        {t("addDrive.folderWillMerge")}
+                      </Alert>
+                    )}
                   </>
                 )}
 
