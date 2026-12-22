@@ -27,7 +27,7 @@ use crate::cache::{BlockCache, FileKey, BLOCK_SIZE};
 use crate::junk::{self, JunkKind};
 use crate::nudge::{Nudger, Perform, NUDGE_DEBOUNCE};
 use crate::tree::{NodeAttr, NodeId, VfsTree};
-use crate::writeback::{DraftInit, DraftState, DraftStore, WriteBackQueue};
+use crate::writeback::{DraftInit, DraftState, DraftStore, Durable, WriteBackQueue};
 
 /// How many blocks past the end of a satisfied read are proactively
 /// fetched in the background. Sized for smooth sequential access (video
@@ -2919,6 +2919,25 @@ fn prune_unheld(locks: &mut HashMap<String, Arc<Mutex<()>>>) {
     if locks.len() >= LOCK_MAP_PRUNE_AT {
         locks.retain(|_, lock| Arc::strong_count(lock) > 1);
     }
+}
+
+/// Flushes the draft whose content is at `data`, with the `draft.json` that
+/// makes it recoverable. Outside the drafts lock (a big file takes a
+/// while), so the draft may be uploaded and removed, or renamed, meanwhile:
+/// then the server has it, or its own transition flushed it.
+fn sync_draft(data: &Path) -> Result<()> {
+    let sync = crate::writeback::fsync_syncer();
+    let mut targets = vec![Durable::File(data.to_path_buf()), Durable::File(data.with_file_name("draft.json"))];
+    targets.extend(data.parent().map(|dir| Durable::Dir(dir.to_path_buf())));
+    for target in targets {
+        match sync(&target) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                return Err(err).with_context(|| format!("failed to flush {target:?}"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Wall-clock seconds since the epoch, for a local-only junk file's mtime.

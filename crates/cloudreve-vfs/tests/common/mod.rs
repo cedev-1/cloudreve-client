@@ -144,6 +144,7 @@ pub struct VfsTestEnv {
     /// Artificial delay on every `POST /file/rename` response — see
     /// `slow_down_renames`.
     rename_delay: Arc<Mutex<Duration>>,
+    create_file_delay: Arc<Mutex<Duration>>,
     move_calls: Arc<AtomicUsize>,
     last_move: LastMove,
 }
@@ -460,6 +461,7 @@ impl VfsTestEnv {
             rename_calls,
             last_rename,
             rename_delay,
+            create_file_delay: Default::default(),
             move_calls,
             last_move,
         }
@@ -485,6 +487,7 @@ impl VfsTestEnv {
         {
             let files = self.files.clone();
             let create_file_calls = self.create_file_calls.clone();
+            let create_file_delay = self.create_file_delay.clone();
             Mock::given(method("POST"))
                 .and(path("/api/v4/file/create"))
                 .respond_with(move |req: &Request| {
@@ -509,6 +512,7 @@ impl VfsTestEnv {
                         .or_default()
                         .insert(name.to_string(), entry.clone());
                     ResponseTemplate::new(200)
+                        .set_delay(*create_file_delay.lock().unwrap())
                         .set_body_json(json!({ "code": 0, "msg": "", "data": entry }))
                 })
                 .mount(&self.server)
@@ -650,6 +654,12 @@ impl VfsTestEnv {
     /// request is counted by `rename_call_count` on arrival).
     pub fn slow_down_renames(&self, delay: Duration) {
         *self.rename_delay.lock().unwrap() = delay;
+    }
+
+    /// Delays every future `POST /file/create` response (a folder being
+    /// made) by `delay`.
+    pub fn slow_down_creates(&self, delay: Duration) {
+        *self.create_file_delay.lock().unwrap() = delay;
     }
 
     /// Total `POST /file/create` requests received so far.

@@ -326,10 +326,21 @@ impl Filesystem for VfsFuse {
     }
 
     fn flush(&mut self, _req: &Request<'_>, _ino: u64, _fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
-        // See the module doc's disclosed-simplifications list: every write
-        // already landed synchronously in the draft store, mirroring
-        // `nfs.rs`'s `commit`.
+        // See the module doc's disclosed-simplifications list.
         reply.ok();
+    }
+
+    /// Without this the kernel gets ENOSYS and from then on tells every
+    /// app its `fsync` worked, while the draft — possibly the only copy —
+    /// may still sit in the page cache.
+    fn fsync(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, _datasync: bool, reply: ReplyEmpty) {
+        let vfs = self.vfs.clone();
+        self.spawn(async move {
+            match vfs.sync(FileHandle(fh)).await {
+                Ok(()) => reply.ok(),
+                Err(err) => reply.error(errno_for(&err)),
+            }
+        });
     }
 
     fn release(

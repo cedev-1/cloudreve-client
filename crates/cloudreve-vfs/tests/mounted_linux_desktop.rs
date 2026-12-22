@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use cloudreve_vfs::mount;
 use cloudreve_vfs::vfs::{Vfs, DEFAULT_CACHE_MAX_BYTES};
-use common::{remote_file, VfsTestEnv};
+use common::{remote_dir, remote_file, VfsTestEnv};
 
 /// Force-unmounts `path` on drop, whatever happened in the test.
 struct MountpointGuard(PathBuf);
@@ -492,4 +492,134 @@ async fn a_dead_mount_without_any_record_is_still_recovered() {
     let mp = mountpoint.clone();
     let entries = blocking(move || std::fs::read_dir(&mp).map(|d| d.count())).await;
     assert_eq!(entries.unwrap(), 0, "the folder is a plain empty folder again");
+}
+
+/// `renameat2(RENAME_EXCHANGE)` swaps two files. The facade cannot, and
+/// doing a plain rename instead would destroy the second one.
+#[tokio::test(flavor = "multi_thread")]
+async fn rename_exchange_is_refused_and_touches_neither_file() {
+    let env = VfsTestEnv::new().await;
+    env.expect_namespace_ops().await;
+    env.set_remote_files(vec![remote_file("a.txt", 1, "e1"), remote_file("b.txt", 1, "e2")]).await;
+    let mp = tempfile::tempdir().unwrap();
+    let mountpoint = mp.path().to_path_buf();
+    let _guard = MountpointGuard(mountpoint.clone());
+    let (_vfs, handle) = mounted(&env, &mountpoint).await;
+
+    let (rc, errno) = blocking(move || {
+        let from = CString::new(mountpoint.join("a.txt").as_os_str().as_bytes()).unwrap();
+        let to = CString::new(mountpoint.join("b.txt").as_os_str().as_bytes()).unwrap();
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        (rc, std::io::Error::last_os_error().raw_os_error())
+    })
+    .await;
+    assert_eq!((rc, errno), (-1, Some(libc::EINVAL)));
+    assert_eq!(env.rename_call_count() + env.delete_call_count(), 0);
+    handle.unmount().await.unwrap();
+}
+
+/// Making a folder waits for the server: that must not hold up the rest of
+/// the drive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_mkdir_does_not_freeze_browsing() {
+    let env = VfsTestEnv::new().await;
+    env.expect_namespace_ops().await;
+    env.set_remote_files(vec![remote_file("a.txt", 1, "e1")]).await;
+    env.slow_down_creates(Duration::from_secs(4));
+    let mp = tempfile::tempdir().unwrap();
+    let mountpoint = mp.path().to_path_buf();
+    let _guard = MountpointGuard(mountpoint.clone());
+    let (_vfs, handle) = mounted(&env, &mountpoint).await;
+
+    let new_folder = mountpoint.join("new folder");
+    let creating = tokio::task::spawn_blocking(move || std::fs::create_dir(new_folder));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(env.create_file_call_count(), 1, "precondition: the folder is being made");
+    let started = Instant::now();
+    let root = mountpoint.clone();
+    // Not a lookup: the kernel itself holds those back while the parent
+    // folder changes.
+    let free = blocking(move || {
+        let path = CString::new(root.as_os_str().as_bytes()).unwrap();
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        unsafe { libc::statvfs(path.as_ptr(), &mut stat) }
+    })
+    .await;
+    assert_eq!(free, 0);
+    assert!(started.elapsed() < Duration::from_secs(2), "the drive waited {:?}", started.elapsed());
+    creating.await.unwrap().expect("the folder must be made in the end");
+    handle.unmount().await.unwrap();
+}
+
+/// `rm -r` reads the folder page by page, deleting as it goes: nothing may
+/// be skipped. Long names, so that the listing takes several pages.
+#[tokio::test(flavor = "multi_thread")]
+async fn rm_r_of_a_folder_listed_in_several_pages_deletes_everything() {
+    let env = VfsTestEnv::new().await;
+    env.expect_namespace_ops().await;
+    let files = (0..200)
+        .map(|i| {
+            let name = format!("{i:03}-{}", "n".repeat(150));
+            let mut file = remote_file(&name, 1, "e1");
+            file["path"] = serde_json::json!(format!("{}/old/{name}", common::REMOTE_BASE));
+            file
+        })
+        .collect();
+    env.set_remote_files(vec![remote_dir("old")]).await;
+    env.set_remote_files_at("old", files).await;
+    let mp = tempfile::tempdir().unwrap();
+    let mountpoint = mp.path().to_path_buf();
+    let _guard = MountpointGuard(mountpoint.clone());
+    let (_vfs, handle) = mounted(&env, &mountpoint).await;
+
+    let old = mountpoint.join("old");
+    let (first_pass, gone) = blocking(move || {
+        // Unlinks while the directory stream is open, unlike std's
+        // `remove_dir_all`, which reads it to the end first.
+        let mut deleted = 0;
+        for entry in std::fs::read_dir(&old).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+            deleted += 1;
+        }
+        (deleted, std::fs::remove_dir(&old))
+    })
+    .await;
+    assert_eq!(first_pass, 200);
+    gone.expect("the folder must be empty after one pass");
+    handle.unmount().await.unwrap();
+}
+
+/// `fsync` and `fdatasync` are answered by the drive itself: before, the
+/// kernel was told "not implemented" and pretended for every app.
+#[tokio::test(flavor = "multi_thread")]
+async fn fsync_works_on_a_file_being_written_and_on_one_only_read() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.set_remote_files(vec![remote_file("read.txt", 4, "e1")]).await;
+    env.serve_file_content("read.txt", b"read").await;
+    let mp = tempfile::tempdir().unwrap();
+    let mountpoint = mp.path().to_path_buf();
+    let _guard = MountpointGuard(mountpoint.clone());
+    let (vfs, handle) = mounted(&env, &mountpoint).await;
+
+    blocking(move || {
+        use std::io::Write;
+        let mut file = std::fs::File::create(mountpoint.join("new.txt")).unwrap();
+        file.write_all(b"safe").unwrap();
+        file.sync_all().unwrap();
+        file.sync_data().unwrap();
+        std::fs::File::open(mountpoint.join("read.txt")).unwrap().sync_all().unwrap();
+    })
+    .await;
+    wait_for_upload(&vfs, &env, "new.txt", b"safe").await;
+    handle.unmount().await.unwrap();
 }
