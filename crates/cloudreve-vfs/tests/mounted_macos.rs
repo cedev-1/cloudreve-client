@@ -2134,8 +2134,6 @@ async fn unmounting_with_a_file_open_for_writing_keeps_what_was_written() {
     let env = VfsTestEnv::new().await;
     env.set_remote_files(vec![]).await;
     env.expect_uploads().await;
-    // The empty file may go up before its content does.
-    env.list_uploaded_files();
     let vfs = new_test_vfs(&env).await;
     let mp = tempfile::tempdir().unwrap();
     let mountpoint = mp.path().to_path_buf();
