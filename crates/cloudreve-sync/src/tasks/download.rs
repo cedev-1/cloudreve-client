@@ -28,7 +28,7 @@ use crate::{
     events::SummaryNotifier,
     inventory::{local_mtime_secs, ConflictState, FileMetadata, InventoryDb, MetadataEntry},
     tasks::queue::QueuedTask,
-    utils::{disk_space, toast::send_conflict_toast},
+    utils::{disk_space, toast::queue_conflict_toast},
 };
 
 use super::types::TaskProgress;
@@ -353,7 +353,7 @@ impl<'a> DownloadTask<'a> {
                             warn!(target: "tasks::download", error = ?e, "Failed to mark conflict");
                         }
                     }
-                    send_conflict_toast(self.drive_id, &local_path, None);
+                    queue_conflict_toast(self.drive_id, &local_path);
                     return Ok(());
                 }
             }
@@ -470,7 +470,7 @@ impl<'a> DownloadTask<'a> {
             info!(target: "tasks::download", task_id = %self.task.task_id, path = %local_path.display(), "The local file is the server's: tracked as synced");
         } else {
             warn!(target: "tasks::download", task_id = %self.task.task_id, path = %local_path.display(), "Conflict detected: a local file never synced differs from the server's");
-            send_conflict_toast(self.drive_id, local_path, None);
+            queue_conflict_toast(self.drive_id, local_path);
         }
         Ok(())
     }
@@ -496,7 +496,7 @@ impl<'a> DownloadTask<'a> {
             let drive = Uuid::parse_str(self.drive_id).context("invalid drive_id")?;
             untracked::track(&self.inventory, drive, local_path, remote, false)?;
         }
-        send_conflict_toast(self.drive_id, local_path, None);
+        queue_conflict_toast(self.drive_id, local_path);
         Ok(())
     }
 

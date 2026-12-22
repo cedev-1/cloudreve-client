@@ -24,6 +24,16 @@ The choice is made when you add the drive and cannot be changed afterwards. To s
 - **Finder tags and other file metadata** (macOS) and file-manager view settings are kept on this computer only and are forgotten when the app quits.
 - **Removing the drive** empties the folder on this computer; your files stay in the cloud. If some changes are not uploaded yet, the app warns you first.
 
+## A "Download everything" drive on a folder that already has files
+
+The files already in the folder are matched with those in your cloud by name:
+
+- **Only on one side**: uploaded, or downloaded.
+- **The same file on both sides**: kept, nothing is transferred. When the sizes match but not the modification dates, the app compares the contents: small files entirely, large ones (over 768 KB) at their start, middle and end, so it does not have to download them again.
+- **Two different files with the same name**: neither is replaced. The popup lists them and lets you keep your version, the cloud's, or both.
+
+The same applies later, whenever a file arrives under a name already taken on the other side. On macOS, a name with accents is the same whichever of the two ways of writing accents it uses.
+
 ## Deleting and renaming in a "Download everything" drive
 
 This follows the drive's **Delete and rename in the cloud too** switch, on by default when you add a drive and changeable at any time in **Settings › Drives**. Drives added with an older version keep it off until you turn it on: an update never starts deleting in your cloud by itself. When it is off, nothing you delete here is deleted from your cloud, and a renamed file is uploaded again under its new name. When it is on:

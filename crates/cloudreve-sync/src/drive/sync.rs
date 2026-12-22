@@ -1,8 +1,8 @@
 use crate::drive::mounts::{DriveMode, Mount};
 use crate::drive::propagate;
 use crate::drive::utils::{crosses_symlink, is_partial_download, name_key, remote_path_to_local_relative_path};
-use crate::inventory::{MetadataEntry, FileMetadata};
-use crate::tasks::TaskPayload;
+use crate::inventory::FileMetadata;
+use crate::tasks::{TaskPayload, untracked};
 use crate::utils::disk_space;
 use crate::utils::toast::send_low_disk_space_toast;
 use anyhow::{Context, Result};
@@ -169,8 +169,9 @@ async fn warn_if_sync_will_not_fit(mount: &Mount, local_root: &PathBuf, needed: 
 /// - `(false, true, false)` : new local file → upload
 /// - `(false, false, true)` : new remote file → download
 /// - `(false, true, true)` : exists on both sides, not yet tracked → mark as synced in DB
-///   when the sizes match, else flag a conflict (a folder that already had
-///   files when the drive was added, or a drive re-added on its old folder)
+///   when it is the same file, else flag a conflict (a folder that already
+///   had files when the drive was added, or a drive re-added on its old
+///   folder). See `tasks::untracked` for how the two are told apart.
 /// - `(true, true, true)` : already in sync, SSE handles live changes
 ///
 /// Paths a queued delete or move is about to act on are left alone.
@@ -449,9 +450,9 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
                     mount.task_queue.enqueue(payload).await?;
                 }
             }
-            // Exists on both sides but not tracked → mark as synced in DB (no
-            // transfer needed). Sizes that differ mean two different files:
-            // the user picks one, as for an edit on both sides.
+            // Exists on both sides but not tracked → one file, marked as
+            // synced in DB, or two: the user picks one, as for an edit on
+            // both sides.
             (false, true, true) => {
                 if let (Some(rf), Some(uuid)) = (remote_map.get(rel), drive_uuid) {
                     // The server has no content to compare with yet: this
@@ -459,43 +460,29 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
                     if is_uploading(rf) {
                         continue;
                     }
-                    let local_size = std::fs::metadata(&local_path).ok().map(|m| m.len());
-                    let differs = local_size.is_some_and(|len| len != rf.size as u64);
-                    let parse_ts = |s: &str| -> i64 {
-                        chrono::DateTime::parse_from_rfc3339(s).map(|dt| dt.timestamp()).unwrap_or(0)
-                    };
-                    let etag = if differs {
-                        crate::inventory::NEVER_SYNCED_ETAG.to_string()
-                    } else {
-                        rf.primary_entity.clone().unwrap_or_default()
-                    };
-                    let entry = MetadataEntry::new(uuid, &path_str, false)
-                        .with_created_at(parse_ts(&rf.created_at))
-                        .with_updated_at(parse_ts(&rf.updated_at))
-                        .with_etag(etag)
-                        .with_size(rf.size)
-                        .with_local_mtime(crate::inventory::local_mtime_secs(&local_path));
-                    mount
-                        .inventory
-                        .upsert(&entry)
-                        .context("Failed to mark existing file as synced in inventory")?;
-                    if differs {
-                        tracing::warn!(
-                            target: "drive::sync",
-                            path = %rel.display(),
-                            local_size,
-                            remote_size = rf.size,
-                            "Conflict detected: a file not yet synced differs between local and remote"
-                        );
-                        mount
-                            .inventory
-                            .mark_as_conflicted(
-                                &path_str,
-                                Some(crate::inventory::ConflictState::Pending),
-                            )
-                            .context("Failed to persist conflict state in inventory")?;
-                        crate::utils::toast::send_conflict_toast(&mount.id, &local_path, None);
-                        mount.task_queue.notifier().notify();
+                    match untracked::same_at_a_glance(&local_path, rf) {
+                        Ok(Some(same)) => {
+                            untracked::track(&mount.inventory, uuid, &local_path, rf, same)?;
+                            if !same {
+                                tracing::warn!(
+                                    target: "drive::sync",
+                                    path = %rel.display(),
+                                    remote_size = rf.size,
+                                    "Conflict detected: a file not yet synced differs between local and remote"
+                                );
+                                crate::utils::toast::queue_conflict_toast(&mount.id, &local_path);
+                                mount.task_queue.notifier().notify();
+                            }
+                        }
+                        // Same size, changed at different times: the download
+                        // task compares them, and only transfers what that takes.
+                        Ok(None) => {
+                            mount.task_queue.enqueue(download_payload(local_path, rf)).await?;
+                        }
+                        // Gone since the walk: the next sync sees it.
+                        Err(e) => {
+                            tracing::debug!(target: "drive::sync", path = %rel.display(), error = %format_args!("{e:#}"), "Skipping a file that cannot be read");
+                        }
                     }
                 }
             }
@@ -546,11 +533,7 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
                                 Some(crate::inventory::ConflictState::Pending),
                             )
                             .context("Failed to persist conflict state in inventory")?;
-                        crate::utils::toast::send_conflict_toast(
-                            &mount.id,
-                            &local_path,
-                            None,
-                        );
+                        crate::utils::toast::queue_conflict_toast(&mount.id, &local_path);
                         mount.task_queue.notifier().notify();
                         continue;
                     }

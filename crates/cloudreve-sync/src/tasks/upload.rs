@@ -1,7 +1,7 @@
 use std::{path::PathBuf, str::FromStr, sync::Arc, time::SystemTime};
 
 use crate::events::SummaryNotifier;
-use crate::utils::toast::send_conflict_toast;
+use crate::utils::toast::queue_conflict_toast;
 use crate::{
     drive::utils::{crosses_symlink, local_path_to_cr_uri},
     inventory::{local_mtime_secs, ConflictState, FileMetadata, InventoryDb, MetadataEntry, NEVER_SYNCED_ETAG},
@@ -168,7 +168,7 @@ impl<'a> UploadTask<'a> {
         if self.previous_version() == NEVER_SYNCED_ETAG && !self.task.payload.force_override {
             warn!(target: "tasks::upload", task_id = %self.task.task_id, path = %self.task.payload.local_path_display(), "Conflict detected: edited while the server version is being fetched");
             self.inventory.mark_as_conflicted(path_str, Some(ConflictState::Pending))?;
-            send_conflict_toast(self.drive_id, &self.task.payload.local_path, None);
+            queue_conflict_toast(self.drive_id, &self.task.payload.local_path);
             return Ok(());
         }
 
@@ -210,7 +210,7 @@ impl<'a> UploadTask<'a> {
         untracked::track(&self.inventory, drive, &local_path, &remote, same)?;
         if !same {
             warn!(target: "tasks::upload", task_id = %self.task.task_id, path = %local_path.display(), "Conflict detected: the server has another file under this name");
-            send_conflict_toast(self.drive_id, &local_path, None);
+            queue_conflict_toast(self.drive_id, &local_path);
         }
         Ok(())
     }
@@ -252,11 +252,7 @@ impl<'a> UploadTask<'a> {
                         warn!(target: "tasks::upload", error = ?mark_err, "Failed to mark conflict");
                     }
 
-                    send_conflict_toast(
-                        self.drive_id,
-                        &self.task.payload.local_path,
-                        None,
-                    );
+                    queue_conflict_toast(self.drive_id, &self.task.payload.local_path);
                 }
 
                 Err(e)

@@ -872,3 +872,39 @@ async fn a_drive_cannot_hold_the_apps_own_data() {
     }
     assert!(app.manager.get_drives_info().await.unwrap().is_empty());
 }
+
+// ------------------------------------ same name, same size
+
+/// A drive added on a folder that already has files of the same names and
+/// sizes: the same ones are adopted, cheaply; one that differs, wherever it
+/// does, is a conflict.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_of_the_same_size_are_compared_before_being_adopted() {
+    const BIG: usize = 20 * 1024 * 1024;
+    let app = App::new().await;
+    let big: Vec<u8> = (0..BIG).map(|i| (i % 251) as u8).collect();
+    let mut big_edited = big.clone();
+    big_edited[BIG / 2 + 10] ^= 1;
+    app.cloud.put("same.txt", b"exactly the same");
+    app.cloud.put("other.txt", b"version A");
+    app.cloud.put("big-same.bin", &big);
+    app.cloud.put("big-other.bin", &big);
+    app.write("same.txt", b"exactly the same");
+    app.write("other.txt", b"version B");
+    app.write("big-same.bin", &big);
+    app.write("big-other.bin", &big_edited);
+
+    let id = app.add_mirror().await;
+
+    let mut conflicts = app.conflicts(&id);
+    conflicts.sort();
+    let expected: Vec<String> =
+        ["big-other.bin", "other.txt"].iter().map(|n| app.dir().join(n).to_string_lossy().to_string()).collect();
+    assert_eq!(conflicts, expected);
+    let row = |name: &str| app.manager.inventory.query_by_path(app.dir().join(name).to_str().unwrap()).unwrap().unwrap();
+    assert_eq!(row("same.txt").etag, app.cloud.etag("same.txt"));
+    assert_eq!(row("big-same.bin").etag, app.cloud.etag("big-same.bin"));
+    assert_eq!(app.read("other.txt"), b"version B");
+    assert_eq!(app.cloud.writes(), Vec::<String>::new());
+    assert!(app.cloud.bytes_served() < 2 * 1024 * 1024, "downloaded {} bytes to compare", app.cloud.bytes_served());
+}
