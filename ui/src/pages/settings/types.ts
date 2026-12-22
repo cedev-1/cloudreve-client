@@ -30,3 +30,9 @@ export interface CapacitySummary {
   used: number;
   label: string;
 }
+
+// What a refused or failed `remove_drive` rejects with (`RemoveDriveError` in
+// crates/cloudreve-sync/src/drive/manager/types.rs).
+export type RemoveDriveError =
+  | { kind: "unsynced_changes"; count: number }
+  | { kind: "failed"; message: string };

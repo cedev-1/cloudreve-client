@@ -177,7 +177,9 @@
     "autoInstallUpdatesDescription": "자동으로 업데이트를 다운로드하고 설치합니다",
     "retryMount": "다시 시도",
     "deleteOnDemandDriveConfirm": "이 컴퓨터에서 \"{{name}}\"을(를) 제거할까요? 파일은 클라우드에 남고, 이 컴퓨터의 폴더는 비게 됩니다.",
-    "deleteOnDemandDriveUnsynced": "\"{{name}}\"에 아직 업로드되지 않은 변경 사항이 있는 파일이 {{count}}개 있습니다. 지금 드라이브를 제거하면 이 변경 사항은 사라집니다. 그래도 제거할까요?"
+    "deleteOnDemandDriveUnsynced": "\"{{name}}\"에 아직 업로드되지 않은 변경 사항이 있는 파일이 {{count}}개 있습니다. 지금 드라이브를 제거하면 이 변경 사항은 사라집니다. 그래도 제거할까요?",
+    "removingDrive": "제거하는 중... 진행 중인 업로드가 끝나도록 몇 초간 기다립니다.",
+    "deleteDriveFailed": "\"{{name}}\"을(를) 제거하지 못했습니다: {{message}}"
   },
   "about": {
     "homepage": "홈페이지",

@@ -177,7 +177,9 @@
     "autoInstallUpdatesDescription": "Automatycznie pobieraj i instaluj aktualizacje bez pytania",
     "retryMount": "Ponów",
     "deleteOnDemandDriveConfirm": "Usunąć „{{name}}” z tego komputera? Twoje pliki pozostaną w chmurze; folder na tym komputerze będzie pusty.",
-    "deleteOnDemandDriveUnsynced": "„{{name}}” ma {{count}} plik(ów) ze zmianami, które nie zostały jeszcze wysłane. Jeśli usuniesz dysk teraz, te zmiany zostaną utracone. Usunąć mimo to?"
+    "deleteOnDemandDriveUnsynced": "„{{name}}” ma {{count}} plik(ów) ze zmianami, które nie zostały jeszcze wysłane. Jeśli usuniesz dysk teraz, te zmiany zostaną utracone. Usunąć mimo to?",
+    "removingDrive": "Usuwanie... Trwające wysyłanie ma kilka sekund na zakończenie.",
+    "deleteDriveFailed": "Nie udało się usunąć „{{name}}”: {{message}}"
   },
   "about": {
     "homepage": "Strona główna",

@@ -177,7 +177,9 @@
     "autoInstallUpdatesDescription": "自動下載並安裝更新，無需提示",
     "retryMount": "重試",
     "deleteOnDemandDriveConfirm": "要從這台電腦移除「{{name}}」嗎？你的檔案仍保留在雲端；這台電腦上的資料夾將變為空。",
-    "deleteOnDemandDriveUnsynced": "「{{name}}」中有 {{count}} 個檔案的變更尚未上傳。如果現在移除該雲端硬碟，這些變更將會遺失。仍要移除嗎？"
+    "deleteOnDemandDriveUnsynced": "「{{name}}」中有 {{count}} 個檔案的變更尚未上傳。如果現在移除該雲端硬碟，這些變更將會遺失。仍要移除嗎？",
+    "removingDrive": "正在移除... 將等待幾秒以完成進行中的上傳。",
+    "deleteDriveFailed": "無法移除「{{name}}」：{{message}}"
   },
   "about": {
     "homepage": "首頁",

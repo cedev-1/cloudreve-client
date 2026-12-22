@@ -208,6 +208,16 @@ pub struct DriveInfo {
     pub unsynced_files: u64,
 }
 
+/// Why a drive was not removed. A type of its own, not a message: the
+/// settings window answers `UnsyncedChanges` with a question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemoveDriveError {
+    /// `count` files with changes that exist only on this computer.
+    UnsyncedChanges { count: u64 },
+    Failed { message: String },
+}
+
 /// Drive status for the settings UI
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]

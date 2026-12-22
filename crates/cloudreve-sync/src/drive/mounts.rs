@@ -636,11 +636,16 @@ impl Mount {
     }
 
     /// On-demand only: files with changes not on the server yet (see
-    /// `Vfs::unsynced_file_count`); 0 for a mirror drive.
+    /// `Vfs::unsynced_file_count`); 0 for a mirror drive. Counted on disk
+    /// when the facade could not be built: the last session's drafts are
+    /// still there, and `delete` removes them with the cache.
     pub async fn unsynced_file_count(&self) -> u64 {
         let vfs = self.vfs.lock().await.clone();
         match vfs {
             Some(vfs) => vfs.unsynced_file_count().await as u64,
+            None if self.config.read().await.mode == DriveMode::OnDemand => {
+                vfs_mode::cache_dir_for(&self.id).map(|dir| drafts_on_disk(&dir)).unwrap_or(0)
+            }
             None => 0,
         }
     }
@@ -1490,6 +1495,20 @@ impl Mount {
     }
 }
 
+
+/// How many drafts (`DraftStore`: one folder each, holding a `draft.json`)
+/// `cache_dir` holds. A drafts folder that cannot be read counts as one:
+/// removing the drive must not pass for harmless.
+fn drafts_on_disk(cache_dir: &Path) -> u64 {
+    match std::fs::read_dir(cache_dir.join("drafts")) {
+        Ok(dirs) => dirs.flatten().filter(|d| d.path().join("draft.json").exists()).count() as u64,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(err) => {
+            tracing::warn!(target: "drive::mounts", cache_dir = %cache_dir.display(), ?err, "failed to look for changes not uploaded");
+            1
+        }
+    }
+}
 
 /// What the user is told when the server behind an on-demand mount died.
 fn server_stopped_message(mountpoint: &Path) -> String {

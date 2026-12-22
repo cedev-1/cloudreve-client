@@ -3,7 +3,7 @@ use chrono::{Duration, Utc};
 use cloudreve_api::api::UserApi;
 use cloudreve_sync::{
     config::LogLevel, ConfigManager, ConflictResolution, Credentials, DriveConfig, DriveInfo, DriveMode, DriveSummary,
-    StatusSummary,
+    RemoveDriveError, StatusSummary,
 };
 #[cfg(target_os = "macos")]
 use tauri::TitleBarStyle;
@@ -184,15 +184,24 @@ pub async fn add_drive(
     Ok(id)
 }
 
+/// `force`: the user accepted to lose the changes not uploaded yet. Without
+/// it, a drive that has some answers `RemoveDriveError::UnsyncedChanges`.
 #[tauri::command]
 pub async fn remove_drive(
     state: State<'_, AppStateHandle>,
     drive_id: String,
-) -> CommandResult<Option<DriveSummary>> {
-    let app_state = state.get().ok_or_else(|| "App not yet initialized".to_string())?;
+    force: Option<bool>,
+) -> Result<Option<DriveSummary>, RemoveDriveError> {
+    let failed = |message: String| RemoveDriveError::Failed { message };
+    let app_state = state.get().ok_or_else(|| failed("App not yet initialized".to_string()))?;
     // The removed drive as the UI knows it: never its tokens.
-    let result = app_state.drive_manager.remove_drive(&drive_id).await.map_err(|e| e.to_string())?.as_ref().map(DriveSummary::from);
-    app_state.drive_manager.persist().await.map_err(|e| e.to_string())?;
+    let result = app_state
+        .drive_manager
+        .remove_drive_checked(&drive_id, force.unwrap_or(false))
+        .await?
+        .as_ref()
+        .map(DriveSummary::from);
+    app_state.drive_manager.persist().await.map_err(|e| failed(e.to_string()))?;
     Ok(result)
 }
 
@@ -740,6 +749,22 @@ mod tests {
         assert_eq!(json["upload_problems"]["d1"], "storage full");
         assert_eq!(json["expired_drives"][0], "d2");
         assert_eq!(json["online"], false);
+    }
+
+    /// The settings window tells "changes would be lost" (it asks) from any
+    /// other failure (it shows the message) by these exact fields
+    /// (`RemoveDriveError` in `ui/src/pages/settings/types.ts`).
+    #[test]
+    fn the_ui_can_tell_changes_not_uploaded_from_a_failed_removal() {
+        let json = |e: RemoveDriveError| serde_json::to_value(e).unwrap();
+        assert_eq!(
+            json(RemoveDriveError::UnsyncedChanges { count: 3 }),
+            serde_json::json!({ "kind": "unsynced_changes", "count": 3 })
+        );
+        assert_eq!(
+            json(RemoveDriveError::Failed { message: "disk full".into() }),
+            serde_json::json!({ "kind": "failed", "message": "disk full" })
+        );
     }
 
     /// `AddDriveArgs.mode` must default to `FullMirror` when the field is

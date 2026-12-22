@@ -177,7 +177,9 @@
     "autoInstallUpdatesDescription": "Download and install updates automatically without prompting",
     "retryMount": "Retry",
     "deleteOnDemandDriveConfirm": "Remove \"{{name}}\" from this computer? Your files stay in the cloud; the folder on this computer will be empty.",
-    "deleteOnDemandDriveUnsynced": "\"{{name}}\" has {{count}} file(s) with changes that are not uploaded yet. If you remove the drive now, these changes will be lost. Remove it anyway?"
+    "deleteOnDemandDriveUnsynced": "\"{{name}}\" has {{count}} file(s) with changes that are not uploaded yet. If you remove the drive now, these changes will be lost. Remove it anyway?",
+    "removingDrive": "Removing... Changes being uploaded get a few seconds to finish.",
+    "deleteDriveFailed": "\"{{name}}\" could not be removed: {{message}}"
   },
   "about": {
     "homepage": "Homepage",
