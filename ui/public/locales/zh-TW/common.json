@@ -93,7 +93,8 @@
     "uploadProblemStatus": "部分變更未能上傳",
     "somePausedStatus": "{{count}} 個雲端硬碟已暫停同步",
     "pauseFailed": "無法暫停「{{name}}」：{{message}}",
-    "resumeFailed": "無法恢復「{{name}}」：{{message}}"
+    "resumeFailed": "無法恢復「{{name}}」：{{message}}",
+    "conflictResolveFailed": "無法解決此衝突：{{message}}"
   },
   "settings": {
     "title": "設定",

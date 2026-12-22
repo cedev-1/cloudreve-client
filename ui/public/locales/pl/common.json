@@ -93,7 +93,8 @@
     "uploadProblemStatus": "Niektóre zmiany nie są wysyłane",
     "somePausedStatus": "Synchronizacja wstrzymana, dyski: {{count}}",
     "pauseFailed": "Nie udało się wstrzymać „{{name}}”: {{message}}",
-    "resumeFailed": "Nie udało się wznowić „{{name}}”: {{message}}"
+    "resumeFailed": "Nie udało się wznowić „{{name}}”: {{message}}",
+    "conflictResolveFailed": "Nie udało się rozwiązać tego konfliktu: {{message}}"
   },
   "settings": {
     "title": "Ustawienia",

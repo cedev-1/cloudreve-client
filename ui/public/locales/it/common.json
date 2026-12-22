@@ -93,7 +93,8 @@
     "uploadProblemStatus": "Alcune modifiche non vengono caricate",
     "somePausedStatus": "Sincronizzazione in pausa su {{count}} unità",
     "pauseFailed": "Impossibile mettere in pausa \"{{name}}\": {{message}}",
-    "resumeFailed": "Impossibile riprendere \"{{name}}\": {{message}}"
+    "resumeFailed": "Impossibile riprendere \"{{name}}\": {{message}}",
+    "conflictResolveFailed": "Impossibile risolvere questo conflitto: {{message}}"
   },
   "settings": {
     "title": "Impostazioni",

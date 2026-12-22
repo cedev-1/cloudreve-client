@@ -93,7 +93,8 @@
     "uploadProblemStatus": "部分更改未能上传",
     "somePausedStatus": "{{count}} 个云盘已暂停同步",
     "pauseFailed": "无法暂停“{{name}}”：{{message}}",
-    "resumeFailed": "无法恢复“{{name}}”：{{message}}"
+    "resumeFailed": "无法恢复“{{name}}”：{{message}}",
+    "conflictResolveFailed": "无法解决此冲突：{{message}}"
   },
   "settings": {
     "title": "设置",

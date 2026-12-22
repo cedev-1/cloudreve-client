@@ -93,7 +93,8 @@
     "uploadProblemStatus": "Einige Änderungen werden nicht hochgeladen",
     "somePausedStatus": "Synchronisierung auf {{count}} Laufwerk(en) pausiert",
     "pauseFailed": "„{{name}}“ konnte nicht pausiert werden: {{message}}",
-    "resumeFailed": "„{{name}}“ konnte nicht fortgesetzt werden: {{message}}"
+    "resumeFailed": "„{{name}}“ konnte nicht fortgesetzt werden: {{message}}",
+    "conflictResolveFailed": "Dieser Konflikt konnte nicht gelöst werden: {{message}}"
   },
   "settings": {
     "title": "Einstellungen",

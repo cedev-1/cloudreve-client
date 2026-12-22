@@ -93,7 +93,8 @@
     "uploadProblemStatus": "一部の変更がアップロードされていません",
     "somePausedStatus": "{{count}} 個のドライブで同期が一時停止中",
     "pauseFailed": "「{{name}}」を一時停止できませんでした: {{message}}",
-    "resumeFailed": "「{{name}}」を再開できませんでした: {{message}}"
+    "resumeFailed": "「{{name}}」を再開できませんでした: {{message}}",
+    "conflictResolveFailed": "この競合を解決できませんでした: {{message}}"
   },
   "settings": {
     "title": "設定",

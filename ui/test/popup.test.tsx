@@ -20,6 +20,7 @@ const S = {
     fiveMinutesAgo: "5 minutes ago",
     modifiedBoth: "Modified on both sides",
     resolve: "Resolve",
+    resolveFailed: "Could not resolve this conflict: disk full",
     keepLocal: "Keep local version",
     keepLocalHint: "Overwrites the server file",
     keepRemote: "Keep server version",
@@ -62,6 +63,7 @@ const S = {
     fiveMinutesAgo: "Il y a 5 minutes",
     modifiedBoth: "Modifié des deux côtés",
     resolve: "Résoudre",
+    resolveFailed: "Impossible de résoudre ce conflit : disk full",
     keepLocal: "Garder la version locale",
     keepLocalHint: "Écrase le fichier sur le serveur",
     keepRemote: "Garder la version du serveur",
@@ -372,5 +374,31 @@ describe.each(LANGUAGES)("popup (%s)", (lng) => {
     await waitFor(() => expect(screen.queryByText(s.retryFailed)).not.toBeInTheDocument());
     expect(callsTo("resume_sync")).toHaveLength(2);
     expect(screen.getAllByText(reason, { exact: false })).toHaveLength(1);
+  });
+
+  it("says why a conflict could not be resolved, and lets the user try again", async () => {
+    let fail = true;
+    mockCommands({
+      get_status_summary: () => (fail ? busySummary() : { ...busySummary(), conflicts: [] }),
+      resolve_conflict: () => {
+        if (fail) throw "disk full";
+        return null;
+      },
+    });
+    const { user } = await renderApp("/popup", lng);
+    const keepBoth = async () => {
+      await user.click(await screen.findByRole("button", { name: s.resolve }));
+      await user.click(within(await screen.findByRole("menu")).getByText(s.keepBoth));
+    };
+    await keepBoth();
+    expect(await screen.findByText(s.resolveFailed)).toBeInTheDocument();
+    expect(screen.getByText("budget.xlsx")).toBeInTheDocument();
+
+    fail = false;
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+    await keepBoth();
+    await waitFor(() => expect(screen.queryByText("budget.xlsx")).not.toBeInTheDocument());
+    expect(screen.queryByText(s.resolveFailed)).not.toBeInTheDocument();
+    expect(callsTo("resolve_conflict")).toHaveLength(2);
   });
 });

@@ -93,7 +93,8 @@
     "uploadProblemStatus": "Some changes are not uploading",
     "somePausedStatus": "Sync paused on {{count}} drive(s)",
     "pauseFailed": "\"{{name}}\" could not be paused: {{message}}",
-    "resumeFailed": "\"{{name}}\" could not be resumed: {{message}}"
+    "resumeFailed": "\"{{name}}\" could not be resumed: {{message}}",
+    "conflictResolveFailed": "Could not resolve this conflict: {{message}}"
   },
   "settings": {
     "title": "Settings",

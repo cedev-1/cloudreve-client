@@ -93,7 +93,8 @@
     "uploadProblemStatus": "Certaines modifications ne sont pas envoyées",
     "somePausedStatus": "Synchronisation en pause sur {{count}} disque(s)",
     "pauseFailed": "« {{name}} » n'a pas pu être mis en pause : {{message}}",
-    "resumeFailed": "« {{name}} » n'a pas pu reprendre : {{message}}"
+    "resumeFailed": "« {{name}} » n'a pas pu reprendre : {{message}}",
+    "conflictResolveFailed": "Impossible de résoudre ce conflit : {{message}}"
   },
   "settings": {
     "title": "Paramètres",

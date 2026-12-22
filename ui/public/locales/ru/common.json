@@ -93,7 +93,8 @@
     "uploadProblemStatus": "Некоторые изменения не отправляются",
     "somePausedStatus": "Синхронизация приостановлена, дисков: {{count}}",
     "pauseFailed": "Не удалось приостановить «{{name}}»: {{message}}",
-    "resumeFailed": "Не удалось возобновить «{{name}}»: {{message}}"
+    "resumeFailed": "Не удалось возобновить «{{name}}»: {{message}}",
+    "conflictResolveFailed": "Не удалось разрешить этот конфликт: {{message}}"
   },
   "settings": {
     "title": "Настройки",

@@ -93,7 +93,8 @@
     "uploadProblemStatus": "Algunos cambios no se están subiendo",
     "somePausedStatus": "Sincronización en pausa en {{count}} unidad(es)",
     "pauseFailed": "No se pudo pausar \"{{name}}\": {{message}}",
-    "resumeFailed": "No se pudo reanudar \"{{name}}\": {{message}}"
+    "resumeFailed": "No se pudo reanudar \"{{name}}\": {{message}}",
+    "conflictResolveFailed": "No se pudo resolver este conflicto: {{message}}"
   },
   "settings": {
     "title": "Configuración",
