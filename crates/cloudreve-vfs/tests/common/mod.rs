@@ -79,14 +79,6 @@ type FileUrlCalls = Arc<Mutex<HashMap<String, u32>>>;
 /// "the refreshed url" apart even though both are served by the same mock.
 type DownloadHitsByVersion = Arc<Mutex<HashMap<(String, u32), u32>>>;
 type DownloadDelays = Arc<Mutex<HashMap<String, Duration>>>;
-/// Full remote uris a successful `overwrite=false` (or otherwise confirmed
-/// to exist) upload session has ever been created for — lets the session-
-/// creation mock simulate the real server's `ObjectExisted` (40004) refusal
-/// when a SECOND `overwrite=false` session targets the same uri (see
-/// `expect_uploads`'s doc). Deliberately separate from `files`/`FilesState`:
-/// this only needs to answer "has an upload session for this exact uri ever
-/// succeeded", not model a whole directory listing.
-type ExistingUploadUris = Arc<Mutex<std::collections::HashSet<String>>>;
 
 pub struct VfsTestEnv {
     pub server: MockServer,
@@ -105,7 +97,6 @@ pub struct VfsTestEnv {
     listing_delays: DownloadDelays,
     upload_chunks: UploadChunksStore,
     latest_session_for_name: LatestSessionForName,
-    existing_upload_uris: ExistingUploadUris,
     upload_session_count: Arc<AtomicUsize>,
     upload_session_failures_remaining: Arc<AtomicUsize>,
     file_url_calls: FileUrlCalls,
@@ -124,10 +115,17 @@ pub struct VfsTestEnv {
     /// drain sequentially, so this must never exceed 1.
     concurrent_uploads: Arc<AtomicUsize>,
     max_concurrent_uploads: Arc<AtomicUsize>,
-    /// Session id -> (uri, declared size), for `list_uploaded_files`.
+    /// Session id -> (uri, declared size), for what a completed upload lists.
     session_targets: Arc<Mutex<HashMap<String, (String, i64)>>>,
-    /// See `list_uploaded_files`.
+    /// See `lag_listing_behind_uploads`.
     list_uploads: Arc<AtomicBool>,
+    /// Uploads that completed, by uri: what `file/info` answers while the
+    /// listing lags behind them.
+    landed: Arc<Mutex<HashMap<String, Value>>>,
+    /// See `misreport_upload_sizes`.
+    reported_upload_size: Arc<Mutex<Option<i64>>>,
+    /// See `set_file_info_down`.
+    info_down: Arc<AtomicBool>,
     /// Artificial per-chunk delay applied by the chunk-upload mock, so a
     /// concurrency test has a wide enough window to actually observe two
     /// sessions overlapping if the write-back queue ever failed to
@@ -175,8 +173,6 @@ impl VfsTestEnv {
         let listing_delays: DownloadDelays = Arc::new(Mutex::new(HashMap::new()));
         let upload_chunks: UploadChunksStore = Arc::new(Mutex::new(HashMap::new()));
         let latest_session_for_name: LatestSessionForName = Arc::new(Mutex::new(HashMap::new()));
-        let existing_upload_uris: ExistingUploadUris =
-            Arc::new(Mutex::new(std::collections::HashSet::new()));
         let upload_session_count = Arc::new(AtomicUsize::new(0));
         let upload_session_failures_remaining = Arc::new(AtomicUsize::new(0));
         let file_url_calls: FileUrlCalls = Arc::new(Mutex::new(HashMap::new()));
@@ -188,7 +184,10 @@ impl VfsTestEnv {
         let concurrent_uploads = Arc::new(AtomicUsize::new(0));
         let max_concurrent_uploads = Arc::new(AtomicUsize::new(0));
         let session_targets = Arc::new(Mutex::new(HashMap::new()));
-        let list_uploads = Arc::new(AtomicBool::new(false));
+        let list_uploads = Arc::new(AtomicBool::new(true));
+        let landed: Arc<Mutex<HashMap<String, Value>>> = Arc::default();
+        let reported_upload_size = Arc::new(Mutex::new(None));
+        let info_down = Arc::new(AtomicBool::new(false));
         let chunk_upload_delay = Arc::new(Mutex::new(Duration::ZERO));
         let create_file_calls = Arc::new(AtomicUsize::new(0));
         let delete_calls = Arc::new(AtomicUsize::new(0));
@@ -243,17 +242,23 @@ impl VfsTestEnv {
         // File-info endpoint: `GET /api/v4/file/info?uri=…` answers with the
         // one entry the listing of the uri's folder holds under that name —
         // the same `files` state the listing mock serves, so a test that
-        // changes a listing (`set_remote_etag`, `list_uploaded_files`)
+        // changes a listing (`set_remote_etag`, a completed upload)
         // changes what this reports too. A missing entry is the real
         // server's 40016 ("Path not exist"), with a 200 status like every
         // Cloudreve API error.
         {
             let files = files.clone();
             let info_requests = info_requests.clone();
+            let landed = landed.clone();
+            let list_uploads = list_uploads.clone();
+            let info_down = info_down.clone();
             Mock::given(method("GET"))
                 .and(path("/api/v4/file/info"))
                 .respond_with(move |req: &Request| {
                     info_requests.fetch_add(1, Ordering::SeqCst);
+                    if info_down.load(Ordering::SeqCst) {
+                        return ResponseTemplate::new(502);
+                    }
                     let uri = req
                         .url
                         .query_pairs()
@@ -268,7 +273,10 @@ impl VfsTestEnv {
                             .get(name)
                             .cloned()
                     });
-                    match entry {
+                    let lagging = (!list_uploads.load(Ordering::SeqCst))
+                        .then(|| landed.lock().unwrap().get(&uri).cloned())
+                        .flatten();
+                    match lagging.or(entry) {
                         Some(entry) => ResponseTemplate::new(200).set_body_json(json!({
                             "code": 0,
                             "msg": "",
@@ -441,7 +449,6 @@ impl VfsTestEnv {
             listing_delays,
             upload_chunks,
             latest_session_for_name,
-            existing_upload_uris,
             upload_session_count,
             upload_session_failures_remaining,
             file_url_calls,
@@ -453,6 +460,9 @@ impl VfsTestEnv {
             max_concurrent_uploads,
             session_targets,
             list_uploads,
+            landed,
+            reported_upload_size,
+            info_down,
             chunk_upload_delay,
             create_file_calls,
             delete_calls,
@@ -521,6 +531,7 @@ impl VfsTestEnv {
             let files = self.files.clone();
             let delete_calls = self.delete_calls.clone();
             let last_deleted_uris = self.last_deleted_uris.clone();
+            let landed = self.landed.clone();
             Mock::given(method("DELETE"))
                 .and(path("/api/v4/file"))
                 .respond_with(move |req: &Request| {
@@ -530,6 +541,7 @@ impl VfsTestEnv {
                     *last_deleted_uris.lock().unwrap() = request.uris.clone();
                     let mut files = files.lock().unwrap();
                     for uri in &request.uris {
+                        landed.lock().unwrap().remove(uri);
                         remove_entry_by_path(&mut files, uri);
                     }
                     ResponseTemplate::new(200).set_body_json(json!({ "code": 0, "msg": "" }))
@@ -545,6 +557,7 @@ impl VfsTestEnv {
             let rename_calls = self.rename_calls.clone();
             let last_rename = self.last_rename.clone();
             let rename_delay = self.rename_delay.clone();
+            let landed = self.landed.clone();
             Mock::given(method("POST"))
                 .and(path("/api/v4/file/rename"))
                 .respond_with(move |req: &Request| {
@@ -576,6 +589,7 @@ impl VfsTestEnv {
                             "msg": "mock: object already exists (rename destination)",
                         }));
                     }
+                    landed.lock().unwrap().remove(&request.uri);
                     let mut entry = remove_entry_by_path(&mut files, &request.uri)
                         .expect("mock: rename_file on an unknown uri");
                     entry["name"] = json!(request.new_name.clone());
@@ -600,6 +614,7 @@ impl VfsTestEnv {
             let files = self.files.clone();
             let move_calls = self.move_calls.clone();
             let last_move = self.last_move.clone();
+            let landed = self.landed.clone();
             Mock::given(method("POST"))
                 .and(path("/api/v4/file/move"))
                 .respond_with(move |req: &Request| {
@@ -626,6 +641,7 @@ impl VfsTestEnv {
                         }
                     }
                     for uri in &request.uris {
+                        landed.lock().unwrap().remove(uri);
                         let Some(mut entry) = remove_entry_by_path(&mut files, uri) else {
                             continue;
                         };
@@ -709,7 +725,7 @@ impl VfsTestEnv {
         {
             let upload_chunks = self.upload_chunks.clone();
             let latest_session_for_name = self.latest_session_for_name.clone();
-            let existing_upload_uris = self.existing_upload_uris.clone();
+            let landed = self.landed.clone();
             let files = self.files.clone();
             let upload_session_count = self.upload_session_count.clone();
             let failures_remaining = self.upload_session_failures_remaining.clone();
@@ -750,7 +766,7 @@ impl VfsTestEnv {
                     // silently accepted. No session is registered for a
                     // refused request.
                     let already_exists = path_exists_in_files(&files.lock().unwrap(), &request.uri)
-                        || existing_upload_uris.lock().unwrap().contains(&request.uri);
+                        || landed.lock().unwrap().contains_key(&request.uri);
                     if request.entity_type.is_none() && already_exists {
                         return ResponseTemplate::new(200).set_body_json(json!({
                             "code": 40004,
@@ -774,7 +790,6 @@ impl VfsTestEnv {
                         .lock()
                         .unwrap()
                         .insert(name, session_id.clone());
-                    existing_upload_uris.lock().unwrap().insert(request.uri.clone());
                     session_targets
                         .lock()
                         .unwrap()
@@ -821,6 +836,9 @@ impl VfsTestEnv {
             let chunk_upload_delay = self.chunk_upload_delay.clone();
             let session_targets = self.session_targets.clone();
             let list_uploads = self.list_uploads.clone();
+            let landed = self.landed.clone();
+            let reported_upload_size = self.reported_upload_size.clone();
+            let contents = self.contents.clone();
             let files = self.files.clone();
             Mock::given(method("POST"))
                 .and(path_regex(r"^/api/v4/file/upload/[^/]+/[0-9]+$"))
@@ -853,8 +871,15 @@ impl VfsTestEnv {
                     if expected == Some(received_count) {
                         concurrent_uploads.fetch_sub(1, Ordering::SeqCst);
                         let target = session_targets.lock().unwrap().get(&session_id).cloned();
-                        if let (true, Some((uri, size))) = (list_uploads.load(Ordering::SeqCst), target) {
-                            list_upload(&mut files.lock().unwrap(), &uri, size, &session_id);
+                        if let Some((uri, size)) = target {
+                            let size = reported_upload_size.lock().unwrap().unwrap_or(size);
+                            let entry = uploaded_entry(&uri, size, &session_id);
+                            landed.lock().unwrap().insert(uri.clone(), entry.clone());
+                            if list_uploads.load(Ordering::SeqCst) {
+                                list_upload(&mut files.lock().unwrap(), &uri, entry);
+                            }
+                            let bytes = upload_chunks.lock().unwrap()[&session_id].values().flatten().copied().collect();
+                            contents.lock().unwrap().insert(leaf(&uri).to_string(), Arc::new(bytes));
                         }
                     }
 
@@ -867,15 +892,41 @@ impl VfsTestEnv {
         }
     }
 
-    /// From now on, a completed upload shows up in its folder's listing
-    /// (replacing any entry at that path, with a fresh etag), as on a real
-    /// Cloudreve server. Off by default: most tests here pin what a listing
-    /// that lags the upload does. A file the kernel writes again after its
-    /// first upload landed (an NFS `cp` whose empty CREATE draft uploads
-    /// before its WRITE) can only re-upload once the listing gives it an
-    /// etag to overwrite.
-    pub fn list_uploaded_files(&self) {
-        self.list_uploads.store(true, Ordering::SeqCst);
+    /// By default a completed upload replaces the entry at its path in the
+    /// folder's listing, with a fresh etag, as on a real Cloudreve server.
+    /// From now on only `file/info` knows about completed uploads.
+    pub fn lag_listing_behind_uploads(&self) {
+        self.list_uploads.store(false, Ordering::SeqCst);
+    }
+
+    /// From now on, every completed upload is reported as `size` bytes
+    /// long, whatever was sent (`None`: as long as it is).
+    pub fn misreport_upload_sizes(&self, size: Option<i64>) {
+        *self.reported_upload_size.lock().unwrap() = size;
+    }
+
+    /// While `down`, every `GET /file/info` answers 502.
+    pub fn set_file_info_down(&self, down: bool) {
+        self.info_down.store(down, Ordering::SeqCst);
+    }
+
+    /// Answers the next `n` chunk POSTs with `status` (a proxy's refusal:
+    /// no Cloudreve JSON body), without recording their bytes.
+    pub async fn refuse_chunks(&self, n: u64, status: u16) {
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/api/v4/file/upload/[^/]+/[0-9]+$"))
+            .respond_with(ResponseTemplate::new(status))
+            .up_to_n_times(n)
+            .with_priority(1)
+            .mount(&self.server)
+            .await;
+    }
+
+    /// What the server's listing holds at `uri`: `(size, etag)`.
+    pub fn remote_entry(&self, uri: &str) -> Option<(i64, String)> {
+        let files = self.files.lock().unwrap();
+        let entry = entry_at(&files, uri)?;
+        Some((entry["size"].as_i64()?, entry["primary_entity"].as_str().unwrap_or_default().to_string()))
     }
 
     /// The highest number of upload sessions ever simultaneously "in
@@ -1244,23 +1295,29 @@ fn entry_at<'a>(files: &'a HashMap<String, Listing>, target_path: &str) -> Optio
         .filter(|f| f.get("path").and_then(Value::as_str) == Some(target_path))
 }
 
-/// `list_uploaded_files`: puts the file an upload session created at `uri`
-/// into its folder's listing, the session id as its new etag.
-fn list_upload(files: &mut HashMap<String, Listing>, uri: &str, size: i64, session_id: &str) {
+fn leaf(uri: &str) -> &str {
+    uri.rsplit('/').next().unwrap_or(uri)
+}
+
+/// The file an upload session created at `uri`, the session id as its etag.
+fn uploaded_entry(uri: &str, size: i64, session_id: &str) -> Value {
+    let name = leaf(uri);
+    json!({
+        "type": 0,
+        "id": format!("file-{name}"),
+        "name": name,
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-02T00:00:00Z",
+        "size": size,
+        "path": uri,
+        "primary_entity": session_id,
+    })
+}
+
+/// Puts an uploaded file into its folder's listing.
+fn list_upload(files: &mut HashMap<String, Listing>, uri: &str, entry: Value) {
     let Some((dir, name)) = uri.rsplit_once('/') else { return };
-    files.entry(dir.to_string()).or_default().insert(
-        name.to_string(),
-        json!({
-            "type": 0,
-            "id": format!("file-{name}"),
-            "name": name,
-            "created_at": "2026-01-01T00:00:00Z",
-            "updated_at": "2026-01-02T00:00:00Z",
-            "size": size,
-            "path": uri,
-            "primary_entity": session_id,
-        }),
-    );
+    files.entry(dir.to_string()).or_default().insert(name.to_string(), entry);
 }
 
 /// Whether the listing of `target_path`'s folder already holds an entry at

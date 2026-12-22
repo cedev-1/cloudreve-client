@@ -97,6 +97,7 @@ async fn a_file_written_while_its_empty_first_upload_lands_stays_writable_by_its
 async fn a_new_file_whose_listing_lags_its_upload_stays_writable_by_its_id() {
     let env = VfsTestEnv::new().await;
     let (vfs, album, mut events) = vfs_with_album(&env).await;
+    env.lag_listing_behind_uploads();
 
     let (node, h) = vfs.create(album, "IMG_0750.jpg").await.unwrap();
     vfs.close(h).await.unwrap();
@@ -113,7 +114,6 @@ async fn a_new_file_whose_listing_lags_its_upload_stays_writable_by_its_id() {
 async fn bytes_written_after_the_empty_first_upload_reach_the_server() {
     let env = VfsTestEnv::new().await;
     let (vfs, album, mut events) = vfs_with_album(&env).await;
-    env.list_uploaded_files();
 
     let (node, h) = vfs.create(album, "IMG_0750.jpg").await.unwrap();
     vfs.close(h).await.unwrap();

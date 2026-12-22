@@ -26,6 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use cloudreve_api::models::explorer::{file_type, FileResponse, GetFileInfoService};
 use cloudreve_uploader::{NoSessionStore, UploadParams, Uploader, UploaderConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -67,6 +68,9 @@ struct DraftMeta {
     size: u64,
     state: DraftState,
     last_write_unix: i64,
+    /// See `Entry::attempted`. Absent from drafts of older versions.
+    #[serde(default)]
+    attempted: bool,
 }
 
 /// In-memory state for one draft. Mirrors `DraftMeta` plus `write_seq` —
@@ -90,6 +94,21 @@ struct Entry {
     /// every `Uploading` draft back to `Pending` unconditionally, which
     /// already forces a re-upload of whatever bytes are on disk.
     write_seq: u64,
+    /// An upload of exactly the current content was started, and never
+    /// confirmed: the server may hold it already. Lets the next cycle
+    /// recognize its own upload (`WriteBackQueue::already_landed`) instead
+    /// of taking it for someone else's file. Persisted: the app may quit
+    /// in between.
+    attempted: bool,
+}
+
+/// A draft's content as one upload sends it.
+struct Snapshot {
+    data_path: PathBuf,
+    size: u64,
+    mtime_secs: i64,
+    /// `Entry::write_seq` at that moment.
+    seq: u64,
 }
 
 pub struct DraftStore {
@@ -205,6 +224,8 @@ impl DraftStore {
             // editor keeps the document). Its bytes are already in the
             // draft; no `close` will ever come to queue them.
             let demoted = matches!(meta.state, DraftState::Uploading | DraftState::Editing);
+            // The process died mid-upload: the server may have it all.
+            meta.attempted |= meta.state == DraftState::Uploading;
             if demoted {
                 meta.state = DraftState::Pending;
             }
@@ -216,6 +237,7 @@ impl DraftStore {
                 state: meta.state,
                 last_write_unix: meta.last_write_unix,
                 write_seq: 0,
+                attempted: meta.attempted,
             };
 
             if demoted {
@@ -272,6 +294,7 @@ impl DraftStore {
             state: DraftState::Editing,
             last_write_unix: now_unix(),
             write_seq: 0,
+            attempted: false,
         };
         write_meta(&self.root, &hash, &entry, Some(&self.syncer))?;
         flush(&self.syncer, Durable::Dir(self.root.clone()))?;
@@ -302,6 +325,7 @@ impl DraftStore {
         entry.size = entry.size.max(offset + data.len() as u64);
         entry.last_write_unix = now_unix();
         entry.write_seq += 1;
+        entry.attempted = false;
         write_meta(&self.root, &hash, entry, None)?;
         Ok(())
     }
@@ -351,6 +375,7 @@ impl DraftStore {
         entry.size = size;
         entry.last_write_unix = now_unix();
         entry.write_seq += 1;
+        entry.attempted = false;
         write_meta(&self.root, &hash, entry, None)?;
         Ok(())
     }
@@ -363,6 +388,17 @@ impl DraftStore {
     /// facade's attribute overlay (D3) reads per listed entry.
     pub fn overlay(&self, remote_path: &str) -> Option<(u64, i64)> {
         self.entries.get(&hash16(remote_path)).map(|e| (e.size, e.last_write_unix))
+    }
+
+    /// What an upload of the draft would send right now.
+    fn snapshot(&self, remote_path: &str) -> Option<Snapshot> {
+        let hash = hash16(remote_path);
+        self.entries.get(&hash).map(|e| Snapshot {
+            data_path: self.data_path_for_hash(&hash),
+            size: e.size,
+            mtime_secs: e.last_write_unix,
+            seq: e.write_seq,
+        })
     }
 
     pub fn state(&self, remote_path: &str) -> Option<DraftState> {
@@ -405,6 +441,7 @@ impl DraftStore {
         // irreversibly `abort()`ed the debounce timer) sees that commitment
         // survive in memory even if the disk write below fails — only the
         // persisted copy is at risk, never the running process's own view.
+        entry.attempted |= s == DraftState::Uploading;
         entry.state = s;
         if self.fail_next_set_state {
             self.fail_next_set_state = false;
@@ -429,6 +466,11 @@ impl DraftStore {
     /// timer) sit downstream of this fallible call.
     pub fn fail_next_set_state_for_tests(&mut self) {
         self.fail_next_set_state = true;
+    }
+
+    /// See `Entry::attempted`.
+    pub fn attempted(&self, remote_path: &str) -> bool {
+        self.entries.get(&hash16(remote_path)).is_some_and(|e| e.attempted)
     }
 
     pub fn base_etag(&self, remote_path: &str) -> Option<String> {
@@ -536,6 +578,7 @@ impl DraftStore {
             .take_entry(&hash)
             .ok_or_else(|| anyhow::anyhow!("no draft open for {remote_path}"))?;
         entry.base_etag = etag.to_string();
+        entry.attempted = false;
         let persisted = write_meta(&self.root, &hash, &entry, Some(&self.syncer));
         self.insert_entry(hash, entry);
         persisted
@@ -720,6 +763,9 @@ pub struct WriteBackQueue {
     /// still key the OLD etag while the server's listing lags behind the
     /// upload (the same lag that makes D6's etag refresh best-effort).
     cache: Arc<TokioMutex<crate::cache::BlockCache>>,
+    /// Downloads a remote file to compare it with a draft — see
+    /// `already_landed`.
+    http: reqwest::Client,
     events: mpsc::UnboundedSender<crate::vfs::VfsEvent>,
     /// Serializes actual upload attempts: the plan is explicit that the
     /// queue drains sequentially, one upload at a time (YAGNI on
@@ -872,6 +918,7 @@ impl WriteBackQueue {
         tree: Arc<crate::tree::VfsTree>,
         drafts: Arc<TokioMutex<DraftStore>>,
         cache: Arc<TokioMutex<crate::cache::BlockCache>>,
+        http: reqwest::Client,
         events: mpsc::UnboundedSender<crate::vfs::VfsEvent>,
     ) -> Self {
         Self {
@@ -879,6 +926,7 @@ impl WriteBackQueue {
             tree,
             drafts,
             cache,
+            http,
             events,
             upload_gate: Arc::new(TokioMutex::new(())),
             timers: Arc::new(StdMutex::new(HashMap::new())),
@@ -946,7 +994,8 @@ impl WriteBackQueue {
         *self.debounce.lock().unwrap() = d;
     }
 
-    /// Test-only override for the retry backoff. See the `debounce` field's
+    /// Test-only override for the retry backoff. Also shortens the uploader's
+    /// own per-chunk retries. See the `debounce` field's
     /// doc — same reasoning applies here.
     pub fn set_retry_backoff_for_tests(&self, backoff: [Duration; 2]) {
         *self.retry_backoff.lock().unwrap() = backoff;
@@ -1314,16 +1363,33 @@ impl WriteBackQueue {
             return; // draft vanished (e.g. removed concurrently) — nothing to do.
         };
 
+        let started = std::time::Instant::now();
         // D5: only a draft with a remote counterpart can conflict with
         // anything. A brand-new file's `base_etag` is empty by construction
-        // (see `Vfs::create`) and must never run this check.
+        // (see `Vfs::create`) and never conflicts here — but an earlier
+        // upload of it may have landed unconfirmed.
         let mut conflict_copy: Option<String> = None;
-        if !base_etag.is_empty() {
-            match self.tree.refresh_etag(remote_path).await {
-                Ok(Some(current)) if current != base_etag => {
-                    conflict_copy = Some(conflict_copy_path(remote_path));
+        let attempted = self.drafts.lock().await.attempted(remote_path);
+        if !base_etag.is_empty() || attempted {
+            match self.server_file(remote_path).await {
+                Ok(Some(current)) if etag_of(&current) != base_etag => {
+                    if attempted {
+                        if let Some(sent) = self.already_landed(remote_path, &current).await {
+                            self.finish_in_place(remote_path, sent, etag_of(&current), started).await;
+                            return;
+                        }
+                    }
+                    if !base_etag.is_empty() {
+                        conflict_copy = Some(conflict_copy_path(remote_path));
+                    }
                 }
                 Ok(_) => {}
+                // Its last upload may have landed: sending it again blindly
+                // could turn that into a false conflict. Later.
+                Err(err) if attempted => {
+                    self.park_failed(remote_path, err.context("failed to check the last upload"), false).await;
+                    return;
+                }
                 Err(err) => {
                     tracing::warn!(
                         remote_path,
@@ -1352,25 +1418,16 @@ impl WriteBackQueue {
         // as "the draft must survive and re-upload" — conservatively
         // re-uploading a write that happened to land in time, never losing
         // one that didn't.
-        let (data_path, size, mtime, snapshot_seq) = {
-            let drafts = self.drafts.lock().await;
-            let Some(data_path) = drafts.data_path(remote_path) else {
-                return; // draft vanished mid-flight.
-            };
-            (
-                data_path,
-                drafts.size(remote_path).unwrap_or(0),
-                drafts.mtime_unix(remote_path),
-                drafts.write_seq(remote_path).unwrap_or(0),
-            )
+        let Some(sent) = self.drafts.lock().await.snapshot(remote_path) else {
+            return; // draft vanished mid-flight.
         };
 
         let params = UploadParams {
-            local_path: data_path,
+            local_path: sent.data_path.clone(),
             remote_uri: upload_uri.clone(),
-            file_size: size,
+            file_size: sent.size,
             mime_type: None,
-            last_modified: mtime.map(|secs| secs.saturating_mul(1000)),
+            last_modified: Some(sent.mtime_secs.saturating_mul(1000)),
             overwrite,
             previous_version,
             task_id: format!("vfs-writeback-{remote_path}"),
@@ -1393,10 +1450,9 @@ impl WriteBackQueue {
             }
         }
 
-        let started = std::time::Instant::now();
         let backoff = *self.retry_backoff.lock().unwrap();
         let uploader =
-            Uploader::new(self.client.clone(), Arc::new(NoSessionStore), UploaderConfig::default());
+            Uploader::new(self.client.clone(), Arc::new(NoSessionStore), self.uploader_config());
         // The uploader sends its chunks from tasks of its own: dropping this
         // future (`shutdown`, see `run`) must also stop those.
         let _cancel_chunks = CancelOnDrop(&uploader);
@@ -1424,12 +1480,12 @@ impl WriteBackQueue {
         // invalidation) must refer to wherever it actually landed, not the
         // deterministic name first guessed.
         let conflict_copy = conflict_copy.map(|_| final_uri);
+        let uploaded = conflict_copy.clone().unwrap_or(upload_uri);
 
         // Deleted while this upload ran (`Vfs::unlink`, see
         // `discard_in_flight`): its draft is gone, so there is nothing to
         // settle or retry — only to undo what may have landed.
         if self.is_discarded(remote_path) {
-            let uploaded = conflict_copy.unwrap_or(upload_uri);
             self.finish_discarded(remote_path, &uploaded).await;
             return;
         }
@@ -1440,8 +1496,19 @@ impl WriteBackQueue {
             hook.resume.notified().await;
         }
 
-        match last_err {
-            None => match conflict_copy {
+        // The server acknowledged every chunk; the draft goes away only once
+        // it also says the file is there, whole.
+        let confirmed = match last_err {
+            Some(err) => Err(err),
+            None => self.confirm_upload(remote_path, &uploaded, sent.size, backoff).await,
+        };
+        if confirmed.is_err() && self.is_discarded(remote_path) {
+            self.finish_discarded(remote_path, &uploaded).await;
+            return;
+        }
+
+        match confirmed {
+            Ok(new_etag) => match conflict_copy {
                 Some(conflict_path) => {
                     // The original is untouched by design (D5): only
                     // invalidate both paths so a subsequent lookup sees the
@@ -1454,7 +1521,7 @@ impl WriteBackQueue {
                     // — see `settle_uploaded_draft`.
                     self.tree.invalidate_path(&conflict_path).await;
                     self.tree.invalidate_path(remote_path).await;
-                    let Some(rearm) = self.settle_uploaded_draft(remote_path, snapshot_seq, None).await else {
+                    let Some(rearm) = self.settle_uploaded_draft(remote_path, sent.seq, None).await else {
                         self.finish_discarded(remote_path, &conflict_path).await;
                         return;
                     };
@@ -1472,93 +1539,183 @@ impl WriteBackQueue {
                         self.arm(remote_path.to_string());
                     }
                 }
-                None => {
-                    // D6: record the new etag (best-effort — a listing that
-                    // doesn't yet reflect the upload just yields an empty
-                    // string), purge the file's now-stale block-cache entry
-                    // so every future read refetches rather than serving
-                    // pre-upload content (the etag-mismatch check alone
-                    // can't retire blocks while the listing still reports
-                    // the old etag), and settle the draft: removed if
-                    // untouched since the upload's snapshot, kept and
-                    // re-armed if written again mid-flight.
-                    let new_etag =
-                        self.tree.refresh_etag(remote_path).await.ok().flatten().unwrap_or_default();
-                    // Before the draft (and its size/mtime overlay) goes
-                    // away: the tree must already report what was uploaded,
-                    // or getattr flips back to the listing's view — see
-                    // `VfsTree::record_upload`.
-                    self.tree
-                        .record_upload(remote_path, size, mtime.unwrap_or(0), &new_etag)
-                        .await;
-                    if let Err(err) = self.cache.lock().await.purge(remote_path) {
-                        tracing::warn!(
-                            remote_path,
-                            err = %format!("{err:#}"),
-                            "writeback: failed to purge stale blocks after upload"
-                        );
-                    }
-                    let Some(rearm) =
-                        self.settle_uploaded_draft(remote_path, snapshot_seq, Some(&new_etag)).await
-                    else {
-                        self.finish_discarded(remote_path, remote_path).await;
-                        return;
-                    };
-                    tracing::info!(
-                        drive = %self.drive_label(),
-                        remote_path,
-                        bytes = size,
-                        duration_ms = started.elapsed().as_millis() as u64,
-                        "writeback: upload done"
-                    );
-                    self.parked_retry_streak.store(0, Ordering::SeqCst);
-                    let _ = self.events.send(crate::vfs::VfsEvent::UploadSucceeded {
-                        remote_path: remote_path.to_string(),
-                        new_etag,
-                    });
-                    if rearm {
-                        self.arm(remote_path.to_string());
-                    }
-                }
+                None => self.finish_in_place(remote_path, sent, new_etag, started).await,
             },
-            Some(err) => {
-                if let Err(e) =
-                    self.drafts.lock().await.set_state(remote_path, DraftState::Pending)
-                {
-                    tracing::warn!(remote_path, err = %format!("{e:#}"), "writeback: failed to park draft back to Pending");
-                }
-                // Once per file per few minutes: a parked draft is retried every
-                // 30 s to 10 min, each cycle ending here.
-                if self.log_limiter.allow(remote_path, Duration::from_secs(300)) {
-                    tracing::warn!(
-                        drive = %self.drive_label(),
-                        remote_path,
-                        attempts = UPLOAD_RETRIES,
-                        will_retry = !terminal,
-                        err = %format!("{err:#}"),
-                        "writeback: upload failed"
-                    );
-                }
-                // `terminal` (phase 4 task 3, R3): `true` only for the ONE
-                // fallback case `upload_plain_with_adoption` itself
-                // documents — adoption was unsound because the uri
-                // colliding with a 40004 is a directory. The draft is
-                // STILL parked `Pending` either way (see `VfsEvent`'s own
-                // doc: `will_retry` describes the DRAFT's outlook, never
-                // whether this terminal event itself has a successor) —
-                // only the informational flag differs, so a caller
-                // surfacing this to a human knows not to expect an
-                // automatic retry to ever succeed here without
-                // intervention (e.g. the directory being renamed away).
-                let _ = self.events.send(crate::vfs::VfsEvent::UploadFailed {
-                    remote_path: remote_path.to_string(),
-                    error: format!("{err:#}"),
-                    will_retry: !terminal,
-                });
-                if !terminal {
-                    self.schedule_parked_retry();
-                }
+            Err(err) => self.park_failed(remote_path, err, terminal).await,
+        }
+    }
+    /// Ends a cycle whose bytes are on the server, in place, under
+    /// `new_etag` (D6): purge the file's now-stale block-cache entry so
+    /// every future read refetches rather than serving pre-upload content
+    /// (the etag-mismatch check alone can't retire blocks while a listing
+    /// still reports the old etag), and settle the draft: removed if
+    /// untouched since the upload's snapshot, kept and re-armed if written
+    /// again mid-flight.
+    async fn finish_in_place(&self, remote_path: &str, sent: Snapshot, new_etag: String, started: std::time::Instant) {
+        // Before the draft (and its size/mtime overlay) goes away: the tree
+        // must already report what was uploaded, or getattr flips back to
+        // the listing's view — see `VfsTree::record_upload`.
+        self.tree.record_upload(remote_path, sent.size, sent.mtime_secs, &new_etag).await;
+        if let Err(err) = self.cache.lock().await.purge(remote_path) {
+            tracing::warn!(
+                remote_path,
+                err = %format!("{err:#}"),
+                "writeback: failed to purge stale blocks after upload"
+            );
+        }
+        let Some(rearm) = self.settle_uploaded_draft(remote_path, sent.seq, Some(&new_etag)).await else {
+            self.finish_discarded(remote_path, remote_path).await;
+            return;
+        };
+        tracing::info!(
+            drive = %self.drive_label(),
+            remote_path,
+            bytes = sent.size,
+            duration_ms = started.elapsed().as_millis() as u64,
+            "writeback: upload done"
+        );
+        self.parked_retry_streak.store(0, Ordering::SeqCst);
+        let _ = self.events.send(crate::vfs::VfsEvent::UploadSucceeded {
+            remote_path: remote_path.to_string(),
+            new_etag,
+        });
+        if rearm {
+            self.arm(remote_path.to_string());
+        }
+    }
+
+    /// What the server holds at `uri` right now (`None`: nothing), asked
+    /// directly: `VfsTree`'s own lookups answer nothing for a folder not
+    /// browsed since the launch.
+    async fn server_file(&self, uri: &str) -> Result<Option<FileResponse>> {
+        use cloudreve_api::api::ExplorerApi;
+        let request =
+            GetFileInfoService { uri: Some(uri.to_string()), id: None, extended: None, folder_summary: None };
+        match self.client.get_file_info(&request).await {
+            Ok(file) => Ok(Some(file)),
+            // See `VfsTree::refresh_attrs` for these two codes.
+            Err(cloudreve_api::ApiError::ApiError { code: 40016 | 404, .. }) => Ok(None),
+            Err(err) => Err(err).context("failed to fetch remote file info"),
+        }
+    }
+
+    /// Checks that the file an upload of `size` bytes just produced at
+    /// `uri` is on the server, whole, and returns its etag. Asked up to
+    /// [`UPLOAD_RETRIES`] times. A server that cannot tell counts as a
+    /// failure: the draft stays, parked on the ordinary retry schedule, and
+    /// the next cycle recognizes the upload if it did land
+    /// (`already_landed`) instead of sending it again.
+    async fn confirm_upload(&self, remote_path: &str, uri: &str, size: u64, backoff: [Duration; 2]) -> Result<String> {
+        let mut last = None;
+        for attempt in 0..UPLOAD_RETRIES {
+            let why = match self.server_file(uri).await {
+                Ok(Some(file)) if file.size == size as i64 => return Ok(etag_of(&file)),
+                Ok(Some(file)) => anyhow::anyhow!(
+                    "the upload finished but the server reports {} bytes instead of {size}",
+                    file.size
+                ),
+                Ok(None) => anyhow::anyhow!("the upload finished but the server does not have the file"),
+                Err(err) => err.context("the upload finished but could not be confirmed"),
+            };
+            last = Some(why);
+            if self.is_discarded(remote_path) {
+                break;
             }
+            if attempt + 1 < UPLOAD_RETRIES {
+                tokio::time::sleep(backoff[attempt as usize]).await;
+            }
+        }
+        Err(last.expect("the loop always records an error before falling through"))
+    }
+
+    /// Whether `current`, the server's file at `remote_path`, is this
+    /// draft's own content: an earlier upload of it landed and was never
+    /// confirmed. Proven by comparing the bytes, never assumed. Anything
+    /// that prevents the comparison answers no: the draft then goes up as a
+    /// conflict copy, a duplicate at worst.
+    async fn already_landed(&self, remote_path: &str, current: &FileResponse) -> Option<Snapshot> {
+        let sent = self.drafts.lock().await.snapshot(remote_path)?;
+        if current.file_type != file_type::FILE || current.size != sent.size as i64 {
+            return None;
+        }
+        match self.same_content(remote_path, &etag_of(current), &sent).await {
+            Ok(true) => Some(sent),
+            Ok(false) => None,
+            Err(err) => {
+                tracing::warn!(remote_path, err = %format!("{err:#}"), "writeback: failed to compare the server's copy with the draft");
+                None
+            }
+        }
+    }
+
+    async fn same_content(&self, remote_path: &str, etag: &str, sent: &Snapshot) -> Result<bool> {
+        use tokio::io::AsyncReadExt;
+        const STALLED: Duration = Duration::from_secs(60);
+        let key = crate::cache::FileKey { remote_path: remote_path.to_string(), etag: etag.to_string() };
+        let url = crate::vfs::fetch_download_url(&self.client, &key).await?;
+        let mut response = tokio::time::timeout(STALLED, self.http.get(url).send())
+            .await?
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(reqwest::Error::without_url)?;
+        let mut local = tokio::fs::File::open(&sent.data_path).await?;
+        let (mut mine, mut compared) = (Vec::new(), 0u64);
+        while let Some(theirs) =
+            tokio::time::timeout(STALLED, response.chunk()).await?.map_err(reqwest::Error::without_url)?
+        {
+            compared += theirs.len() as u64;
+            if compared > sent.size {
+                return Ok(false);
+            }
+            mine.resize(theirs.len(), 0);
+            local.read_exact(&mut mine).await?;
+            if mine != theirs {
+                return Ok(false);
+            }
+        }
+        Ok(compared == sent.size)
+    }
+
+    fn uploader_config(&self) -> UploaderConfig {
+        UploaderConfig { retry_base_delay: self.retry_backoff.lock().unwrap()[0], ..Default::default() }
+    }
+
+    /// Ends a cycle that did not get the draft to the server: the draft goes
+    /// back to `Pending`, `UploadFailed` is sent and, unless `terminal`, a
+    /// retry is scheduled.
+    async fn park_failed(&self, remote_path: &str, err: anyhow::Error, terminal: bool) {
+        if let Err(e) = self.drafts.lock().await.set_state(remote_path, DraftState::Pending) {
+            tracing::warn!(remote_path, err = %format!("{e:#}"), "writeback: failed to park draft back to Pending");
+        }
+        // Once per file per few minutes: a parked draft is retried every
+        // 30 s to 10 min, each cycle ending here.
+        if self.log_limiter.allow(remote_path, Duration::from_secs(300)) {
+            tracing::warn!(
+                drive = %self.drive_label(),
+                remote_path,
+                attempts = UPLOAD_RETRIES,
+                will_retry = !terminal,
+                err = %format!("{err:#}"),
+                "writeback: upload failed"
+            );
+        }
+        // `terminal` (phase 4 task 3, R3): `true` only for the ONE
+        // fallback case `upload_plain_with_adoption` itself
+        // documents — adoption was unsound because the uri
+        // colliding with a 40004 is a directory. The draft is
+        // STILL parked `Pending` either way (see `VfsEvent`'s own
+        // doc: `will_retry` describes the DRAFT's outlook, never
+        // whether this terminal event itself has a successor) —
+        // only the informational flag differs, so a caller
+        // surfacing this to a human knows not to expect an
+        // automatic retry to ever succeed here without
+        // intervention (e.g. the directory being renamed away).
+        let _ = self.events.send(crate::vfs::VfsEvent::UploadFailed {
+            remote_path: remote_path.to_string(),
+            error: format!("{err:#}"),
+            will_retry: !terminal,
+        });
+        if !terminal {
+            self.schedule_parked_retry();
         }
     }
 
@@ -1634,6 +1791,10 @@ impl WriteBackQueue {
             }
         })
     }
+}
+
+fn etag_of(file: &FileResponse) -> String {
+    file.primary_entity.clone().unwrap_or_default()
 }
 
 /// Splits a leaf filename into `(stem, ".ext")` — `ext` includes the leading
@@ -1906,6 +2067,7 @@ fn write_meta(root: &Path, hash: &str, entry: &Entry, syncer: Option<&Syncer>) -
         size: entry.size,
         state: entry.state.clone(),
         last_write_unix: entry.last_write_unix,
+        attempted: entry.attempted,
     };
     let json = serde_json::to_vec(&meta)?;
     let dir = root.join(hash);

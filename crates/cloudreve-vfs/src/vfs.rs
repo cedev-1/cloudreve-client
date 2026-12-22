@@ -839,6 +839,7 @@ impl Vfs {
             tree.clone(),
             drafts.clone(),
             cache.clone(),
+            http.clone(),
             events_tx.clone(),
         );
         // Re-enqueue them for an immediate upload attempt now, before this
@@ -2880,7 +2881,7 @@ fn redact_url(url: &str) -> &str {
 /// take the first url, then rewrite its origin to this client's configured
 /// base — the server may answer with its own internal `SiteURL` rather
 /// than the host the client actually talked to.
-async fn fetch_download_url(client: &cloudreve_api::Client, key: &FileKey) -> Result<String> {
+pub(crate) async fn fetch_download_url(client: &cloudreve_api::Client, key: &FileKey) -> Result<String> {
     let mut request = FileURLService { uris: vec![key.remote_path.clone()], ..Default::default() };
     if !key.etag.is_empty() {
         request.entity = Some(key.etag.clone());

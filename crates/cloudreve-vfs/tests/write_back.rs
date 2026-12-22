@@ -456,10 +456,11 @@ async fn a_closed_draft_uploads_and_the_server_receives_the_exact_bytes() {
         env.download_requests("doc.txt").is_empty(),
         "no ranged download should have happened before this point"
     );
-    // The mock keeps serving the pre-upload bytes, which is what makes a
+    // The mock serves the pre-upload bytes again, which is what makes a
     // server-sourced read distinguishable from the removed draft. The file's
     // size is the uploaded one (19 bytes, see `VfsTree::record_upload`), so
     // the read is the server's bytes clipped to it.
+    env.serve_file_content("doc.txt", &original).await;
     let h2 = vfs.open(node).await.unwrap();
     let back = vfs.read(h2, 0, original.len() as u32).await.unwrap();
     assert_eq!(
@@ -1235,12 +1236,7 @@ async fn a_handle_kept_open_across_its_upload_fails_loudly() {
 
 /// Finding 2's purge, observed through the facade: after an upload lands,
 /// a FRESH open must genuinely refetch the file — never serve the
-/// pre-upload blocks the materialization warmed the cache with. The mock's
-/// listing etag deliberately does NOT change across the upload, mirroring
-/// the real-world window where the listing hasn't caught up with the new
-/// entity yet (D6's etag refresh is explicitly best-effort): the fresh
-/// open then keys the OLD etag, so `read_block`'s etag-mismatch
-/// self-invalidation cannot help — only the success-path purge does.
+/// pre-upload blocks the materialization warmed the cache with.
 #[tokio::test]
 async fn a_fresh_open_after_upload_serves_the_uploaded_content_not_stale_blocks() {
     let env = VfsTestEnv::new().await;
@@ -1265,8 +1261,6 @@ async fn a_fresh_open_after_upload_serves_the_uploaded_content_not_stale_blocks(
     let mut edited = original.clone();
     edited[100..110].copy_from_slice(b"PATCHED!!!");
     assert_eq!(env.uploaded_content("refetch.bin"), Some(edited.clone()));
-    // The "server" now stores what was uploaded — same etag in the listing.
-    env.serve_file_content("refetch.bin", &edited).await;
 
     let h2 = vfs.open(node).await.unwrap();
     let back = vfs.read(h2, 0, edited.len() as u32).await.unwrap();
@@ -1274,7 +1268,7 @@ async fn a_fresh_open_after_upload_serves_the_uploaded_content_not_stale_blocks(
         back.as_ref(),
         &edited[..],
         "a fresh open after the upload must refetch the uploaded content, not \
-         serve the pre-upload blocks still cached under the unchanged etag"
+         serve the pre-upload blocks"
     );
 }
 

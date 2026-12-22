@@ -172,21 +172,26 @@ async fn mount_sse(server: &MockServer, body: impl Into<String>) {
 }
 
 /// Minimal upload mocks (session create + one chunk, unconditional
-/// success) — a trimmed port of `cloudreve-vfs/tests/common`'s
+/// success; the uploaded file joins `files`, as the write-back checks) — a trimmed port of `cloudreve-vfs/tests/common`'s
 /// `expect_uploads` (a different crate's test-only harness).
-async fn mount_upload_mocks(server: &MockServer) -> Arc<AtomicU32> {
+async fn mount_upload_mocks(server: &MockServer, files: &Files) -> Arc<AtomicU32> {
+    let files = files.clone();
     let session_count = Arc::new(AtomicU32::new(0));
     let session_count_captured = session_count.clone();
     Mock::given(method("PUT"))
         .and(path("/api/v4/file/upload"))
         .respond_with(move |req: &Request| {
             session_count_captured.fetch_add(1, Ordering::SeqCst);
-            let uri = req
-                .body_json::<Value>()
-                .ok()
-                .and_then(|b| b.get("uri").and_then(Value::as_str).map(str::to_string))
-                .unwrap_or_default();
+            let body = req.body_json::<Value>().unwrap_or_default();
+            let uri = body.get("uri").and_then(Value::as_str).unwrap_or_default().to_string();
+            let size = body.get("size").and_then(Value::as_i64).unwrap_or_default();
             let session_id = format!("mock-session-{}", uuid::Uuid::new_v4());
+            if let Some((dir, name)) = uri.rsplit_once('/') {
+                let mut files = files.lock().unwrap();
+                let listed = files.entry(dir.to_string()).or_default();
+                listed.retain(|f| f.get("name").and_then(Value::as_str) != Some(name));
+                listed.push(remote_file_at(name, dir, size, &session_id));
+            }
             ResponseTemplate::new(200).set_body_json(json!({
                 "code": 0,
                 "msg": "",
@@ -325,7 +330,7 @@ async fn subscribed_invalidates_root_and_retries_pending_uploads_once() {
     let env = TestEnv::with_mode(DriveMode::OnDemand).await;
     let (files, hits) = mount_listing_mock(&env.server).await;
     set_files(&files, REMOTE_BASE, vec![]);
-    let session_count = mount_upload_mocks(&env.server).await;
+    let session_count = mount_upload_mocks(&env.server, &files).await;
 
     let vfs = env.mount.vfs.lock().await.clone().expect("on-demand vfs");
     // Long enough that the normal debounce path never fires on its own
@@ -390,7 +395,7 @@ async fn a_conflict_saved_event_produces_a_conflict_toast() {
     let (files, _hits) = mount_listing_mock(&env.server).await;
     set_files(&files, REMOTE_BASE, vec![remote_file_at("shared.txt", REMOTE_BASE, 5, "e1")]);
     mount_download_mocks(&env.server, "shared.txt", b"abcde").await;
-    mount_upload_mocks(&env.server).await;
+    mount_upload_mocks(&env.server, &files).await;
 
     let vfs = env.mount.vfs.lock().await.clone().expect("on-demand vfs");
     vfs.set_debounce_for_tests(Duration::from_millis(20));
@@ -448,7 +453,7 @@ async fn a_succeeded_upload_returns_the_pending_count_to_zero() {
     let env = TestEnv::with_mode(DriveMode::OnDemand).await;
     let (files, _hits) = mount_listing_mock(&env.server).await;
     set_files(&files, REMOTE_BASE, vec![]);
-    let session_count = mount_upload_mocks(&env.server).await;
+    let session_count = mount_upload_mocks(&env.server, &files).await;
 
     let vfs = env.mount.vfs.lock().await.clone().expect("on-demand vfs");
     // Short enough that the draft settles on its own during this test,
