@@ -763,7 +763,7 @@ async fn a_name_accented_differently_with_another_content_is_a_conflict() {
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_the_server_has_under_the_decomposed_name_keeps_it() {
-    let app = App::new().await;
+    let mut app = App::new().await;
     let folder = "e\u{301}te\u{301}";
     app.cloud.put(&format!("{folder}/{NFD}"), b"one");
     app.cloud.put("other.txt", b"other");
@@ -775,6 +775,15 @@ async fn a_file_the_server_has_under_the_decomposed_name_keeps_it() {
     assert_eq!(app.cloud.names(), vec![format!("{folder}/{NFD}"), "other.txt".to_string()]);
     assert_eq!(app.cloud.content(&format!("{folder}/{NFD}")).unwrap(), b"edited here");
 
+    // Found by the full sync alone: the app was closed.
+    app.manager.shutdown().await;
+    app.write(&format!("{folder}/new.txt"), b"new");
+    app.relaunch().await;
+    app.sync(&id).await;
+    assert!(app.cloud.content(&format!("{folder}/new.txt")).is_some(), "{:?}", app.cloud.names());
+    assert_eq!(app.cloud.names().len(), 3);
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
     std::fs::remove_dir_all(app.dir().join(folder)).unwrap();
     watcher_settles().await;
     app.sync(&id).await;

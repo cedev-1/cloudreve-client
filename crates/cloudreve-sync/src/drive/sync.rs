@@ -311,7 +311,13 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
         let local_path = match (spelling.get(rel), &tracked_path) {
             (Some(remote_rel), _) => local_root.join(remote_rel),
             (None, Some(tracked)) => tracked.clone(),
-            (None, None) => local_root.join(rel),
+            // New here: in the folder the server has, however it writes it.
+            (None, None) => rel
+                .ancestors()
+                .skip(1)
+                .find_map(|dir| Some((folder_spelling.get(dir)?, rel.strip_prefix(dir).ok()?)))
+                .map(|(dir, rest)| local_root.join(dir).join(rest))
+                .unwrap_or_else(|| local_root.join(rel)),
         };
         let in_remote = remote_map.contains_key(rel);
         let in_local = local_set.contains(rel);
