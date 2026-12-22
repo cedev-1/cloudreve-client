@@ -204,3 +204,44 @@ async fn stalled_sse_connection_triggers_reconnect() {
         sse_connections.load(Ordering::SeqCst)
     );
 }
+
+/// A server (or a proxy that does not support streams) closing every
+/// connection right away: asked again after a growing delay, not in a loop.
+#[tokio::test]
+async fn a_stream_that_always_ends_at_once_is_not_reopened_in_a_loop() {
+    let env = TestEnv::new().await;
+    env.set_remote_files(vec![]).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/file/events"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_raw("event: reconnect-required\ndata: <nil>\n\n", "text/event-stream"),
+        )
+        .up_to_n_times(1)
+        .mount(&env.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/file/events"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_raw("event: resumed\ndata: <nil>\n\n", "text/event-stream"),
+        )
+        .mount(&env.server)
+        .await;
+
+    tokio::spawn(run_remote_event_loop(env.mount.clone()));
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    let connections = env
+        .server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.url.path() == "/api/v4/file/events")
+        .count();
+    // At 0 s, 1 s and 3 s.
+    assert!((2..=4).contains(&connections), "{connections} connections in 4 seconds");
+}

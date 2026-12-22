@@ -16,6 +16,9 @@ const INITIAL_BACKOFF_SECS: u64 = 1;
 // Cap low enough that the client recovers quickly once the server is back:
 // while the SSE stream is down, only the periodic full sync keeps us in sync.
 const MAX_BACKOFF_SECS: u64 = 60;
+/// A stream open this long was working: the next reconnection starts over
+/// from the shortest delay.
+const HEALTHY_AFTER_SECS: u64 = 30;
 
 /// Exponential backoff that never gives up: a subscription failure only means
 /// the server is unreachable *right now*, going deaf for a long period (the
@@ -161,17 +164,22 @@ impl Mount {
         };
 
         loop {
+            let started = std::time::Instant::now();
             let result = s.listen_remote_events().await;
+            let lasted = started.elapsed() >= Duration::from_secs(HEALTHY_AFTER_SECS);
+            if lasted {
+                backoff.reset();
+            }
             match result {
-                ListenResult::ReconnectRequired => {
+                ListenResult::ReconnectRequired if lasted => {
                     tracing::info!(target: "drive::remote_events", "Reconnect required, re-subscribing immediately");
-                    backoff.reset();
-                    continue;
                 }
-                ListenResult::StreamEnded => {
-                    tracing::warn!(target: "drive::remote_events", "Event stream ended unexpectedly, reconnecting");
-                    backoff.reset();
-                    continue;
+                // Never at once: a proxy or a server closing every stream as
+                // soon as it opens would be asked again in a tight loop.
+                ListenResult::ReconnectRequired | ListenResult::StreamEnded => {
+                    let delay = backoff.next_delay();
+                    tracing::warn!(target: "drive::remote_events", id = %s.id, delay_secs = delay.as_secs(), "Event stream ended, reconnecting");
+                    tokio::time::sleep(delay).await;
                 }
                 ListenResult::Error(e) => {
                     let delay = backoff.next_delay();
@@ -260,14 +268,13 @@ impl Mount {
                         // (`FullSync`, already a no-op for on-demand — Task 4's
                         // guard in `mounts.rs`'s command processor). `OnDemand`
                         // has no local mirror to re-list at all: instead,
-                        // forget the root's cached listing so the very next
-                        // readdir/lookup anywhere under it refetches rather
-                        // than possibly serving a listing that predates
+                        // every folder listed so far, not only the root, is
+                        // forgotten and its open windows refreshed, rather
+                        // than possibly showing a listing that predates
                         // whatever was missed.
                         if self.config.read().await.mode == DriveMode::OnDemand {
                             if let Some(vfs) = self.vfs.lock().await.clone() {
-                                let remote_base = self.config.read().await.remote_path.clone();
-                                vfs.remote_changed(&remote_base).await;
+                                vfs.anything_may_have_changed().await;
                             }
                         } else {
                             tracing::info!(target: "drive::remote_events", "New subscription, triggering full sync");

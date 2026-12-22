@@ -608,3 +608,42 @@ async fn sse_events_refresh_each_affected_open_folder_once() {
     seen.sort();
     assert_eq!(seen, vec!["a".to_string(), "b".to_string()]);
 }
+
+/// The stream was down long enough for the server to forget this client: a
+/// change may have been missed anywhere, so every folder seen so far is
+/// refetched and refreshed on screen, not only the root.
+#[tokio::test]
+async fn a_new_subscription_refreshes_every_open_folder() {
+    let env = TestEnv::with_mode(DriveMode::OnDemand).await;
+    let (files, hits) = mount_listing_mock(&env.server).await;
+    set_files(&files, REMOTE_BASE, vec![remote_dir_at("a", REMOTE_BASE), remote_dir_at("closed", REMOTE_BASE)]);
+    let a = format!("{REMOTE_BASE}/a");
+    set_files(&files, &a, vec![remote_dir_at("deep", &a)]);
+
+    let vfs = env.mount.vfs.lock().await.clone().expect("on-demand vfs");
+    let root = vfs.tree().root();
+    let (a_id, _) = vfs.tree().lookup(root, "a").await.unwrap().expect("dir");
+    let (deep_id, _) = vfs.tree().lookup(a_id, "deep").await.unwrap().expect("dir");
+    assert!(vfs.tree().readdir(deep_id).await.unwrap().is_empty());
+    let nudged = vfs.record_nudges_for_tests();
+
+    // Added while the stream was down.
+    let deep = format!("{a}/deep");
+    set_files(&files, &deep, vec![remote_dir_at("missed", &deep)]);
+    let before = hits_for(&hits, &deep);
+    mount_sse(&env.server, "event: subscribed\ndata: <nil>\n\n").await;
+    tokio::spawn(run_remote_event_loop(env.mount.clone()));
+
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if nudged.lock().unwrap().len() >= 3 {
+            break;
+        }
+    }
+    let mut seen = nudged.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen, vec!["".to_string(), "a".to_string(), "a/deep".to_string()], "\"closed\" was never opened");
+    let names: Vec<String> = vfs.tree().readdir(deep_id).await.unwrap().into_iter().map(|(_, attr)| attr.name).collect();
+    assert_eq!(names, vec!["missed"]);
+    assert!(hits_for(&hits, &deep) > before);
+}

@@ -108,8 +108,8 @@ async fn starting_the_sse_worker_twice_leaves_only_one_running() {
     env.set_remote_files(vec![]).await;
 
     // An SSE stream that ends as soon as it is read: the event loop treats it
-    // as a dropped connection and reconnects immediately, so a live worker
-    // keeps hitting the endpoint. The delay just keeps the loop from spinning
+    // as a dropped connection and reconnects (after 1 s, then 2 s), so a live
+    // worker keeps hitting the endpoint. The delay just keeps the loop from spinning
     // hard enough to drown the mock server.
     Mock::given(method("GET"))
         .and(path("/api/v4/file/events"))
@@ -151,7 +151,7 @@ async fn starting_the_sse_worker_twice_leaves_only_one_running() {
         after_pause > 0,
         "the SSE worker never reached the endpoint: the test proves nothing"
     );
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(2000)).await;
     let later = sse_requests().await;
 
     assert_eq!(

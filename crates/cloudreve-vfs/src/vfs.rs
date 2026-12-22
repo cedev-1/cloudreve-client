@@ -895,7 +895,7 @@ impl Vfs {
     }
 
     /// The one entry point for "this remote path changed on the server"
-    /// (an SSE event, a fresh subscription): forgets the tree's cached
+    /// (an SSE event): forgets the tree's cached
     /// view of it so the next access refetches, and asks for the folder
     /// listing it to be refreshed in any file-manager window showing it
     /// (`crate::nudge`) — if that folder was ever listed, i.e. could be
@@ -907,6 +907,17 @@ impl Vfs {
         }
         if let Some(rel) = self.tree.listed_folder_of(remote_path).await {
             if let Some(nudger) = self.nudger.lock().unwrap().as_ref() {
+                nudger.request(rel);
+            }
+        }
+    }
+
+    /// Server events were missed (a fresh subscription after a cut):
+    /// [`Vfs::remote_changed`] for every folder listed so far.
+    pub async fn anything_may_have_changed(&self) {
+        let listed = self.tree.invalidate_all().await;
+        if let Some(nudger) = self.nudger.lock().unwrap().as_ref() {
+            for rel in listed {
                 nudger.request(rel);
             }
         }
