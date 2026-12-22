@@ -5,17 +5,22 @@
 //! therefore instant: the cost is paid per directory visited, never up
 //! front for the whole tree. A directory listing is cached for
 //! [`LISTING_TTL`], and can be forgotten early via [`VfsTree::invalidate_path`]
-//! once phase 4 wires up SSE.
+//! (after a change made here) or [`VfsTree::invalidate_remote_path`] (after
+//! one the server announced).
+//!
+//! Each folder has at most one listing request under way ([`Flight`]): every
+//! caller needing it waits for the same one, and it goes on in the
+//! background when they stop waiting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use cloudreve_api::api::explorer::{ExplorerApi, ExplorerApiExt};
 use cloudreve_api::models::common::ListAllRes;
-use cloudreve_api::models::explorer::{file_type, GetFileInfoService, ListResponse};
-use tokio::sync::RwLock;
+use cloudreve_api::models::explorer::{file_type, FileResponse, GetFileInfoService, ListResponse};
+use tokio::sync::{watch, RwLock};
 
 /// How long a directory listing is trusted before `readdir` will hit the
 /// network again on its own. Short enough that a stale view of a
@@ -23,6 +28,14 @@ use tokio::sync::RwLock;
 /// long enough that a Finder-style burst of readdir calls on the same
 /// directory costs exactly one HTTP request.
 pub const LISTING_TTL: Duration = Duration::from_secs(5);
+
+/// How long a request waits for the new listing of a folder whose content is
+/// already known, before being answered from what is known. The listing goes
+/// on in the background and serves the requests after it. Long enough for an
+/// ordinary server to answer first; under the 3 s after which the macOS NFS
+/// client resends (`MOUNT_OPTS`), so that a server gone silent does not
+/// freeze folders already browsed.
+pub const LISTING_GRACE: Duration = Duration::from_secs(2);
 
 /// Opaque handle to a node in the tree. Allocated once per (parent, name)
 /// pair and stable for the lifetime of the `VfsTree`, so frontends (NFS on
@@ -82,7 +95,65 @@ struct Inner {
     /// `getattr` re-lists that directory before answering, so it never
     /// serves the stale copy either. Cleared by that re-list.
     stale_files: HashMap<NodeId, NodeId>,
+    /// Directories changed from here (mkdir, delete, rename...) since their
+    /// last listing: what is known of them is known to be wrong, so requests
+    /// wait for the new listing however long it takes, instead of
+    /// [`LISTING_GRACE`]. Cleared by that listing.
+    must_relist: HashSet<NodeId>,
+    /// The listing under way for each directory being listed.
+    flights: HashMap<NodeId, Flight>,
+    next_flight: u64,
     next_id: u64,
+}
+
+/// One listing request under way, and what changed in the directory since it
+/// left: its answer may be older than those changes.
+struct Flight {
+    id: u64,
+    started: tokio::time::Instant,
+    /// Names (NFC) whose entry the tree updated itself meanwhile (renamed,
+    /// uploaded, created here): the answer is ignored for them.
+    settled: HashSet<String>,
+    /// Names (NFC) reported changed meanwhile, without the new state being
+    /// known: they stay stale.
+    invalidated: HashSet<String>,
+    /// Something was invalidated meanwhile: the answer is used, but another
+    /// listing is needed after it.
+    dirty: bool,
+    /// `None` until the answer has been applied.
+    done: watch::Receiver<Option<Landing>>,
+}
+
+/// How a [`Flight`] ended.
+#[derive(Debug, Clone)]
+enum Landing {
+    /// The directory's children are up to date as of the request — or the
+    /// last known ones were kept because the server could not be reached.
+    Listed,
+    /// The directory was renamed meanwhile: the answer is about its old path.
+    Moved,
+    Failed(String),
+}
+
+impl Inner {
+    /// Whether `dir`'s children can be served without asking the server.
+    fn is_fresh(&self, dir: NodeId) -> bool {
+        self.children.contains_key(&dir)
+            && self.listed_at.get(&dir).is_some_and(|listed_at| listed_at.elapsed() < LISTING_TTL)
+    }
+
+    /// The directory the tree knows at `path`.
+    fn dir_at(&self, path: &str) -> Option<NodeId> {
+        self.attrs.iter().find(|(_, attr)| attr.is_dir && attr.remote_path == path).map(|(id, _)| *id)
+    }
+
+    /// The tree now knows `name` in `dir` better than a listing already
+    /// under way does.
+    fn settle(&mut self, dir: NodeId, name: &str) {
+        if let Some(flight) = self.flights.get_mut(&dir) {
+            flight.settled.insert(to_nfc(name));
+        }
+    }
 }
 
 /// `Inner::known_children`: the (parent, name) -> id map, plus a per-parent
@@ -156,7 +227,8 @@ impl KnownChildren {
 
 pub struct VfsTree {
     client: Arc<cloudreve_api::Client>,
-    inner: RwLock<Inner>,
+    /// `Arc`: shared with the listings running in the background.
+    inner: Arc<RwLock<Inner>>,
 }
 
 impl VfsTree {
@@ -176,14 +248,17 @@ impl VfsTree {
         );
         Self {
             client,
-            inner: RwLock::new(Inner {
+            inner: Arc::new(RwLock::new(Inner {
                 attrs,
                 children: HashMap::new(),
                 listed_at: HashMap::new(),
                 known_children: KnownChildren::default(),
                 stale_files: HashMap::new(),
+                must_relist: HashSet::new(),
+                flights: HashMap::new(),
+                next_flight: 1,
                 next_id: 2, // NodeId(1) is the root.
-            }),
+            })),
         }
     }
 
@@ -269,11 +344,7 @@ impl VfsTree {
         let stale = {
             let inner = self.inner.read().await;
             let is_dir = inner.attrs.get(&node).is_some_and(|attr| attr.is_dir);
-            let fresh = inner
-                .listed_at
-                .get(&node)
-                .is_some_and(|listed_at| listed_at.elapsed() < LISTING_TTL);
-            is_dir && inner.children.contains_key(&node) && !fresh
+            is_dir && inner.children.contains_key(&node) && !inner.is_fresh(node)
         };
         if stale {
             if let Err(err) = self.ensure_listed(node).await {
@@ -286,48 +357,111 @@ impl VfsTree {
     /// and again whenever the cached copy has outlived [`LISTING_TTL`]. A
     /// directory that is already cached and still fresh returns immediately:
     /// this is the whole point of the tree being lazy — a burst of reads on
-    /// the same directory costs at most one network round-trip.
+    /// the same directory costs at most one network round-trip, even when
+    /// they all arrive before its answer (see [`Flight`]).
+    ///
+    /// Returns once a listing requested after this call began — or before
+    /// it, if nothing changed in between — has been applied. For a directory
+    /// already known and not changed from here, [`LISTING_GRACE`] at most:
+    /// then what is known is served.
     async fn ensure_listed(&self, dir: NodeId) -> Result<()> {
-        {
-            let inner = self.inner.read().await;
-            let fresh = inner
-                .listed_at
-                .get(&dir)
-                .is_some_and(|listed_at| listed_at.elapsed() < LISTING_TTL);
-            if inner.children.contains_key(&dir) && fresh {
-                return Ok(());
-            }
+        if self.inner.read().await.is_fresh(dir) {
+            return Ok(());
         }
-
-        let remote_path = {
-            let inner = self.inner.read().await;
-            inner
-                .attrs
-                .get(&dir)
-                .context("readdir/lookup on an unknown node")?
-                .remote_path
-                .clone()
-        };
-
-        let listed: Result<Vec<_>> = async {
-            let mut files = Vec::new();
-            let mut previous: Option<ListAllRes<ListResponse>> = None;
-            loop {
-                let mut page = self
-                    .client
-                    .list_files_all(previous.as_ref(), &remote_path, PAGE_SIZE)
-                    .await
-                    .context("failed to list remote directory")?;
-                files.extend(std::mem::take(&mut page.res.files));
-                let more = page.more;
-                previous = Some(page);
-                if !more {
-                    break;
+        // The oldest listing that answers this call, and when to stop
+        // waiting for it: both set once, or steady changes in the directory
+        // would keep pushing them back.
+        let mut needed: Option<u64> = None;
+        let mut deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let (id, mut done, patient) = {
+                let mut inner = self.inner.write().await;
+                if inner.is_fresh(dir) {
+                    return Ok(());
                 }
+                // A closed channel: its task died without landing.
+                let under_way =
+                    inner.flights.get(&dir).filter(|f| f.done.has_changed().is_ok()).map(|f| (f.id, f.dirty));
+                let next = inner.next_flight;
+                needed.get_or_insert(match under_way {
+                    Some((id, false)) => id,
+                    _ => next,
+                });
+                if under_way.is_none() {
+                    self.start_listing(&mut inner, dir)?;
+                }
+                let patient = !inner.children.contains_key(&dir) || inner.must_relist.contains(&dir);
+                let flight = inner.flights.get(&dir).context("the listing just started is gone")?;
+                deadline.get_or_insert(flight.started + LISTING_GRACE);
+                (flight.id, flight.done.clone(), patient)
+            };
+
+            let landing = async {
+                let landing = done.wait_for(|landing| landing.is_some()).await.ok().and_then(|l| l.clone());
+                landing.unwrap_or_else(|| Landing::Failed("the listing was interrupted".to_string()))
+            };
+            let landing = match deadline {
+                Some(deadline) if !patient => match tokio::time::timeout_at(deadline, landing).await {
+                    Ok(landing) => landing,
+                    Err(_) => return Ok(()),
+                },
+                _ => landing.await,
+            };
+            match landing {
+                Landing::Failed(err) => anyhow::bail!(err),
+                Landing::Moved => needed = None,
+                Landing::Listed if needed.is_some_and(|needed| id >= needed) => return Ok(()),
+                Landing::Listed => {}
             }
-            Ok(files)
         }
-        .await;
+    }
+
+    /// Requests a listing of `dir` in the background and registers it as the
+    /// one under way. It is a task of its own so that a caller giving up
+    /// (grace elapsed, request cancelled) does not cancel it for the others.
+    fn start_listing(&self, inner: &mut Inner, dir: NodeId) -> Result<()> {
+        let remote_path =
+            inner.attrs.get(&dir).context("readdir/lookup on an unknown node")?.remote_path.clone();
+        let id = inner.next_flight;
+        inner.next_flight += 1;
+        let (landed, done) = watch::channel(None);
+        inner.flights.insert(
+            dir,
+            Flight {
+                id,
+                started: tokio::time::Instant::now(),
+                settled: HashSet::new(),
+                invalidated: HashSet::new(),
+                dirty: false,
+                done,
+            },
+        );
+        let client = self.client.clone();
+        let shared = self.inner.clone();
+        tokio::spawn(async move {
+            let listed = list_directory(&client, &remote_path).await;
+            let landing = Self::land_listing(&mut *shared.write().await, dir, &remote_path, listed);
+            landed.send_replace(Some(landing));
+        });
+        Ok(())
+    }
+
+    /// Applies the answer of the listing under way for `dir`, requested as
+    /// `requested_path`, and unregisters it.
+    fn land_listing(
+        inner: &mut Inner,
+        dir: NodeId,
+        requested_path: &str,
+        listed: Result<Vec<FileResponse>>,
+    ) -> Landing {
+        let Some(flight) = inner.flights.remove(&dir) else {
+            return Landing::Failed("the listing was abandoned".to_string());
+        };
+        match inner.attrs.get(&dir) {
+            None => return Landing::Failed(format!("{requested_path} is gone")),
+            Some(attr) if attr.remote_path != requested_path => return Landing::Moved,
+            Some(_) => {}
+        }
         let mut files = match listed {
             Ok(files) => files,
             Err(err) => {
@@ -337,13 +471,13 @@ impl VfsTree {
                 // cache. Treated as fresh for another `LISTING_TTL`, so an
                 // unreachable server is retried at that pace rather than
                 // on every lookup.
-                let mut inner = self.inner.write().await;
                 if inner.children.contains_key(&dir) {
-                    tracing::warn!(remote_path, err = %format!("{err:#}"), "vfs: listing failed, serving the last known content");
+                    tracing::warn!(remote_path = requested_path, err = %format!("{err:#}"), "vfs: listing failed, serving the last known content");
                     inner.listed_at.insert(dir, Instant::now());
-                    return Ok(());
+                    inner.must_relist.remove(&dir);
+                    return Landing::Listed;
                 }
-                return Err(err);
+                return Landing::Failed(format!("{err:#}"));
             }
         };
 
@@ -352,18 +486,14 @@ impl VfsTree {
         // resolvable by name, and never shadows the local-only overlay of
         // the same name (see `crate::junk`).
         files.retain(|f| crate::junk::classify(&f.name).is_none());
-
-        let mut inner = self.inner.write().await;
-        // Another concurrent call for the same directory won the race while
-        // we were awaiting the network and its result is still fresh:
-        // nothing left to do.
-        let fresh = inner
-            .listed_at
-            .get(&dir)
-            .is_some_and(|listed_at| listed_at.elapsed() < LISTING_TTL);
-        if inner.children.contains_key(&dir) && fresh {
-            return Ok(());
-        }
+        let changed_since = |name: &str| {
+            let name = to_nfc(name);
+            flight.settled.contains(&name) || flight.invalidated.contains(&name)
+        };
+        // Entries the tree updated since the request left: the answer may
+        // predate that, so theirs stay as they are (see the end for those
+        // the server listed before).
+        files.retain(|f| !flight.settled.contains(&to_nfc(&f.name)));
 
         // Names present in this fresh listing: anything else previously
         // known under `dir` is a ghost — deleted (or renamed) on the server
@@ -441,8 +571,11 @@ impl VfsTree {
                     || old.is_dir != attr.is_dir
                     || old.etag != attr.etag;
             }
+            // Reported changed since the request left: still stale.
+            if !flight.invalidated.contains(&to_nfc(&attr.name)) {
+                inner.stale_files.remove(&id);
+            }
             inner.attrs.insert(id, attr);
-            inner.stale_files.remove(&id);
             child_ids.push(id);
         }
 
@@ -456,13 +589,14 @@ impl VfsTree {
             .iter()
             .filter(|(_, parent)| **parent == dir)
             .map(|(id, _)| *id)
+            .filter(|id| !inner.attrs.get(id).is_some_and(|attr| changed_since(&attr.name)))
             .collect();
         for id in vanished {
             inner.stale_files.remove(&id);
             if let Some(name) = inner.attrs.get(&id).map(|attr| attr.name.clone()) {
                 inner.known_children.remove(&(dir, name));
             }
-            remove_subtree(&mut inner, id);
+            remove_subtree(inner, id);
         }
 
         // Prune ghosts: any previously known child of `dir` absent from the
@@ -474,10 +608,12 @@ impl VfsTree {
         // would orphan forever, unreachable from the tree yet still
         // resident.
         for (name, ghost_id) in old_children {
-            if !fresh_names.contains(&name) {
+            if flight.settled.contains(&to_nfc(&name)) {
+                child_ids.push(ghost_id);
+            } else if !fresh_names.contains(&name) {
                 changed = true;
                 inner.known_children.remove(&(dir, name));
-                remove_subtree(&mut inner, ghost_id);
+                remove_subtree(inner, ghost_id);
             }
         }
 
@@ -494,13 +630,18 @@ impl VfsTree {
         }
 
         inner.children.insert(dir, child_ids);
-        inner.listed_at.insert(dir, Instant::now());
-        Ok(())
+        if !flight.dirty {
+            inner.listed_at.insert(dir, Instant::now());
+            inner.must_relist.remove(&dir);
+        }
+        Landing::Listed
     }
 
     /// Forget the cached listing containing this remote path (and the
-    /// entry's attributes), so the next readdir/lookup refetches. Called by
-    /// the SSE hookup in phase 4 and after writes in phase 2.
+    /// entry's attributes), so the next readdir/lookup refetches — and waits
+    /// for the answer (see `Inner::must_relist`). Called after a change made
+    /// here; see [`invalidate_remote_path`](Self::invalidate_remote_path)
+    /// for one made elsewhere.
     ///
     /// Phase-4 obligation (carried from phase 2): when `remote_path` itself
     /// names an already-known DIRECTORY — not just one of its children, or
@@ -514,6 +655,17 @@ impl VfsTree {
     /// immediately, never even reaching the point where the (harmlessly
     /// dropped) attrs entry would have mattered.
     pub async fn invalidate_path(&self, remote_path: &str) {
+        self.invalidate(remote_path, true).await;
+    }
+
+    /// [`invalidate_path`](Self::invalidate_path) for a change announced by
+    /// the server: what is known is outdated rather than contradicted, so a
+    /// slow answer is not waited for longer than [`LISTING_GRACE`].
+    pub async fn invalidate_remote_path(&self, remote_path: &str) {
+        self.invalidate(remote_path, false).await;
+    }
+
+    async fn invalidate(&self, remote_path: &str, changed_here: bool) {
         let mut inner = self.inner.write().await;
 
         // The directory named by `remote_path` itself, if any is known:
@@ -530,20 +682,22 @@ impl VfsTree {
         // whole subtree once it actually runs. This also covers invalidating
         // the tree's own root path: the root has no parent for the next
         // block to find, but its own listing must still be forgotten.
-        let self_dir_id = inner
-            .attrs
-            .iter()
-            .find(|(_, attr)| attr.is_dir && attr.remote_path == remote_path)
-            .map(|(id, _)| *id);
+        let self_dir_id = inner.dir_at(remote_path);
         // Only `listed_at` goes, exactly like the parent below: the last-
         // known `children` must survive for `ensure_listed` to diff the
         // fresh listing against — that diff prunes the ghosts AND decides
         // whether this directory's mtime moves (see `bump_dir_mtime`).
         if let Some(dir_id) = self_dir_id {
             inner.listed_at.remove(&dir_id);
+            if changed_here {
+                inner.must_relist.insert(dir_id);
+            }
+            if let Some(flight) = inner.flights.get_mut(&dir_id) {
+                flight.dirty = true;
+            }
         }
 
-        let Some((parent_path, _name)) = remote_path.rsplit_once('/') else {
+        let Some((parent_path, name)) = remote_path.rsplit_once('/') else {
             return;
         };
 
@@ -555,13 +709,16 @@ impl VfsTree {
         // listing against when pruning ghosts (see its `old_children`
         // snapshot). Removing `children` here too would erase that
         // snapshot before the re-list ever runs.
-        let parent_id = inner
-            .attrs
-            .iter()
-            .find(|(_, attr)| attr.is_dir && attr.remote_path == parent_path)
-            .map(|(id, _)| *id);
+        let parent_id = inner.dir_at(parent_path);
         if let Some(dir_id) = parent_id {
             inner.listed_at.remove(&dir_id);
+            if changed_here {
+                inner.must_relist.insert(dir_id);
+            }
+            if let Some(flight) = inner.flights.get_mut(&dir_id) {
+                flight.dirty = true;
+                flight.invalidated.insert(to_nfc(name));
+            }
         }
 
         // The entry's own attributes, if already known: a direct getattr
@@ -668,6 +825,7 @@ impl VfsTree {
                 etag: String::new(),
             },
         );
+        inner.settle(parent, name);
         Ok(id)
     }
 
@@ -703,6 +861,8 @@ impl VfsTree {
                 remove_subtree(&mut inner, dest);
             }
         }
+        inner.settle(old_parent, old_name);
+        inner.settle(new_parent, new_name);
         let was_listed = match inner.children.get_mut(&old_parent) {
             Some(list) => {
                 let before = list.len();
@@ -747,6 +907,7 @@ impl VfsTree {
     pub async fn forget_local_entry(&self, parent: NodeId, name: &str) {
         let mut inner = self.inner.write().await;
         if let Some(id) = inner.known_children.remove(&(parent, name.to_string())) {
+            inner.settle(parent, name);
             inner.attrs.remove(&id);
             inner.stale_files.remove(&id);
         }
@@ -848,11 +1009,8 @@ impl VfsTree {
         };
 
         let mut inner = self.inner.write().await;
-        let node = inner
-            .attrs
-            .iter()
-            .find(|(_, attr)| attr.is_dir && attr.remote_path == parent_path)
-            .and_then(|(parent, _)| inner.known_children.named(*parent, name).first().copied());
+        let parent = inner.dir_at(parent_path);
+        let node = parent.and_then(|parent| inner.known_children.named(parent, name).first().copied());
         if let Some(old) = node.and_then(|id| inner.attrs.get_mut(&id)) {
             if keep_known_size && !attr.is_dir && !old.is_dir && !attr.etag.is_empty() && old.etag == attr.etag {
                 attr.size = old.size;
@@ -865,6 +1023,9 @@ impl VfsTree {
             // The node stays under the name the tree keys it by.
             attr.name = old.name.clone();
             *old = attr.clone();
+        }
+        if let (Some(parent), Some(_)) = (parent, node) {
+            inner.settle(parent, name);
         }
         Ok(Some(attr))
     }
@@ -897,6 +1058,11 @@ impl VfsTree {
                 attr.etag = etag.to_string();
             }
         }
+        if let Some((parent_path, name)) = remote_path.rsplit_once('/') {
+            if let Some(parent) = inner.dir_at(parent_path) {
+                inner.settle(parent, name);
+            }
+        }
     }
 
     /// D5 (write-back conflict check): the etag-only projection of
@@ -918,6 +1084,24 @@ impl VfsTree {
         let mut inner = self.inner.write().await;
         if let Some(listed_at) = inner.listed_at.get_mut(&dir) {
             *listed_at = Instant::now() - LISTING_TTL - Duration::from_secs(1);
+        }
+    }
+}
+
+/// Every entry of `remote_path` on the server, all pages of it.
+async fn list_directory(client: &cloudreve_api::Client, remote_path: &str) -> Result<Vec<FileResponse>> {
+    let mut files = Vec::new();
+    let mut previous: Option<ListAllRes<ListResponse>> = None;
+    loop {
+        let mut page = client
+            .list_files_all(previous.as_ref(), remote_path, PAGE_SIZE)
+            .await
+            .context("failed to list remote directory")?;
+        files.extend(std::mem::take(&mut page.res.files));
+        let more = page.more;
+        previous = Some(page);
+        if !more {
+            return Ok(files);
         }
     }
 }
@@ -967,6 +1151,7 @@ fn remove_subtree(inner: &mut Inner, id: NodeId) {
     }
     inner.listed_at.remove(&id);
     inner.stale_files.remove(&id);
+    inner.must_relist.remove(&id);
     inner.attrs.remove(&id);
 }
 

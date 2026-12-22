@@ -52,6 +52,11 @@ crates/cloudreve-sync/       the app side
 1. `lookup`/`readdir` list a folder from the server the first time and keep
    the listing for `LISTING_TTL`; a server event for that folder forgets it
    early. A failed listing (offline) keeps serving the last known content.
+   One listing per folder is under way at a time, shared by every request
+   (`Flight` in `tree.rs`). A folder already known is served as it is after
+   `LISTING_GRACE` (2 s) if the server is slow or silent, unless it was
+   changed from here since. An answer never undoes a rename, an upload or a
+   creation made after it was requested.
 2. `open` asks the server for nothing; the first read that has to download
    something asks for a signed download URL, kept for the handle. A cached
    file therefore opens whatever the network does.

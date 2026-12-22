@@ -924,7 +924,7 @@ impl Vfs {
     /// (`crate::nudge`) — if that folder was ever listed, i.e. could be
     /// on screen at all.
     pub async fn remote_changed(&self, remote_path: &str) {
-        self.tree.invalidate_path(remote_path).await;
+        self.tree.invalidate_remote_path(remote_path).await;
         if self.nudger.lock().unwrap().is_none() {
             return;
         }
