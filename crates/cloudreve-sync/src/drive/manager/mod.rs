@@ -968,7 +968,7 @@ impl DriveManager {
                 // below that counter, which can briefly run ahead of a
                 // draft's creation.
                 let in_flight = mount.vfs_pending_uploads.load(std::sync::atomic::Ordering::Relaxed);
-                pending_uploads.insert(config.id.clone(), mount.unsynced_file_count().await.max(in_flight));
+                pending_uploads.insert(config.id.clone(), mount.files_to_upload().await.max(in_flight));
                 if let Some(message) = mount.upload_problem() {
                     upload_problems.insert(config.id.clone(), message);
                 }
@@ -2323,6 +2323,33 @@ mod tests {
         assert_eq!(info.unsynced_files, 2);
         let refused = manager.remove_drive_checked(&drives[0].id, false).await.expect_err("changes would be lost");
         assert_eq!(refused, RemoveDriveError::UnsyncedChanges { count: 2 });
+        cleanup(manager, &drives).await;
+    }
+
+    /// A draft damaged by a crash is set aside in the drive's cache, for the
+    /// user to recover: removing the drive deletes it, so it says so. It is
+    /// not waiting to be uploaded, though.
+    #[tokio::test]
+    async fn a_draft_set_aside_counts_when_the_drive_is_removed() {
+        let (manager, _sidebar, drives, _tmp) = launch_with(|tmp| {
+            let drive = on_demand_drive(tmp, "Work", false);
+            let drafts = crate::drive::vfs_mode::cache_dir_for(&drive.id).unwrap().join("drafts");
+            for (name, content) in [("0123456789abcdef", &b"the only copy"[..]), ("fedcba9876543210", &b""[..])] {
+                std::fs::create_dir_all(drafts.join(name)).unwrap();
+                std::fs::write(drafts.join(name).join("data"), content).unwrap();
+                std::fs::write(drafts.join(name).join("draft.json"), b"{\"remote_pa").unwrap();
+            }
+            vec![drive]
+        })
+        .await;
+        let id = &drives[0].id;
+        assert!(manager.get_drive(id).await.unwrap().vfs.lock().await.is_some(), "precondition: the drive works");
+
+        let refused = manager.remove_drive_checked(id, false).await.expect_err("the draft would be lost");
+        assert_eq!(refused, RemoveDriveError::UnsyncedChanges { count: 1 }, "the empty one holds nothing");
+        assert_eq!(manager.get_drives_info().await.unwrap()[0].unsynced_files, 1);
+        let summary = manager.get_status_summary(None).await.unwrap();
+        assert_eq!(summary.pending_uploads.get(id), Some(&0), "it will never be uploaded");
         cleanup(manager, &drives).await;
     }
 }

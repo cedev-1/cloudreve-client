@@ -794,11 +794,23 @@ impl Mount {
         Ok(())
     }
 
+    /// On-demand only: files whose changes exist nowhere but in this drive's
+    /// cache, which `delete` removes; 0 for a mirror drive. Those still to
+    /// upload, and the drafts set aside as unusable, which never will be:
+    /// kept for the user to recover by hand.
+    pub async fn unsynced_file_count(&self) -> u64 {
+        if self.config.read().await.mode != DriveMode::OnDemand {
+            return 0;
+        }
+        let set_aside = vfs_mode::cache_dir_for(&self.id).map(|dir| drafts_set_aside(&dir)).unwrap_or(0);
+        self.files_to_upload().await + set_aside
+    }
+
     /// On-demand only: files with changes not on the server yet (see
     /// `Vfs::unsynced_file_count`); 0 for a mirror drive. Counted on disk
     /// when the facade could not be built: the last session's drafts are
-    /// still there, and `delete` removes them with the cache.
-    pub async fn unsynced_file_count(&self) -> u64 {
+    /// still there.
+    pub async fn files_to_upload(&self) -> u64 {
         let vfs = self.vfs.lock().await.clone();
         match vfs {
             Some(vfs) => vfs.unsynced_file_count().await as u64,
@@ -1709,11 +1721,27 @@ impl Mount {
 
 
 /// How many drafts (`DraftStore`: one folder each, holding a `draft.json`)
-/// `cache_dir` holds. A drafts folder that cannot be read counts as one:
-/// removing the drive must not pass for harmless.
+/// `cache_dir` holds, in a state to be uploaded or not: one that lost its
+/// `draft.json` still has the content.
 fn drafts_on_disk(cache_dir: &Path) -> u64 {
-    match std::fs::read_dir(cache_dir.join("drafts")) {
-        Ok(dirs) => dirs.flatten().filter(|d| d.path().join("draft.json").exists()).count() as u64,
+    count_drafts(cache_dir, &cache_dir.join("drafts"), |d| d.join("draft.json").exists() || has_content(d))
+}
+
+/// How many drafts `DraftStore::open` set aside as unusable
+/// (`drafts/quarantine`). One whose content is missing holds nothing to lose.
+fn drafts_set_aside(cache_dir: &Path) -> u64 {
+    count_drafts(cache_dir, &cache_dir.join("drafts/quarantine"), has_content)
+}
+
+fn has_content(draft: &Path) -> bool {
+    std::fs::metadata(draft.join("data")).is_ok_and(|m| m.len() > 0)
+}
+
+/// A folder that cannot be read counts as one: removing the drive must not
+/// pass for harmless.
+fn count_drafts(cache_dir: &Path, folder: &Path, counts: impl Fn(&Path) -> bool) -> u64 {
+    match std::fs::read_dir(folder) {
+        Ok(dirs) => dirs.flatten().filter(|d| counts(&d.path())).count() as u64,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
         Err(err) => {
             tracing::warn!(target: "drive::mounts", cache_dir = %cache_dir.display(), ?err, "failed to look for changes not uploaded");
