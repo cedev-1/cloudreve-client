@@ -29,6 +29,11 @@ use crate::{
 
 use super::types::TaskProgress;
 
+/// How long a download may wait for a connection, and for the next byte: a
+/// server gone silent fails the task instead of holding its worker forever.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub struct DownloadProgressTracker {
     total_size: u64,
     downloaded_bytes: AtomicU64,
@@ -368,9 +373,8 @@ impl<'a> DownloadTask<'a> {
         let url_res = self.cr_client.get_file_url(&request).await.context("failed to get download URL")?;
         let download_url = {
             let raw = url_res.urls.first().context("no download URL")?.url.clone();
-            // The server may return a URL with its internally configured SiteURL as the origin
-            // (e.g. http://localhost:5212/...) even when the client is talking to a remote host.
-            // Rewrite the origin to match the base_url this client is connected to.
+            // The server may point its own content URLs at its internally
+            // configured SiteURL (e.g. http://localhost:5212/...).
             self.cr_client.rewrite_url_origin(&raw)
         };
 
@@ -450,7 +454,12 @@ impl<'a> DownloadTask<'a> {
         tracker: Arc<DownloadProgressTracker>,
         reporter: &InMemoryDownloadProgressReporter,
     ) -> Result<()> {
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .user_agent(crate::USER_AGENT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(STALL_TIMEOUT)
+            .build()
+            .context("failed to build the download client")?;
         let response = client.get(url).send().await.map_err(|e| e.without_url()).context("download request failed")?;
 
         if !response.status().is_success() {
@@ -476,6 +485,14 @@ impl<'a> DownloadTask<'a> {
         }
 
         file.flush().await.context("failed to flush temp file")?;
+
+        // Cloudreve reports an expired link as a 200 with a JSON body, and a
+        // proxy may answer with an HTML page: only the byte count tells
+        // either (or a cut transfer) from the file.
+        let received = tracker.downloaded();
+        if received != tracker.total_size {
+            anyhow::bail!("the server sent {received} bytes instead of the file's {}", tracker.total_size);
+        }
         Ok(())
     }
 }

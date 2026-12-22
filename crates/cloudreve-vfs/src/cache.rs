@@ -12,7 +12,8 @@
 //! `sha256(remote_path || '\0' || etag)`, containing:
 //! - `data`: a sparse file, block `i` written at offset `i * BLOCK_SIZE`.
 //! - `meta.json`: `{"remote_path", "etag", "blocks": [u64...],
-//!   "last_used_unix": i64}`.
+//!   "last_used_unix": i64, "format": u32, "sums": [u64...]}` — see
+//!   [`FORMAT`] and [`checksum`] for the last two.
 //!
 //! ## Phase 4 (this task): the etag ping-pong fix
 //!
@@ -53,7 +54,7 @@
 //!   old-etag entry around indefinitely if the cache never fills up — but
 //!   is bounded and self-healing, unlike the ping-pong it replaces.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -69,6 +70,15 @@ use sha2::{Digest, Sha256};
 /// requests) against wasted re-download on a partial-block cache miss (too
 /// large = re-fetching a whole block for one changed byte).
 pub const BLOCK_SIZE: u64 = 1_048_576;
+
+/// Version of the rules blocks are cached under, stored in every
+/// `meta.json`. An entry of any other version is deleted by
+/// [`BlockCache::open`] and downloaded again. Raise it when blocks cached
+/// so far can no longer be trusted.
+///
+/// 2: up to 0.3.0 (which wrote no version) an error page answered with a
+/// 200 was cached as the file's content.
+const FORMAT: u32 = 2;
 
 /// Identifies one version of one remote file. Phase 4 (this task): the
 /// on-disk directory identity is now `(remote_path, etag)` TOGETHER (see
@@ -97,6 +107,19 @@ struct MetaFile {
     etag: String,
     blocks: Vec<u64>,
     last_used_unix: i64,
+    #[serde(default)]
+    format: u32,
+    /// [`checksum`] of each of `blocks`, in the same order.
+    #[serde(default)]
+    sums: Vec<u64>,
+}
+
+/// What is known of one block present in `data`.
+struct Block {
+    sum: u64,
+    /// Whether the bytes are known to match `sum`: written by this process,
+    /// or checked since. See [`checksum`].
+    verified: bool,
 }
 
 /// In-memory state for one cached file.
@@ -107,7 +130,7 @@ struct Entry {
     /// an error case: a file's blocks are typically filled in one at a
     /// time as they're read on demand, so most indices below the highest
     /// one ever written may legitimately be missing.
-    blocks: BTreeSet<u64>,
+    blocks: BTreeMap<u64, Block>,
     /// Persisted so recency order survives a restart (`open()` re-derives
     /// `seq` from this). Second resolution, so two accesses in the same
     /// wall-clock second are indistinguishable on disk — `seq` is what
@@ -197,12 +220,21 @@ impl BlockCache {
                     continue;
                 }
             };
+            if meta.format != FORMAT || meta.sums.len() != meta.blocks.len() {
+                delete_orphaned_entry_dir(&hash, &dir_entry.path());
+                continue;
+            }
             loaded.push((
                 hash,
                 Entry {
                     remote_path: meta.remote_path,
                     etag: meta.etag,
-                    blocks: meta.blocks.into_iter().collect(),
+                    blocks: meta
+                        .blocks
+                        .into_iter()
+                        .zip(meta.sums)
+                        .map(|(idx, sum)| (idx, Block { sum, verified: false }))
+                        .collect(),
                     last_used_unix: meta.last_used_unix,
                     seq: 0, // assigned below, in last-used order
                     bytes: 0,
@@ -244,11 +276,12 @@ impl BlockCache {
         let Some(entry) = self.entries.get(&hash) else {
             return Ok(None);
         };
-        if !entry.blocks.contains(&block_idx) {
+        let Some(block) = entry.blocks.get(&block_idx) else {
             return Ok(None);
-        }
+        };
+        let to_verify = (!block.verified).then_some(block.sum);
 
-        let max_idx = *entry.blocks.iter().max().expect("checked non-empty above");
+        let max_idx = *entry.blocks.keys().next_back().expect("checked non-empty above");
         let data_path = self.data_path(&hash);
         let mut file = File::open(&data_path)
             .with_context(|| format!("failed to open {}", data_path.display()))?;
@@ -281,6 +314,17 @@ impl BlockCache {
             Err(err) => {
                 return Err(err)
                     .with_context(|| format!("failed to read {}", data_path.display()));
+            }
+        }
+
+        if let Some(sum) = to_verify {
+            if checksum(&buf) != sum {
+                tracing::warn!(remote_path = %key.remote_path, block_idx, "cache: dropping a block that does not match its checksum");
+                self.drop_block(&hash, block_idx)?;
+                return Ok(None);
+            }
+            if let Some(block) = self.entries.get_mut(&hash).and_then(|e| e.blocks.get_mut(&block_idx)) {
+                block.verified = true;
             }
         }
 
@@ -333,14 +377,17 @@ impl BlockCache {
         let entry = self.entries.entry(hash.clone()).or_insert_with(|| Entry {
             remote_path: key.remote_path.clone(),
             etag: key.etag.clone(),
-            blocks: BTreeSet::new(),
+            blocks: BTreeMap::new(),
             last_used_unix: 0,
             seq: 0,
             bytes: 0,
             meta_dirty: false,
         });
         entry.etag = key.etag.clone();
-        let added = entry.blocks.insert(block_idx);
+        let block = Block { sum: checksum(data), verified: true };
+        // A rewrite with other bytes changes `meta.json` too: its checksum.
+        let sum = block.sum;
+        let changed = entry.blocks.insert(block_idx, block).is_none_or(|old| old.sum != sum);
         entry.last_used_unix = now_unix();
         entry.seq = seq;
         self.refresh_entry_bytes(&hash);
@@ -352,7 +399,7 @@ impl BlockCache {
         let retained = self.retains.contains_key(&hash);
         let entry = self.entries.get_mut(&hash).expect("just inserted/updated above");
         if retained {
-            entry.meta_dirty |= added;
+            entry.meta_dirty |= changed;
         } else {
             entry.meta_dirty = false;
             let entry = self.entries.get(&hash).expect("just inserted/updated above");
@@ -479,7 +526,7 @@ impl BlockCache {
     }
 
     fn entry_bytes_on_disk(&self, hash: &str, entry: &Entry) -> u64 {
-        let Some(&max_idx) = entry.blocks.iter().max() else {
+        let Some(&max_idx) = entry.blocks.keys().next_back() else {
             return 0;
         };
         // Every block below the highest index is always a full BLOCK_SIZE
@@ -495,8 +542,10 @@ impl BlockCache {
         let meta = MetaFile {
             remote_path: entry.remote_path.clone(),
             etag: entry.etag.clone(),
-            blocks: entry.blocks.iter().copied().collect(),
+            blocks: entry.blocks.keys().copied().collect(),
             last_used_unix: entry.last_used_unix,
+            format: FORMAT,
+            sums: entry.blocks.values().map(|b| b.sum).collect(),
         };
         let json = serde_json::to_vec(&meta)?; // machine-only file, no need for pretty-printing
         let path = self.meta_path(hash);
@@ -563,6 +612,12 @@ impl BlockCache {
         Ok(())
     }
 
+    /// Drops the cached blocks of this exact version: they turned out not to
+    /// be its content. Like [`BlockCache::purge`], ignores `retains`.
+    pub fn discard(&mut self, key: &FileKey) -> Result<()> {
+        self.remove_entry(&hash_key(&key.remote_path, &key.etag))
+    }
+
     fn remove_entry(&mut self, hash: &str) -> Result<()> {
         if let Some(entry) = self.entries.remove(hash) {
             self.used -= entry.bytes;
@@ -598,6 +653,24 @@ impl Drop for BlockCache {
             self.flush_meta(&hash);
         }
     }
+}
+
+/// Fingerprint of a block's bytes, kept in `meta.json` and compared the
+/// first time a block left by an earlier run is read.
+///
+/// The two files are not flushed together: after a power loss `meta.json`
+/// may list a block whose bytes never reached the disk (they read back as
+/// zeros). Flushing `data` before every `meta.json` would rule that out too,
+/// but costs a full disk flush per block streamed. Not cryptographic: FNV-1a
+/// over 8-byte words, which no single changed word can leave unchanged.
+fn checksum(data: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325 ^ data.len() as u64;
+    for chunk in data.chunks(8) {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        hash = (hash ^ u64::from_le_bytes(word)).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(23);
+    }
+    hash
 }
 
 /// Directory name for a `(remote_path, etag)` pair (phase 4, this task —
@@ -887,6 +960,51 @@ mod tests {
         assert!(listed(&meta) < 20, "meta.json was rewritten for every block");
         c.release(&k);
         assert_eq!(listed(&meta), 20, "closing the file must persist its block list");
+    }
+
+    /// 0.3.0 and earlier could cache an error page as a file's content, so
+    /// what they left on disk is not trusted. Their `meta.json` had exactly
+    /// these fields.
+    #[test]
+    fn blocks_cached_by_an_earlier_version_are_dropped_on_open() {
+        let dir = TempDir::new().unwrap();
+        let entry_dir = dir.path().join(hash_key("report.pdf", "e1"));
+        std::fs::create_dir_all(&entry_dir).unwrap();
+        std::fs::write(entry_dir.join("data"), br#"{"code":40001,"msg":"signature expired"}"#).unwrap();
+        std::fs::write(
+            entry_dir.join("meta.json"),
+            br#"{"remote_path":"report.pdf","etag":"e1","blocks":[0],"last_used_unix":1780000000}"#,
+        )
+        .unwrap();
+
+        let mut c = BlockCache::open(dir.path(), 100 * BLOCK_SIZE).unwrap();
+
+        assert_eq!(c.read_block(&key("report.pdf", "e1"), 0).unwrap(), None);
+        assert_eq!(c.used_bytes(), 0);
+        assert!(!entry_dir.exists(), "the old blocks still take up disk space");
+    }
+
+    /// A power loss can persist `meta.json` and the length of `data`, but
+    /// not the bytes: they read back as zeros.
+    #[test]
+    fn a_block_whose_bytes_never_reached_the_disk_is_a_miss_after_a_restart() {
+        let dir = TempDir::new().unwrap();
+        let k = key("photo.raw", "e1");
+        let (first, second) = (vec![5u8; BLOCK_SIZE as usize], vec![6u8; 300_000]);
+        {
+            let mut c = BlockCache::open(dir.path(), 100 * BLOCK_SIZE).unwrap();
+            c.write_block(&k, 0, &first).unwrap();
+            c.write_block(&k, 1, &second).unwrap();
+        }
+        let mut data = OpenOptions::new().write(true).open(dir.path().join(hash_key("photo.raw", "e1")).join("data")).unwrap();
+        data.seek(SeekFrom::Start(BLOCK_SIZE)).unwrap();
+        data.write_all(&vec![0u8; 300_000]).unwrap();
+        drop(data);
+
+        let mut c = BlockCache::open(dir.path(), 100 * BLOCK_SIZE).unwrap();
+
+        assert_eq!(c.read_block(&k, 1).unwrap(), None, "zeros served as the file's content");
+        assert_eq!(c.read_block(&k, 0).unwrap().unwrap().as_ref(), &first[..], "an intact block is kept");
     }
 
     /// The total kept in memory (no stat of every entry per write) must

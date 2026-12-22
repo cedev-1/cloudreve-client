@@ -10,7 +10,7 @@ use std::time::Duration;
 use cloudreve_vfs::tree::LISTING_TTL;
 use cloudreve_vfs::vfs::{Vfs, DEFAULT_CACHE_MAX_BYTES};
 use common::{remote_dir, remote_file, VfsTestEnv};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{any, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
 /// From now on every listing and every download-URL request fails, like a
@@ -69,4 +69,59 @@ async fn files_already_opened_stay_readable_offline_and_folders_stay_browsable()
         assert!(vfs.read(h, 0, 4096).await.is_err(), "no bytes can come from nowhere");
         vfs.close(h).await.unwrap();
     }
+}
+
+/// From now on the server accepts every request and never answers, like a
+/// network that silently drops packets.
+async fn go_silent(env: &VfsTestEnv) {
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(600)))
+        .with_priority(1)
+        .mount(&env.server)
+        .await;
+}
+
+#[tokio::test]
+async fn a_cached_file_opens_at_once_when_the_network_goes_silent() {
+    let env = VfsTestEnv::new().await;
+    let report = b"quarterly report, final".to_vec();
+    env.add_remote_file("report.txt", report.clone(), "e1").await;
+    let (vfs, _rx) =
+        Vfs::new(env.client(), common::REMOTE_BASE.into(), env.cache_dir(), DEFAULT_CACHE_MAX_BYTES).unwrap();
+    let (id, _) = vfs.lookup(vfs.tree().root(), "report.txt").await.unwrap().unwrap();
+    let h = vfs.open(id).await.unwrap();
+    vfs.read(h, 0, 4096).await.unwrap();
+    vfs.close(h).await.unwrap();
+
+    go_silent(&env).await;
+    let reopened = tokio::time::timeout(Duration::from_secs(1), async {
+        let h = vfs.open(id).await.unwrap();
+        vfs.read(h, 0, 4096).await.unwrap()
+    })
+    .await;
+
+    assert_eq!(reopened.expect("a cached file waited for the network").as_ref(), &report[..]);
+}
+
+/// Reads and the readahead behind them share one link per open file.
+#[tokio::test]
+async fn an_open_file_asks_for_its_download_link_once_and_only_when_it_downloads() {
+    let env = VfsTestEnv::new().await;
+    let content: Vec<u8> = (0..=250u8).cycle().take(8 * 1024 * 1024).collect();
+    env.add_remote_file("movie.mkv", content.clone(), "e1").await;
+    env.slow_down_downloads("movie.mkv", Duration::from_millis(50));
+    let (vfs, _rx) =
+        Vfs::new(env.client(), common::REMOTE_BASE.into(), env.cache_dir(), DEFAULT_CACHE_MAX_BYTES).unwrap();
+    let (id, _) = vfs.lookup(vfs.tree().root(), "movie.mkv").await.unwrap().unwrap();
+
+    let h = vfs.open(id).await.unwrap();
+    assert_eq!(env.file_url_request_count("movie.mkv"), 0, "nothing is downloaded yet");
+    let mib = 1024 * 1024u64;
+    let (a, b, c) = tokio::join!(vfs.read(h, 0, 100), vfs.read(h, 3 * mib, 100), vfs.read(h, 6 * mib, 100));
+    env.wait_for_downloads_to_settle().await;
+
+    for (read, at) in [(a, 0), (b, 3 * mib as usize), (c, 6 * mib as usize)] {
+        assert_eq!(read.unwrap().as_ref(), &content[at..at + 100]);
+    }
+    assert_eq!(env.file_url_request_count("movie.mkv"), 1);
 }

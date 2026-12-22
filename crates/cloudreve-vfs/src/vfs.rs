@@ -55,6 +55,24 @@ pub const FETCH_RETRIES: u32 = 3;
 pub const FETCH_RETRY_BACKOFF: [Duration; 2] =
     [Duration::from_millis(100), Duration::from_millis(500)];
 
+/// How long a download may wait for a connection, and for the next byte.
+/// A server gone silent (network dropped without a reset) otherwise holds
+/// the read, and its open handle, forever. With [`FETCH_RETRIES`] attempts
+/// a dead read ends within about a minute and a half.
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The client every ranged GET goes through. No total timeout: a slow
+/// download that keeps coming is fine.
+fn download_client(stall_timeout: Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(stall_timeout)
+        .build()
+        .context("failed to build the vfs http client")
+}
+
 /// User-Agent presented on every request the vfs's own `reqwest::Client`
 /// makes. Field-verified against the real Cloudreve instance (Task 0's
 /// Range probe): its WAF 403s any request with no User-Agent header, and
@@ -78,6 +96,47 @@ pub const JUNK_FILE_MAX: u64 = 16 * 1024 * 1024;
 /// already are at every restart); see `Vfs::junk_make_room`.
 pub const JUNK_TOTAL_MAX: u64 = 64 * 1024 * 1024;
 
+/// How long the version of a file served to NFS READs stays the one served
+/// after the last of them (see [`Vfs::read_version`]). Longer than the
+/// client's first pauses after an `NFS3ERR_JUKEBOX` (4 s, then 8 s counted
+/// from the answer).
+const PIN_IDLE: Duration = Duration::from_secs(10);
+
+/// How far from where the last READ ended another one still counts as the
+/// same reader going on: the client asks for several blocks ahead, in
+/// parallel, so they come slightly out of order.
+const PIN_WINDOW: u64 = 16 * BLOCK_SIZE;
+
+/// The version of a file a reader without an open handle is going through,
+/// see [`Vfs::read_version`].
+struct Pin {
+    file: Arc<OpenFile>,
+    /// [`VfsTree::upload_count`] when it was opened: a change made here since
+    /// must be seen at once.
+    uploads: u64,
+    /// Where the last READ ended.
+    end: u64,
+    last_read: std::time::Instant,
+}
+
+impl Pin {
+    /// Whether a READ at `offset` goes on with this version, `attr` being
+    /// the file's current one. Another version is only for a reader already
+    /// under way: whoever starts at the beginning gets the current one, and
+    /// so does whoever comes once this one was read to its end.
+    fn serves(&self, attr: &NodeAttr, uploads: u64, offset: u64) -> bool {
+        let file = &self.file;
+        if self.uploads != uploads || file.key.remote_path != attr.remote_path {
+            return false;
+        }
+        if file.key.etag == attr.etag {
+            return file.size == attr.size;
+        }
+        let finished = self.end >= file.size;
+        offset > 0 && offset.abs_diff(self.end) <= PIN_WINDOW && (!finished || offset >= file.size)
+    }
+}
+
 /// Opaque handle returned by [`Vfs::open`], threaded through [`Vfs::read`]
 /// and [`Vfs::close`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -94,42 +153,50 @@ struct OpenFile {
     /// exactly like a POSIX fd's size doesn't change under an `flock`ed
     /// reader either.
     size: u64,
-    /// Signed download URL, fetched once per handle and reused across
-    /// every read. Replaced in place (not just on the next `open`) the one
-    /// time a request comes back 403: the URL can expire mid-session, and
+    /// Signed download URL, fetched by the first read that has to download
+    /// something and reused by every later one (see [`current_url`]). A file
+    /// whose blocks are all cached therefore opens and reads without the
+    /// network. Replaced in place (not just on the next `open`) when an
+    /// answer is not the file: the URL can expire mid-session, and
     /// re-opening the file just to keep reading would be a surprising
     /// frontend-visible failure for something recoverable in one retry.
     ///
-    /// `None` — an honest absence, not a dummy empty string — for a handle
-    /// that never needs one at all: a brand-new local-only file (`create`)
-    /// with no remote counterpart yet, or any handle opened on a path that
-    /// already has an active draft (Task 9's promoted fix). Both read
-    /// exclusively from the draft (see `Vfs::read`) and so never reach
-    /// `fetch_range_with_retry`, the only consumer of this field. Should
-    /// such a handle OUTLIVE its draft (the upload landed and removed it),
-    /// reads fail loudly with [`StaleHandleError`] rather than falling
+    /// Stays `None` for a handle opened on a draft (or a file just
+    /// `create`d): it reads exclusively from the draft (see `Vfs::read`).
+    /// Should such a handle OUTLIVE its draft (the upload landed and removed
+    /// it), reads fail loudly with [`StaleHandleError`] rather than falling
     /// through to the (purged) block cache — see `Vfs::read`.
     download_url: RwLock<Option<String>>,
     /// Opened while a draft existed (or created here): its bytes were the
     /// draft's, never the server's — see the stale-handle check in `read`.
-    /// Distinct from `download_url` being `None`, which can also mean
-    /// `open` could not get a URL (offline).
     opened_on_draft: bool,
 }
 
-/// Outcome of one ranged GET, distinguishing the two response shapes this
-/// facade must recover from automatically rather than surfacing as an
-/// error: an expired signed URL, and a range past the server's (possibly
-/// since-drifted) idea of the file's end.
+/// Outcome of one ranged GET that got an answer from the server.
 enum FetchOutcome {
+    /// Exactly the bytes asked for.
     Data(Bytes),
-    /// HTTP 416 — the server's own answer to a range past EOF. Field-
-    /// verified as the real server's actual behavior (Task 0): a well-
-    /// behaved response, not an error condition.
-    RangeNotSatisfiable,
-    /// HTTP 403 — the signed URL most likely expired.
-    Forbidden,
+    /// Not the file: a 403, a 416, another range, or a body of another
+    /// length — Cloudreve answers an expired signed URL with a 200 and a
+    /// JSON error. Most likely the URL expired, so it is worth refreshing;
+    /// otherwise the file's size is not what the tree believes. Never
+    /// content, so never cached.
+    Unusable(String),
 }
+
+/// The server, asked twice, does not serve the file as the tree knows it.
+/// The file's attributes are refreshed by the time [`Vfs::read`] returns
+/// this: opening the file again gives its current size. Frontends answer EIO.
+#[derive(Debug, Clone)]
+struct ContentMismatchError(String);
+
+impl std::fmt::Display for ContentMismatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the server did not serve the file's content: {}", self.0)
+    }
+}
+
+impl std::error::Error for ContentMismatchError {}
 
 /// Events the write-back path (Task 8) reports to whatever owns the
 /// receiver half of `Vfs::new`'s channel — a dashboard row, a toast, or (in
@@ -757,6 +824,10 @@ pub struct Vfs {
     junk: std::sync::Mutex<JunkOverlay>,
     /// Test-only: see `refuse_local_only_junk_for_tests`.
     refuse_local_only_junk: std::sync::atomic::AtomicBool,
+    /// Versions being read through [`Vfs::read_version`], each holding a
+    /// retain on its cache entry. Dropped once idle, at the next such read.
+    /// Never held across an await.
+    pins: std::sync::Mutex<HashMap<NodeId, Pin>>,
     /// Refreshes folders open in a file manager after a remote change
     /// (`crate::nudge`). Present only while the OS mount is attached.
     nudger: std::sync::Mutex<Option<Nudger>>,
@@ -829,10 +900,7 @@ impl Vfs {
         // own (otherwise identical) read of the same list.
         let resume_paths = drafts_store.pending();
         let drafts = Arc::new(Mutex::new(drafts_store));
-        let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .build()
-            .context("failed to build the vfs http client")?;
+        let http = download_client(DOWNLOAD_STALL_TIMEOUT)?;
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let write_queue = WriteBackQueue::new(
             client.clone(),
@@ -872,6 +940,7 @@ impl Vfs {
                 events: events_tx,
                 junk: std::sync::Mutex::new(JunkOverlay::default()),
                 refuse_local_only_junk: std::sync::atomic::AtomicBool::new(false),
+                pins: std::sync::Mutex::new(HashMap::new()),
                 nudger: std::sync::Mutex::new(None),
             },
             events_rx,
@@ -901,7 +970,7 @@ impl Vfs {
     /// (`crate::nudge`) — if that folder was ever listed, i.e. could be
     /// on screen at all.
     pub async fn remote_changed(&self, remote_path: &str) {
-        self.tree.invalidate_path(remote_path).await;
+        self.tree.invalidate_remote_path(remote_path).await;
         if self.nudger.lock().unwrap().is_none() {
             return;
         }
@@ -970,12 +1039,13 @@ impl Vfs {
         self.refuse_local_only_junk.store(true, Ordering::Relaxed);
     }
 
-    /// Opens a node for reading: resolves its signed download URL once and
-    /// retains its cache entry so it can never be evicted while the handle
-    /// is live — even if this is the file's very first open and nothing
-    /// has been downloaded for it yet (see `BlockCache::retain`). `node`
-    /// must already be known to the tree (from an earlier `readdir`/
-    /// `lookup`) and must not be a directory.
+    /// Opens a node for reading, without asking the server for anything but
+    /// the attributes of a file known to have changed: retains its cache
+    /// entry so it can never be evicted while the handle is live — even if
+    /// this is the file's very first open and nothing has been downloaded
+    /// for it yet (see `BlockCache::retain`). `node` must already be known
+    /// to the tree (from an earlier `readdir`/`lookup`) and must not be a
+    /// directory.
     pub async fn open(&self, node: NodeId) -> Result<FileHandle> {
         // D10 (phase 4, outermost lock — see `namespace_lock`'s field doc):
         // held `read()` across this ENTIRE call, including registration at
@@ -1038,33 +1108,9 @@ impl Vfs {
 
         self.cache.lock().await.retain(&key);
 
-        // Task 9 (promoted fix): a path with an active draft is always read
-        // straight from that draft (see `read`), never through
-        // `fetch_range_with_retry` — so a handle opened on one never needs
-        // a download URL at all. Fetching one unconditionally used to fail
-        // outright for a LOCAL-ONLY file (`create`, empty `etag`/
-        // `base_etag`): the server has never heard of a path that has never
-        // been uploaded, so there was nothing for the fetch to resolve.
-        // Skipping it here also removes the only fallible step that used to
-        // stand between "a draft exists" and the `Pending` -> `Editing`
-        // flip just below — see that block's doc for why the ordering
-        // concern from review finding 1 (Task 8) no longer applies.
+        // A path with an active draft is always read straight from that
+        // draft (see `read`).
         let has_draft = self.drafts.lock().await.state(&attr.remote_path).is_some();
-        // Offline: a file whose blocks are already cached must still open
-        // (its reads never need a URL). On failure the URL is fetched later,
-        // by the first read that actually has to download something —
-        // which then fails with the real error.
-        let download_url = if has_draft {
-            None
-        } else {
-            match fetch_download_url(&self.client, &key).await {
-                Ok(url) => Some(url),
-                Err(err) => {
-                    tracing::warn!(remote_path = %key.remote_path, err = %format!("{err:#}"), "vfs: no download url at open, deferring to the first read");
-                    None
-                }
-            }
-        };
 
         // Task 8: a reopen within the write-back debounce window cancels
         // it and puts the draft back into `Editing` — the whole point of
@@ -1076,21 +1122,9 @@ impl Vfs {
         // and is legitimately parked `Pending` for a manual retry, must be
         // left alone — reopening it to look at its bytes (D3) must not
         // silently un-park it.
-        //
-        // Review finding 1 (Task 8) originally required this block to run
-        // only AFTER a fallible `fetch_download_url` immediately above, so
-        // a failed reopen (e.g. offline) could never strand the draft in
-        // `Editing` with no timer and no handle to ever close it again —
-        // `retry_pending_uploads` only re-arms `Pending` drafts, so an
-        // acknowledged save would otherwise never reach the server even
-        // after reconnecting. Task 9's fix above removes that hazard by
-        // construction rather than by position: this block only ever runs
-        // when `has_draft` is true (`state(..)` must be `Some` to match
-        // `Pending` below), and `has_draft` true is exactly the branch that
-        // skips the fetch entirely. There is no fallible network step left
-        // anywhere between "a draft exists" and this flip, so "an
-        // acknowledged save always eventually uploads" now holds
-        // unconditionally, not merely because of where this code sits.
+        // Nothing fallible but local disk work happens in this call, so a
+        // reopen can never strand the draft in `Editing` with no timer and
+        // no handle to ever close it again.
         {
             let mut drafts = self.drafts.lock().await;
             if let Some(DraftState::Pending) = drafts.state(&attr.remote_path) {
@@ -1142,7 +1176,7 @@ impl Vfs {
         }
 
         let open_file =
-            Arc::new(OpenFile { key, size: attr.size, download_url: RwLock::new(download_url), opened_on_draft: has_draft });
+            Arc::new(OpenFile { key, size: attr.size, download_url: RwLock::new(None), opened_on_draft: has_draft });
 
         let handle_id = self.next_handle.fetch_add(1, Ordering::SeqCst);
         self.open_files.write().await.insert(handle_id, open_file);
@@ -1175,9 +1209,8 @@ impl Vfs {
             }
         }
 
-        // No draft + no download URL: this handle was opened while a draft
-        // existed (see `download_url`'s field doc) and that draft has since
-        // uploaded and been removed. Its frozen key/size describe a version
+        // No draft any more: this handle was opened while a draft existed
+        // and that draft has since uploaded and been removed. Its frozen key/size describe a version
         // of the file that no longer exists anywhere reachable — the
         // upload's success purged the pre-upload blocks, and the handle has
         // no URL to refetch with. Fail loudly with the distinct error
@@ -1194,6 +1227,123 @@ impl Vfs {
         }
 
         self.read_from_cache(&of, offset, len).await
+    }
+
+    /// A read by a frontend that has no open handles (NFS): the bytes, and
+    /// the size of the version they come from. `attr` is what the frontend
+    /// just got from `getattr(node)`.
+    ///
+    /// Reading a file takes many such calls. Each one opening the current
+    /// version would splice two versions together when the file is replaced
+    /// on the server meanwhile, so the version a reader started with is kept
+    /// ([`Pin`]) for the calls that follow it closely, along with its
+    /// download URL. This is not a handle: it never makes a rename or a
+    /// delete busy.
+    ///
+    /// A new version SHORTER than the one being read fails the read: the
+    /// client already cuts the file at the new size, and would hand the
+    /// reader a truncated copy of the old one as if it were complete.
+    pub async fn read_version(&self, node: NodeId, attr: &NodeAttr, offset: u64, len: u32) -> Result<(Bytes, u64)> {
+        // In this order: an upload is counted before its draft goes away.
+        let from_draft = junk::is_local_only_path(&attr.remote_path)
+            || self.drafts.lock().await.state(&attr.remote_path).is_some();
+        let uploads = self.tree.upload_count(node).await;
+
+        if !from_draft {
+            if let Some(of) = self.pinned(node, attr, uploads, offset).await {
+                let read = if of.key.etag != attr.etag && attr.size < of.size {
+                    Err(anyhow::anyhow!("{} was replaced on the server while it was being read", of.key.remote_path))
+                } else {
+                    self.read_from_cache(&of, offset, len).await
+                };
+                match &read {
+                    Ok(data) => self.pin_advanced(node, &of, offset + data.len() as u64),
+                    Err(_) => self.unpin(node).await,
+                }
+                return read.map(|data| (data, of.size));
+            }
+        }
+
+        let h = self.open(node).await?;
+        let of = self.open_file(h).await;
+        let read = self.read(h, offset, len).await;
+        // Best-effort close: a failed read still releases the cache retain
+        // this open took.
+        crate::frontend_util::close_logged(self, h).await;
+        let (of, data) = (of?, read?);
+        if from_draft || of.opened_on_draft {
+            return Ok((data, attr.size));
+        }
+        let size = of.size;
+        // Without a version there is no telling two of them apart.
+        if !of.key.etag.is_empty() {
+            self.pin(node, of, uploads, offset + data.len() as u64).await;
+        }
+        Ok((data, size))
+    }
+
+    /// The version `node`'s reader is going through, if a READ at `offset`
+    /// goes on with it. Also lets go of every version no longer read.
+    async fn pinned(&self, node: NodeId, attr: &NodeAttr, uploads: u64, offset: u64) -> Option<Arc<OpenFile>> {
+        let (found, dropped) = {
+            let mut pins = self.pins.lock().unwrap();
+            let mut dropped = Vec::new();
+            pins.retain(|id, pin| {
+                let keep = if *id == node && pin.last_read.elapsed() < PIN_IDLE {
+                    pin.serves(attr, uploads, offset)
+                } else {
+                    pin.last_read.elapsed() < PIN_IDLE
+                };
+                if !keep {
+                    dropped.push(pin.file.key.clone());
+                }
+                keep
+            });
+            let found = pins.get_mut(&node).map(|pin| {
+                pin.last_read = std::time::Instant::now();
+                pin.file.clone()
+            });
+            (found, dropped)
+        };
+        if !dropped.is_empty() {
+            let mut cache = self.cache.lock().await;
+            for key in &dropped {
+                cache.release(key);
+            }
+        }
+        found
+    }
+
+    async fn pin(&self, node: NodeId, file: Arc<OpenFile>, uploads: u64, end: u64) {
+        let mut cache = self.cache.lock().await;
+        let mut pins = self.pins.lock().unwrap();
+        // Parallel first reads each opened the file: the first one's pin (and
+        // its download URL) serves them all.
+        if let Some(pin) = pins.get_mut(&node) {
+            if pin.file.key == file.key && pin.file.size == file.size && pin.uploads == uploads {
+                pin.end = end;
+                return;
+            }
+        }
+        cache.retain(&file.key);
+        let pin = Pin { file, uploads, end, last_read: std::time::Instant::now() };
+        if let Some(replaced) = pins.insert(node, pin) {
+            cache.release(&replaced.file.key);
+        }
+    }
+
+    fn pin_advanced(&self, node: NodeId, file: &Arc<OpenFile>, end: u64) {
+        if let Some(pin) = self.pins.lock().unwrap().get_mut(&node).filter(|pin| Arc::ptr_eq(&pin.file, file)) {
+            pin.end = end;
+            pin.last_read = std::time::Instant::now();
+        }
+    }
+
+    async fn unpin(&self, node: NodeId) {
+        let pin = self.pins.lock().unwrap().remove(&node);
+        if let Some(pin) = pin {
+            self.cache.lock().await.release(&pin.file.key);
+        }
     }
 
     /// The read path phase 1 shipped: serves whatever is already cached and
@@ -1223,41 +1373,58 @@ impl Vfs {
         {
             let mut cache = self.cache.lock().await;
             for b in first_block..=last_block {
-                blocks.push(cache.read_block(&of.key, b)?);
+                blocks.push(read_whole_block(&mut cache, of, b)?);
             }
         }
 
-        // Fetch each contiguous missing run with exactly one ranged GET,
-        // then re-read just those blocks back out of the cache.
+        // Fetch each contiguous missing run with exactly one ranged GET. The
+        // bytes are used as they came, not read back out of the cache: a
+        // concurrent purge or eviction could have taken them out again.
         let present: Vec<bool> = blocks.iter().map(Option::is_some).collect();
         for (run_first, run_last) in missing_runs(first_block, &present) {
-            fetch_and_cache_run(&self.client, &self.http, &self.cache, of, run_first, run_last)
-                .await?;
-            let mut cache = self.cache.lock().await;
-            for b in run_first..=run_last {
-                blocks[(b - first_block) as usize] = cache.read_block(&of.key, b)?;
+            let fetched =
+                match fetch_and_cache_run(&self.client, &self.http, &self.cache, of, run_first, run_last).await {
+                    Ok(fetched) => fetched,
+                    Err(err) => {
+                        if err.downcast_ref::<ContentMismatchError>().is_some() {
+                            self.adopt_server_attrs(of).await;
+                        }
+                        return Err(err);
+                    }
+                };
+            for (b, block) in (run_first..=run_last).zip(fetched) {
+                blocks[(b - first_block) as usize] = Some(block);
             }
         }
 
-        // Assemble exactly the requested slice. A block still `None` here
-        // means the server had fewer bytes than the tracked size promised
-        // (drift): treat it as empty, same as any other EOF tail.
+        // Assemble exactly the requested slice. Every block is whole (see
+        // `read_whole_block`, `fetch_range`): a gap would shift every byte
+        // after it, so one missing here is an error, never an empty block.
         let mut out = BytesMut::with_capacity(len as usize);
         for (idx, block) in blocks.into_iter().enumerate() {
             let b = first_block + idx as u64;
-            let block = block.unwrap_or_default();
+            let block = block.with_context(|| format!("block {b} of {} is missing", of.key.remote_path))?;
             let block_start = b * BLOCK_SIZE;
-            let want_start = offset.max(block_start) - block_start;
-            let want_end = (offset + len).min(block_start + BLOCK_SIZE) - block_start;
-            let want_start = want_start.min(block.len() as u64) as usize;
-            let want_end = want_end.min(block.len() as u64) as usize;
-            if want_start < want_end {
-                out.extend_from_slice(&block[want_start..want_end]);
-            }
+            let want_start = (offset.max(block_start) - block_start) as usize;
+            let want_end = ((offset + len).min(block_start + BLOCK_SIZE) - block_start) as usize;
+            let slice = block
+                .get(want_start..want_end)
+                .with_context(|| format!("block {b} of {} is short", of.key.remote_path))?;
+            out.extend_from_slice(slice);
         }
 
         self.spawn_readahead(of.clone(), last_block);
         Ok(out.freeze())
+    }
+
+    /// The server does not hold the file the tree describes: takes the
+    /// server's word for its size and version, so that the next open does
+    /// not fail the same way forever. Best-effort (the next failing read
+    /// tries again).
+    async fn adopt_server_attrs(&self, of: &OpenFile) {
+        if let Err(err) = self.tree.adopt_server_attrs(&of.key.remote_path).await {
+            tracing::warn!(remote_path = %of.key.remote_path, err = %format!("{err:#}"), "vfs: failed to refresh a file's attributes");
+        }
     }
 
     /// Closes a handle opened by `open`, releasing its retain on the cache
@@ -1351,6 +1518,13 @@ impl Vfs {
     /// `#[cfg(test)]`.
     pub fn set_debounce_for_tests(&self, d: Duration) {
         self.write_queue.set_debounce_for_tests(d);
+    }
+
+    /// Test-only: overrides [`DOWNLOAD_STALL_TIMEOUT`]. Same reasoning as
+    /// `set_debounce_for_tests`.
+    #[doc(hidden)]
+    pub fn set_download_stall_timeout_for_tests(&mut self, timeout: Duration) {
+        self.http = download_client(timeout).expect("build the download client");
     }
 
     /// Test-only: overrides the upload retry backoff. Same reasoning as
@@ -1527,8 +1701,6 @@ impl Vfs {
 
         let key = FileKey { remote_path: attr.remote_path.clone(), etag: String::new() };
         self.cache.lock().await.retain(&key);
-        // No remote counterpart exists yet, so there is nothing to fetch a
-        // download URL for — see `download_url`'s field doc.
         let open_file = Arc::new(OpenFile { key, size: 0, download_url: RwLock::new(None), opened_on_draft: true });
         let handle_id = self.next_handle.fetch_add(1, Ordering::SeqCst);
         self.open_files.write().await.insert(handle_id, open_file);
@@ -2600,7 +2772,7 @@ impl Vfs {
         let tmp_id = self.next_tmp.fetch_add(1, Ordering::SeqCst);
         let tmp_path = tmp_dir.join(format!("materialize-{tmp_id}"));
 
-        {
+        let copied: Result<()> = async {
             let mut file = File::create(&tmp_path)
                 .with_context(|| format!("failed to create {}", tmp_path.display()))?;
             // Chunked, not one giant read: `read_from_cache`'s `len` is a
@@ -2612,9 +2784,6 @@ impl Vfs {
             while offset < of.size {
                 let want = ((of.size - offset).min(CHUNK as u64)) as u32;
                 let data = self.read_from_cache(of, offset, want).await?;
-                if data.is_empty() {
-                    break; // server has fewer bytes than the tracked size promised
-                }
                 // Off the async workers: an 8 MiB synchronous write stalls
                 // every other task scheduled on this one.
                 let len = data.len() as u64;
@@ -2624,6 +2793,20 @@ impl Vfs {
                     .with_context(|| format!("failed to write {}", tmp_path.display()))?;
                 offset += len;
             }
+            // `read_from_cache` never comes back short before EOF, but the
+            // draft replaces the whole file at its upload: make sure of it.
+            anyhow::ensure!(
+                offset == of.size,
+                "copied {offset} of the {} bytes of {}",
+                of.size,
+                of.key.remote_path
+            );
+            Ok(())
+        }
+        .await;
+        if let Err(err) = copied {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
         }
 
         self.drafts.lock().await.begin(&of.key.remote_path, &of.key.etag, DraftInit::Materialized(tmp_path))?;
@@ -2690,7 +2873,7 @@ async fn readahead_fill(
     let present: Vec<bool> = {
         let mut cache = cache.lock().await;
         (first_block..=last_block)
-            .map(|b| cache.read_block(&of.key, b).map(|v| v.is_some()))
+            .map(|b| read_whole_block(&mut cache, of, b).map(|v| v.is_some()))
             .collect::<Result<_>>()?
     };
     for (run_first, run_last) in missing_runs(first_block, &present) {
@@ -2702,9 +2885,7 @@ async fn readahead_fill(
 /// Downloads one contiguous run of missing blocks with a single ranged GET
 /// and writes each block into the cache. The byte range is clamped to
 /// `of.size - 1` so a well-formed request is never even sent past the
-/// tracked EOF; `fetch_range_with_retry` still treats a 416 arriving
-/// anyway (server-side size drift) as an empty result rather than an
-/// error, per the field-verified server behavior.
+/// tracked EOF. Returns the run's blocks, each of its exact length.
 async fn fetch_and_cache_run(
     client: &cloudreve_api::Client,
     http: &reqwest::Client,
@@ -2712,22 +2893,20 @@ async fn fetch_and_cache_run(
     of: &OpenFile,
     run_first_block: u64,
     run_last_block: u64,
-) -> Result<()> {
+) -> Result<Vec<Bytes>> {
     let start_byte = run_first_block * BLOCK_SIZE;
     let end_byte = (run_last_block * BLOCK_SIZE + BLOCK_SIZE - 1).min(of.size.saturating_sub(1));
     if start_byte > end_byte {
-        return Ok(()); // the run starts at/past EOF: nothing to fetch
+        return Ok(Vec::new()); // the run starts at/past EOF: nothing to fetch
     }
 
     let data = fetch_range_with_retry(client, http, of, start_byte, end_byte).await?;
 
+    let mut blocks = Vec::with_capacity((run_last_block - run_first_block + 1) as usize);
     let mut cache = cache.lock().await;
     for b in run_first_block..=run_last_block {
         let rel_start = ((b - run_first_block) * BLOCK_SIZE) as usize;
-        if rel_start >= data.len() {
-            break; // the server returned fewer bytes than asked: real EOF
-        }
-        let rel_end = (rel_start + BLOCK_SIZE as usize).min(data.len());
+        let block = data.slice(rel_start..rel_start + block_len(of.size, b) as usize);
         // No pin argument here anymore: `write_block` consults the cache's
         // own retain count, which was already set by this handle's
         // `Vfs::open`. That also fixes the phase-1 readahead-after-close
@@ -2735,16 +2914,34 @@ async fn fetch_and_cache_run(
         // (`tokio::spawn`ed) readahead write lands, the key is no longer
         // retained and the block is correctly evictable rather than
         // re-pinning a file nobody has open anymore.
-        cache.write_block(&of.key, b, &data[rel_start..rel_end])?;
+        cache.write_block(&of.key, b, &block)?;
+        blocks.push(block);
     }
-    Ok(())
+    Ok(blocks)
+}
+
+/// How long block `b` of a `size`-byte file is: only the last one is short.
+fn block_len(size: u64, b: u64) -> u64 {
+    size.saturating_sub(b * BLOCK_SIZE).min(BLOCK_SIZE)
+}
+
+/// `b` from the cache, or `None` if it is not there. A cached block that
+/// does not fit the size of the file as opened (its size changed under the
+/// same etag) is dropped with the rest of its entry: bytes of another
+/// content.
+fn read_whole_block(cache: &mut BlockCache, of: &OpenFile, b: u64) -> Result<Option<Bytes>> {
+    match cache.read_block(&of.key, b)? {
+        Some(block) if block.len() as u64 != block_len(of.size, b) => {
+            cache.discard(&of.key)?;
+            Ok(None)
+        }
+        block => Ok(block),
+    }
 }
 
 /// Performs one ranged GET, refreshing the handle's cached download URL
-/// and retrying exactly once if the server answers 403 (the signed URL
-/// most likely expired mid-session — mirrors the recovery
-/// `cloudreve-sync`'s download task relies on for the same URLs). A 416,
-/// on either attempt, resolves as an empty tail rather than an error.
+/// and retrying exactly once if the answer is not the file (the signed URL
+/// most likely expired mid-session, see [`FetchOutcome::Unusable`]).
 async fn fetch_range_with_retry(
     client: &cloudreve_api::Client,
     http: &reqwest::Client,
@@ -2752,40 +2949,44 @@ async fn fetch_range_with_retry(
     start: u64,
     end: u64,
 ) -> Result<Bytes> {
-    // `None`: `open` could not get a URL (offline), or never asked for one.
-    // Drafted/local-only reads never get here (they read the draft).
-    let cached_url = of.download_url.read().await.clone();
-    let url = match cached_url {
-        Some(url) => url,
-        None => {
-            let url = fetch_download_url(client, &of.key).await?;
-            *of.download_url.write().await = Some(url.clone());
-            url
-        }
-    };
-    match fetch_range_with_backoff(http, &url, start, end).await? {
+    let url = current_url(client, of, None).await?;
+    let reason = match fetch_range_with_backoff(http, &url, start, end, of.size).await? {
         FetchOutcome::Data(bytes) => return Ok(bytes),
-        FetchOutcome::RangeNotSatisfiable => return Ok(Bytes::new()),
-        FetchOutcome::Forbidden => {}
-    }
+        FetchOutcome::Unusable(reason) => reason,
+    };
+    tracing::debug!(remote_path = %of.key.remote_path, %reason, "vfs: refreshing a download url");
 
-    let fresh = fetch_download_url(client, &of.key)
-        .await
-        .context("failed to refresh an expired download URL after a 403")?;
-    *of.download_url.write().await = Some(fresh.clone());
-    match fetch_range_with_backoff(http, &fresh, start, end).await? {
+    let fresh = current_url(client, of, Some(&url)).await.context("failed to refresh an expired download URL")?;
+    match fetch_range_with_backoff(http, &fresh, start, end, of.size).await? {
         FetchOutcome::Data(bytes) => Ok(bytes),
-        FetchOutcome::RangeNotSatisfiable => Ok(Bytes::new()),
-        FetchOutcome::Forbidden => bail!("download url still forbidden after one refresh"),
+        FetchOutcome::Unusable(reason) => Err(anyhow::Error::new(ContentMismatchError(reason))),
     }
+}
+
+/// The handle's download URL, fetching one if it has none or only the
+/// `rejected` one. The lock is held across the request: parallel reads (and
+/// the readahead behind them) wait for one URL instead of each asking for
+/// their own.
+async fn current_url(client: &cloudreve_api::Client, of: &OpenFile, rejected: Option<&str>) -> Result<String> {
+    let usable = |url: &Option<String>| url.clone().filter(|url| Some(url.as_str()) != rejected);
+    if let Some(url) = usable(&*of.download_url.read().await) {
+        return Ok(url);
+    }
+    let mut slot = of.download_url.write().await;
+    if let Some(url) = usable(&slot) {
+        return Ok(url);
+    }
+    let url = fetch_download_url(client, &of.key).await?;
+    *slot = Some(url.clone());
+    Ok(url)
 }
 
 /// Performs one ranged GET with up to [`FETCH_RETRIES`] attempts total,
 /// sleeping [`FETCH_RETRY_BACKOFF`] between them. Only a transport-level
 /// failure or an unexpected/5xx status (an `Err` from `fetch_range`) is
-/// retried; a well-formed 403/416/200/206 outcome returns immediately and
-/// never consumes an attempt from this budget — a 403 is handled by the
-/// caller's own one-time URL refresh, orthogonal to this backoff. Once
+/// retried; an answer that is not the file (`FetchOutcome::Unusable`) returns
+/// immediately and never consumes an attempt from this budget — it is
+/// handled by the caller's own one-time URL refresh, orthogonal to this backoff. Once
 /// attempts are exhausted, the last error propagates up through
 /// `Vfs::read`, which phase 3's NFS/FUSE frontends map to `EIO` per spec
 /// §7 ("retry with backoff, then EIO").
@@ -2794,10 +2995,11 @@ async fn fetch_range_with_backoff(
     url: &str,
     start: u64,
     end: u64,
+    size: u64,
 ) -> Result<FetchOutcome> {
     let mut attempt = 0u32;
     loop {
-        match fetch_range(http, url, start, end).await {
+        match fetch_range(http, url, start, end, size).await {
             Ok(outcome) => return Ok(outcome),
             Err(err) => {
                 attempt += 1;
@@ -2812,60 +3014,82 @@ async fn fetch_range_with_backoff(
     }
 }
 
-async fn fetch_range(http: &reqwest::Client, url: &str, start: u64, end: u64) -> Result<FetchOutcome> {
+/// One ranged GET of `[start, end]` in a `size`-byte file, checked against
+/// what was asked before a byte of it is trusted.
+async fn fetch_range(http: &reqwest::Client, url: &str, start: u64, end: u64, size: u64) -> Result<FetchOutcome> {
     // The url's query is a signature granting access to the file: errors
     // (logged at WARN) carry only its host and path, and reqwest's own
     // errors are stripped of it.
     let shown = redact_url(url);
-    let resp = http
+    let mut resp = http
         .get(url)
         .header("Range", format!("bytes={start}-{end}"))
         .send()
         .await
         .map_err(reqwest::Error::without_url)
         .with_context(|| format!("range GET failed for {shown}"))?;
-    match resp.status().as_u16() {
+    // `skip`: how many bytes come before `start` in the body. `count_all`:
+    // the body gives no length and has to be counted to its end.
+    let (skip, count_all) = match resp.status().as_u16() {
         206 => {
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(reqwest::Error::without_url)
-                .context("failed to read range response body")?;
-            Ok(FetchOutcome::Data(bytes))
+            let header = resp.headers().get("Content-Range").and_then(|v| v.to_str().ok()).unwrap_or("");
+            if !content_range_matches(header, start, end, size) {
+                return Ok(FetchOutcome::Unusable(format!(
+                    "asked for bytes {start}-{end} of {size}, got Content-Range {header:?}"
+                )));
+            }
+            (0, false)
         }
         // The server (or a proxy/CDN in front of it) ignored `Range` and
         // sent the whole file, which starts at offset 0, not at `start`:
-        // cut the asked-for slice out, or the cache would store the
-        // file's head under the blocks of `start`. Streamed, and dropped
-        // once past `end`: buffering the whole body held a multi-GB file
-        // in memory for one 1 MiB block.
-        200 => {
-            let mut resp = resp;
-            let mut out = BytesMut::new();
-            let mut pos = 0u64;
-            while pos <= end {
-                let Some(chunk) = resp
-                    .chunk()
-                    .await
-                    .map_err(reqwest::Error::without_url)
-                    .context("failed to read range response body")?
-                else {
-                    break;
-                };
-                let chunk_end = pos + chunk.len() as u64;
-                if chunk_end > start {
-                    let from = start.saturating_sub(pos) as usize;
-                    let to = (end + 1).min(chunk_end).saturating_sub(pos) as usize;
-                    out.extend_from_slice(&chunk[from..to]);
-                }
-                pos = chunk_end;
+        // cut the asked-for slice out. Or it is no file at all but an error
+        // with a 200: only its length tells.
+        200 => match resp.content_length() {
+            Some(length) if length != size => {
+                return Ok(FetchOutcome::Unusable(format!("got a {length}-byte body for a {size}-byte file")));
             }
-            Ok(FetchOutcome::Data(out.freeze()))
-        }
-        416 => Ok(FetchOutcome::RangeNotSatisfiable),
-        403 => Ok(FetchOutcome::Forbidden),
+            length => (start, length.is_none()),
+        },
+        status @ (403 | 416) => return Ok(FetchOutcome::Unusable(format!("status {status}"))),
         status => bail!("unexpected status {status} fetching bytes {start}-{end} from {shown}"),
+    };
+
+    // Streamed, and dropped once past the slice: buffering a whole body held
+    // a multi-GB file in memory for one 1 MiB block.
+    let wanted = end - start + 1;
+    let mut out = BytesMut::with_capacity(wanted as usize);
+    let mut pos = 0u64;
+    while pos < skip + wanted || (count_all && pos <= size) {
+        let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("failed to read range response body")?
+        else {
+            break;
+        };
+        let chunk_end = pos + chunk.len() as u64;
+        let from = skip.clamp(pos, chunk_end) - pos;
+        let to = (skip + wanted).clamp(pos, chunk_end) - pos;
+        out.extend_from_slice(&chunk[from as usize..to as usize]);
+        pos = chunk_end;
     }
+    if count_all && pos != size {
+        return Ok(FetchOutcome::Unusable(format!("got a body of another length than the file's {size} bytes")));
+    }
+    if out.len() as u64 != wanted {
+        bail!("got {} of the {wanted} bytes asked from {shown}", out.len());
+    }
+    Ok(FetchOutcome::Data(out.freeze()))
+}
+
+/// Whether a `Content-Range` header describes exactly `[start, end]` of a
+/// `size`-byte file (`*` when the server does not say the size).
+fn content_range_matches(header: &str, start: u64, end: u64, size: u64) -> bool {
+    let Some((range, total)) = header.trim().strip_prefix("bytes ").and_then(|h| h.split_once('/')) else {
+        return false;
+    };
+    range.trim() == format!("{start}-{end}") && (total.trim() == "*" || total.trim() == size.to_string())
 }
 
 /// `url` without its query and fragment (the signature of a signed

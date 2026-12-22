@@ -997,9 +997,11 @@ impl VfsTestEnv {
     }
 
     /// Delays every future listing response for `"{REMOTE_BASE}/{subdir}"`
-    /// by `delay` (a slow Cloudreve server listing a big folder).
+    /// (the root for `""`) by `delay` (a slow Cloudreve server listing a big
+    /// folder).
     pub fn slow_down_listing(&self, subdir: &str, delay: Duration) {
-        self.listing_delays.lock().unwrap().insert(format!("{REMOTE_BASE}/{subdir}"), delay);
+        let uri = if subdir.is_empty() { REMOTE_BASE.to_string() } else { format!("{REMOTE_BASE}/{subdir}") };
+        self.listing_delays.lock().unwrap().insert(uri, delay);
     }
 
     /// Total number of `GET /api/v4/file` (listing) requests served so far.
