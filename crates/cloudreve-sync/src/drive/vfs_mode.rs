@@ -122,7 +122,26 @@ pub fn is_clamped(cap: u64) -> bool {
     cap < DEFAULT_CACHE_MAX_BYTES
 }
 
-/// Ensures `mountpoint` exists and is empty. An on-demand drive's
+/// Whether `dir` holds nothing but the small files the OS and office apps
+/// drop into any folder they show (`cloudreve_vfs::junk`: `.DS_Store`,
+/// KDE's `.directory`, ...). Merely opening the drive folder in Finder while
+/// it is not mounted creates one: it must not lock the drive out. They are
+/// left in place, hidden under the mount. Only plain files count: a trash
+/// folder may hold the user's files.
+pub fn is_empty_but_for_os_junk(dir: &Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let junk = entry.file_name().to_str().and_then(cloudreve_vfs::junk::classify)
+            == Some(cloudreve_vfs::junk::JunkKind::LocalOnly);
+        if !junk || !entry.file_type()?.is_file() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Ensures `mountpoint` exists and is empty (see
+/// [`is_empty_but_for_os_junk`]). An on-demand drive's
 /// mountpoint is a pure OS attach target, never a mirror — unlike a
 /// `FullMirror` drive's `sync_path`, nothing is ever written there by this
 /// crate directly, so anything already present is either leftover from a
@@ -143,11 +162,9 @@ fn ensure_mountpoint_ready(mountpoint: &Path) -> Result<()> {
     crate::utils::secure_fs::create_private_dir_all(mountpoint).with_context(|| {
         format!("failed to create the on-demand mountpoint {}", mountpoint.display())
     })?;
-    let has_entries = std::fs::read_dir(mountpoint)
-        .with_context(|| format!("failed to inspect the on-demand mountpoint {}", mountpoint.display()))?
-        .next()
-        .is_some();
-    if has_entries {
+    let ready = is_empty_but_for_os_junk(mountpoint)
+        .with_context(|| format!("failed to inspect the on-demand mountpoint {}", mountpoint.display()))?;
+    if !ready {
         return Err(anyhow::Error::new(MountpointNotEmpty { mountpoint: mountpoint.to_path_buf() }));
     }
     Ok(())
@@ -659,6 +676,31 @@ mod tests {
 
         let err = ensure_mountpoint_ready(base.path()).unwrap_err();
         assert!(err.to_string().contains("not empty"));
+    }
+
+    /// Finder leaves a `.DS_Store` (KDE a `.directory`) in the drive folder
+    /// as soon as it is opened while the drive is not mounted: the drive must
+    /// still mount, and those files stay where they are.
+    #[test]
+    fn os_metadata_alone_does_not_keep_a_drive_from_mounting() {
+        let base = tempfile::tempdir().unwrap();
+        for name in [".DS_Store", ".directory", "._.DS_Store"] {
+            std::fs::write(base.path().join(name), b"view settings").unwrap();
+        }
+        ensure_mountpoint_ready(base.path()).unwrap();
+        assert_eq!(std::fs::read(base.path().join(".DS_Store")).unwrap(), b"view settings");
+    }
+
+    #[test]
+    fn a_real_file_or_a_trash_folder_next_to_os_metadata_still_refuses_the_mount() {
+        for (name, is_dir) in [("notes.txt", false), (".gitignore", false), (".Trash-1000", true), ("._photos", true)] {
+            let base = tempfile::tempdir().unwrap();
+            std::fs::write(base.path().join(".DS_Store"), b"").unwrap();
+            let path = base.path().join(name);
+            if is_dir { std::fs::create_dir(&path).unwrap() } else { std::fs::write(&path, b"mine").unwrap() }
+            let err = ensure_mountpoint_ready(base.path()).unwrap_err();
+            assert!(err.downcast_ref::<MountpointNotEmpty>().is_some(), "{name}: {err:#}");
+        }
     }
 
     /// Review finding 4: `attach` must run `cleanup_stale_mount` BEFORE it

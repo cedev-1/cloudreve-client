@@ -114,7 +114,8 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
 
 ## Mount lifecycle
 
-- `vfs_mode::attach`: clean a stale mount first, then require an empty folder,
+- `vfs_mode::attach`: clean a stale mount first, then require an empty folder
+  (`.DS_Store` and the like aside: they stay, hidden under the mount),
   then (Linux) check `/dev/fuse` and `fusermount3`, then mount.
 - macOS: the server listens on `<cache>/nfs/cloudreve-<random>.sock` (folder
   mode 0700; under the user's temp folder when that path is too long). An NFS
@@ -133,7 +134,7 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
 - macOS mount options: `nobrowse` (no Desktop icon), `locallocks`,
   `actimeo=1`, `nonegnamecache`, soft mount with short timeouts; Spotlight is
   kept off with `.metadata_never_index`.
-- Pause and quit unmount; remove also deletes the cache (after giving running
+- Pause and quit (from the menu, or by SIGTERM/SIGINT) unmount; remove also deletes the cache (after giving running
   uploads up to 20 s). The Linux FUSE session unmounts on drop.
 
 ### When mounting fails
