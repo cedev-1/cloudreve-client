@@ -785,6 +785,12 @@ impl VfsTree {
                 }
             }
         }
+        // Listings under way may have been answered before what was missed.
+        for (dir, flight) in &mut inner.flights {
+            flight.dirty = true;
+            let children = inner.children.get(dir).into_iter().flatten();
+            flight.invalidated.extend(children.filter_map(|child| inner.attrs.get(child)).map(|attr| to_nfc(&attr.name)));
+        }
         let Some(base) = inner.attrs.get(&ROOT).map(|attr| attr.remote_path.clone()) else {
             return Vec::new();
         };
