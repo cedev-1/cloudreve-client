@@ -52,12 +52,21 @@ crates/cloudreve-sync/       the app side
 1. `lookup`/`readdir` list a folder from the server the first time and keep
    the listing for `LISTING_TTL`; a server event for that folder forgets it
    early. A failed listing (offline) keeps serving the last known content.
-2. `open` asks the server for a signed download URL (deferred to the first
-   read that needs the network if that fails, so cached files open offline).
+2. `open` asks the server for nothing; the first read that has to download
+   something asks for a signed download URL, kept for the handle. A cached
+   file therefore opens whatever the network does.
 3. `read` serves 1 MiB blocks from `cache.rs`; missing runs are fetched with
-   ranged GETs (plus readahead). A server that ignores `Range` and answers
-   `200` with the whole file is handled by slicing.
-4. Blocks are keyed by etag: a new version on the server never serves old
+   ranged GETs (plus readahead). Every answer is checked before a byte of it
+   is used: a `206` must carry the asked `Content-Range`, a `200` (a server
+   that ignores `Range`, handled by slicing) the file's exact length.
+   Cloudreve reports an expired URL as a `200` with a JSON body, so anything
+   else gets the URL refreshed once, then fails the read and refreshes the
+   file's attributes. A download silent for 30 s is dropped.
+   Only Cloudreve's own content URLs are moved onto the configured address
+   (`Client::rewrite_url_origin`); S3, OneDrive... links are used as given.
+4. Block lists carry a format version and a checksum per block: entries of an
+   earlier version, or bytes lost in a power cut, are downloaded again.
+5. Blocks are keyed by etag: a new version on the server never serves old
    bytes. The cache is capped (10 GiB, clamped down on a nearly full disk,
    512 MiB floor); open files are pinned; drafts are never evicted.
 

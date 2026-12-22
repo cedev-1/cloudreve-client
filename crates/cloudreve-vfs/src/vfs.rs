@@ -112,26 +112,22 @@ struct OpenFile {
     /// exactly like a POSIX fd's size doesn't change under an `flock`ed
     /// reader either.
     size: u64,
-    /// Signed download URL, fetched once per handle and reused across
-    /// every read. Replaced in place (not just on the next `open`) the one
-    /// time a request comes back 403: the URL can expire mid-session, and
+    /// Signed download URL, fetched by the first read that has to download
+    /// something and reused by every later one (see [`current_url`]). A file
+    /// whose blocks are all cached therefore opens and reads without the
+    /// network. Replaced in place (not just on the next `open`) when an
+    /// answer is not the file: the URL can expire mid-session, and
     /// re-opening the file just to keep reading would be a surprising
     /// frontend-visible failure for something recoverable in one retry.
     ///
-    /// `None` — an honest absence, not a dummy empty string — for a handle
-    /// that never needs one at all: a brand-new local-only file (`create`)
-    /// with no remote counterpart yet, or any handle opened on a path that
-    /// already has an active draft (Task 9's promoted fix). Both read
-    /// exclusively from the draft (see `Vfs::read`) and so never reach
-    /// `fetch_range_with_retry`, the only consumer of this field. Should
-    /// such a handle OUTLIVE its draft (the upload landed and removed it),
-    /// reads fail loudly with [`StaleHandleError`] rather than falling
+    /// Stays `None` for a handle opened on a draft (or a file just
+    /// `create`d): it reads exclusively from the draft (see `Vfs::read`).
+    /// Should such a handle OUTLIVE its draft (the upload landed and removed
+    /// it), reads fail loudly with [`StaleHandleError`] rather than falling
     /// through to the (purged) block cache — see `Vfs::read`.
     download_url: RwLock<Option<String>>,
     /// Opened while a draft existed (or created here): its bytes were the
     /// draft's, never the server's — see the stale-handle check in `read`.
-    /// Distinct from `download_url` being `None`, which can also mean
-    /// `open` could not get a URL (offline).
     opened_on_draft: bool,
 }
 
@@ -997,12 +993,13 @@ impl Vfs {
         self.refuse_local_only_junk.store(true, Ordering::Relaxed);
     }
 
-    /// Opens a node for reading: resolves its signed download URL once and
-    /// retains its cache entry so it can never be evicted while the handle
-    /// is live — even if this is the file's very first open and nothing
-    /// has been downloaded for it yet (see `BlockCache::retain`). `node`
-    /// must already be known to the tree (from an earlier `readdir`/
-    /// `lookup`) and must not be a directory.
+    /// Opens a node for reading, without asking the server for anything but
+    /// the attributes of a file known to have changed: retains its cache
+    /// entry so it can never be evicted while the handle is live — even if
+    /// this is the file's very first open and nothing has been downloaded
+    /// for it yet (see `BlockCache::retain`). `node` must already be known
+    /// to the tree (from an earlier `readdir`/`lookup`) and must not be a
+    /// directory.
     pub async fn open(&self, node: NodeId) -> Result<FileHandle> {
         // D10 (phase 4, outermost lock — see `namespace_lock`'s field doc):
         // held `read()` across this ENTIRE call, including registration at
@@ -1065,33 +1062,9 @@ impl Vfs {
 
         self.cache.lock().await.retain(&key);
 
-        // Task 9 (promoted fix): a path with an active draft is always read
-        // straight from that draft (see `read`), never through
-        // `fetch_range_with_retry` — so a handle opened on one never needs
-        // a download URL at all. Fetching one unconditionally used to fail
-        // outright for a LOCAL-ONLY file (`create`, empty `etag`/
-        // `base_etag`): the server has never heard of a path that has never
-        // been uploaded, so there was nothing for the fetch to resolve.
-        // Skipping it here also removes the only fallible step that used to
-        // stand between "a draft exists" and the `Pending` -> `Editing`
-        // flip just below — see that block's doc for why the ordering
-        // concern from review finding 1 (Task 8) no longer applies.
+        // A path with an active draft is always read straight from that
+        // draft (see `read`).
         let has_draft = self.drafts.lock().await.state(&attr.remote_path).is_some();
-        // Offline: a file whose blocks are already cached must still open
-        // (its reads never need a URL). On failure the URL is fetched later,
-        // by the first read that actually has to download something —
-        // which then fails with the real error.
-        let download_url = if has_draft {
-            None
-        } else {
-            match fetch_download_url(&self.client, &key).await {
-                Ok(url) => Some(url),
-                Err(err) => {
-                    tracing::warn!(remote_path = %key.remote_path, err = %format!("{err:#}"), "vfs: no download url at open, deferring to the first read");
-                    None
-                }
-            }
-        };
 
         // Task 8: a reopen within the write-back debounce window cancels
         // it and puts the draft back into `Editing` — the whole point of
@@ -1103,21 +1076,9 @@ impl Vfs {
         // and is legitimately parked `Pending` for a manual retry, must be
         // left alone — reopening it to look at its bytes (D3) must not
         // silently un-park it.
-        //
-        // Review finding 1 (Task 8) originally required this block to run
-        // only AFTER a fallible `fetch_download_url` immediately above, so
-        // a failed reopen (e.g. offline) could never strand the draft in
-        // `Editing` with no timer and no handle to ever close it again —
-        // `retry_pending_uploads` only re-arms `Pending` drafts, so an
-        // acknowledged save would otherwise never reach the server even
-        // after reconnecting. Task 9's fix above removes that hazard by
-        // construction rather than by position: this block only ever runs
-        // when `has_draft` is true (`state(..)` must be `Some` to match
-        // `Pending` below), and `has_draft` true is exactly the branch that
-        // skips the fetch entirely. There is no fallible network step left
-        // anywhere between "a draft exists" and this flip, so "an
-        // acknowledged save always eventually uploads" now holds
-        // unconditionally, not merely because of where this code sits.
+        // Nothing fallible but local disk work happens in this call, so a
+        // reopen can never strand the draft in `Editing` with no timer and
+        // no handle to ever close it again.
         {
             let mut drafts = self.drafts.lock().await;
             if let Some(DraftState::Pending) = drafts.state(&attr.remote_path) {
@@ -1169,7 +1130,7 @@ impl Vfs {
         }
 
         let open_file =
-            Arc::new(OpenFile { key, size: attr.size, download_url: RwLock::new(download_url), opened_on_draft: has_draft });
+            Arc::new(OpenFile { key, size: attr.size, download_url: RwLock::new(None), opened_on_draft: has_draft });
 
         let handle_id = self.next_handle.fetch_add(1, Ordering::SeqCst);
         self.open_files.write().await.insert(handle_id, open_file);
@@ -1202,9 +1163,8 @@ impl Vfs {
             }
         }
 
-        // No draft + no download URL: this handle was opened while a draft
-        // existed (see `download_url`'s field doc) and that draft has since
-        // uploaded and been removed. Its frozen key/size describe a version
+        // No draft any more: this handle was opened while a draft existed
+        // and that draft has since uploaded and been removed. Its frozen key/size describe a version
         // of the file that no longer exists anywhere reachable — the
         // upload's success purged the pre-upload blocks, and the handle has
         // no URL to refetch with. Fail loudly with the distinct error
@@ -1578,8 +1538,6 @@ impl Vfs {
 
         let key = FileKey { remote_path: attr.remote_path.clone(), etag: String::new() };
         self.cache.lock().await.retain(&key);
-        // No remote counterpart exists yet, so there is nothing to fetch a
-        // download URL for — see `download_url`'s field doc.
         let open_file = Arc::new(OpenFile { key, size: 0, download_url: RwLock::new(None), opened_on_draft: true });
         let handle_id = self.next_handle.fetch_add(1, Ordering::SeqCst);
         self.open_files.write().await.insert(handle_id, open_file);
@@ -2828,31 +2786,36 @@ async fn fetch_range_with_retry(
     start: u64,
     end: u64,
 ) -> Result<Bytes> {
-    // `None`: `open` could not get a URL (offline), or never asked for one.
-    // Drafted/local-only reads never get here (they read the draft).
-    let cached_url = of.download_url.read().await.clone();
-    let url = match cached_url {
-        Some(url) => url,
-        None => {
-            let url = fetch_download_url(client, &of.key).await?;
-            *of.download_url.write().await = Some(url.clone());
-            url
-        }
-    };
+    let url = current_url(client, of, None).await?;
     let reason = match fetch_range_with_backoff(http, &url, start, end, of.size).await? {
         FetchOutcome::Data(bytes) => return Ok(bytes),
         FetchOutcome::Unusable(reason) => reason,
     };
     tracing::debug!(remote_path = %of.key.remote_path, %reason, "vfs: refreshing a download url");
 
-    let fresh = fetch_download_url(client, &of.key)
-        .await
-        .context("failed to refresh an expired download URL")?;
-    *of.download_url.write().await = Some(fresh.clone());
+    let fresh = current_url(client, of, Some(&url)).await.context("failed to refresh an expired download URL")?;
     match fetch_range_with_backoff(http, &fresh, start, end, of.size).await? {
         FetchOutcome::Data(bytes) => Ok(bytes),
         FetchOutcome::Unusable(reason) => Err(anyhow::Error::new(ContentMismatchError(reason))),
     }
+}
+
+/// The handle's download URL, fetching one if it has none or only the
+/// `rejected` one. The lock is held across the request: parallel reads (and
+/// the readahead behind them) wait for one URL instead of each asking for
+/// their own.
+async fn current_url(client: &cloudreve_api::Client, of: &OpenFile, rejected: Option<&str>) -> Result<String> {
+    let usable = |url: &Option<String>| url.clone().filter(|url| Some(url.as_str()) != rejected);
+    if let Some(url) = usable(&*of.download_url.read().await) {
+        return Ok(url);
+    }
+    let mut slot = of.download_url.write().await;
+    if let Some(url) = usable(&slot) {
+        return Ok(url);
+    }
+    let url = fetch_download_url(client, &of.key).await?;
+    *slot = Some(url.clone());
+    Ok(url)
 }
 
 /// Performs one ranged GET with up to [`FETCH_RETRIES`] attempts total,
