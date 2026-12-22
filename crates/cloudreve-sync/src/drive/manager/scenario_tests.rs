@@ -622,3 +622,91 @@ async fn a_failed_resume_can_be_retried_and_does_not_stop_the_other_drives() {
     let later = app.dir().join("later.txt");
     until("the drive to sync again", || later.exists()).await;
 }
+
+// ------------------------- a local file never synced, met by a transfer
+
+/// A file appears on the web under a name an unsynced local file has: the
+/// download must not replace the local one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_never_replaces_a_local_file_it_does_not_know() {
+    let (app, id) = synced().await;
+    let mount = app.manager.get_drive(&id).await.unwrap();
+    *mount.fs_watcher_for_tests().lock().await = None;
+    let path = app.write("new.txt", b"written here");
+    app.cloud.put("new.txt", b"added on the web");
+
+    // What a server event queues.
+    mount.task_queue.enqueue(crate::tasks::TaskPayload::download(&path)).await.unwrap();
+    app.idle(&id).await;
+
+    assert_eq!(app.read("new.txt"), b"written here");
+    assert_eq!(app.conflicts(&id), vec![path.to_str().unwrap()]);
+    app.resolve(&id, &path, ConflictResolution::KeepRemote).await;
+    assert_eq!(app.read("new.txt"), b"added on the web");
+}
+
+/// The other way round: the upload of a new file finds the name taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_never_replaces_a_server_file_it_does_not_know() {
+    let (app, id) = synced().await;
+    let mount = app.manager.get_drive(&id).await.unwrap();
+    *mount.fs_watcher_for_tests().lock().await = None;
+    for (name, local) in [("new.txt", &b"written here"[..]), ("empty.txt", &b""[..])] {
+        app.cloud.put(name, b"added on the web");
+        let path = app.write(name, local);
+
+        mount.task_queue.enqueue(crate::tasks::TaskPayload::upload(&path)).await.unwrap();
+        app.idle(&id).await;
+
+        assert_eq!(app.cloud.content(name).unwrap(), b"added on the web", "{name}");
+        assert_eq!(app.read(name), local, "{name}");
+        assert!(app.conflicts(&id).contains(&path.to_str().unwrap().to_string()), "{name}: the user is not asked");
+    }
+    assert_eq!(app.cloud.writes(), Vec::<String>::new());
+}
+
+/// An upload that landed, but whose confirmation never came back: the same
+/// file on both sides is not a conflict.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_file_met_by_an_upload_or_a_download_is_adopted() {
+    let (app, id) = synced().await;
+    let mount = app.manager.get_drive(&id).await.unwrap();
+    *mount.fs_watcher_for_tests().lock().await = None;
+    for (name, upload) in [("up.txt", true), ("down.txt", false)] {
+        app.cloud.put(name, b"the same on both sides");
+        let path = app.write(name, b"the same on both sides");
+        let task = if upload { crate::tasks::TaskPayload::upload(&path) } else { crate::tasks::TaskPayload::download(&path) };
+
+        mount.task_queue.enqueue(task).await.unwrap();
+        app.idle(&id).await;
+
+        let row = app.manager.inventory.query_by_path(path.to_str().unwrap()).unwrap().expect("tracked");
+        assert_eq!(row.etag, app.cloud.etag(name));
+    }
+    assert!(app.conflicts(&id).is_empty());
+    assert_eq!(app.cloud.writes(), Vec::<String>::new());
+}
+
+/// The user saves a file while a new version of it, or a first one, is
+/// coming in: what they just wrote is not replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_saved_during_its_download_is_not_replaced() {
+    let (app, id) = synced().await;
+    let mount = app.manager.get_drive(&id).await.unwrap();
+    *mount.fs_watcher_for_tests().lock().await = None;
+    app.cloud.put("a.txt", b"a new version from the web");
+    app.cloud.put("fresh.txt", b"a new file from the web");
+    app.cloud.delay_downloads(Duration::from_secs(2));
+
+    for name in ["a.txt", "fresh.txt"] {
+        mount.task_queue.enqueue(crate::tasks::TaskPayload::download(app.dir().join(name))).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    app.write("a.txt", b"saved just now, here");
+    app.write("fresh.txt", b"created just now, here");
+    app.idle(&id).await;
+
+    assert_eq!(app.read("a.txt"), b"saved just now, here");
+    assert_eq!(app.read("fresh.txt"), b"created just now, here");
+    assert_eq!(app.conflicts(&id).len(), 2);
+}

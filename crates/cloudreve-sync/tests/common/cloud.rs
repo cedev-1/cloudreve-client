@@ -37,6 +37,7 @@ struct State {
     /// Bytes served by the download endpoint.
     served: usize,
     downloads_fail: bool,
+    download_delay: Duration,
 }
 
 impl State {
@@ -153,6 +154,11 @@ impl FakeCloud {
     pub fn fail_downloads(&self, fail: bool) {
         self.state.lock().unwrap().downloads_fail = fail;
     }
+
+    /// Every download takes this long to answer.
+    pub fn delay_downloads(&self, delay: Duration) {
+        self.state.lock().unwrap().download_delay = delay;
+    }
 }
 
 fn respond(state: &Mutex<State>, base: &str, req: &Request) -> ResponseTemplate {
@@ -174,7 +180,7 @@ fn respond(state: &Mutex<State>, base: &str, req: &Request) -> ResponseTemplate 
                 let b: usize = b.parse().unwrap_or(usize::MAX).min(file.content.len().checked_sub(1)?);
                 (a <= b).then_some((a, b))
             });
-            return match range {
+            let answer = match range {
                 Some((a, b)) => {
                     st.served += b + 1 - a;
                     ResponseTemplate::new(206)
@@ -186,6 +192,7 @@ fn respond(state: &Mutex<State>, base: &str, req: &Request) -> ResponseTemplate 
                     ResponseTemplate::new(200).set_body_bytes(file.content)
                 }
             };
+            return answer.set_delay(st.download_delay);
         }
         return ResponseTemplate::new(404);
     };

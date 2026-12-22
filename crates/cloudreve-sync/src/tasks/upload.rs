@@ -14,7 +14,7 @@ use cloudreve_api::{
     ApiError, Client,
     api::ExplorerApi,
     error::ErrorCode,
-    models::explorer::{CreateFileService, FileResponse, FileUpdateService, file_type},
+    models::explorer::{CreateFileService, FileResponse, FileUpdateService, file_type, metadata::UPLOAD_SESSION_ID},
 };
 use dashmap::DashMap;
 use tokio_util::sync::CancellationToken;
@@ -22,6 +22,17 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::types::TaskProgress;
+use super::untracked;
+
+/// The server refused because a file already has this name.
+fn is_name_taken(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ApiError>(),
+            Some(ApiError::ApiError { code, .. }) if *code == ErrorCode::ObjectExisted as i32
+        )
+    })
+}
 
 pub struct InMemoryProgressReporter {
     task_id: String,
@@ -167,7 +178,48 @@ impl<'a> UploadTask<'a> {
             (false, false, _) => self.upload_file_with_uploader().await,
         };
 
+        // The name is taken by a file this computer never saw: not this
+        // upload's to replace.
+        let name_taken = upload_res.as_ref().is_err_and(is_name_taken);
+        if name_taken && self.inventory_meta.is_none() && !self.task.payload.force_override {
+            return self.settle_untracked(upload_res).await;
+        }
+
         self.handle_error(upload_res).await
+    }
+
+    /// Adopts the server's file if it is this one (an upload that landed
+    /// without its answer), else leaves the choice to the user.
+    async fn settle_untracked(&mut self, refused: Result<()>) -> Result<()> {
+        let local_path = self.task.payload.local_path.clone();
+        let uri = local_path_to_cr_uri(local_path.clone(), self.sync_path.clone(), self.remote_base.clone())
+            .context("failed to compute remote URI")?
+            .to_string();
+        let remote = self.remote_info(uri.clone()).await?;
+        let uploading = remote.metadata.as_ref().is_some_and(|m| m.contains_key(UPLOAD_SESSION_ID));
+        if remote.file_type == file_type::FOLDER || uploading {
+            return refused;
+        }
+        let same = untracked::is_same_file(&self.cr_client, &local_path, &uri, &remote).await?;
+        let drive = Uuid::from_str(self.drive_id).context("invalid drive_id")?;
+        untracked::track(&self.inventory, drive, &local_path, &remote, same)?;
+        if !same {
+            warn!(target: "tasks::upload", task_id = %self.task.task_id, path = %local_path.display(), "Conflict detected: the server has another file under this name");
+            send_conflict_toast(self.drive_id, &local_path, None);
+        }
+        Ok(())
+    }
+
+    async fn remote_info(&self, uri: String) -> Result<FileResponse> {
+        self.cr_client
+            .get_file_info(&cloudreve_api::models::explorer::GetFileInfoService {
+                uri: Some(uri),
+                id: None,
+                extended: None,
+                folder_summary: None,
+            })
+            .await
+            .context("failed to get remote file info")
     }
 
     async fn handle_error(&mut self, r: Result<()>) -> Result<()> {
@@ -271,42 +323,7 @@ impl<'a> UploadTask<'a> {
             Arc::clone(&self.notifier),
         );
 
-        let upload_result = uploader.upload(params.clone(), progress).await;
-
-        match upload_result {
-            Err(e) if e.chain().any(|cause| {
-                matches!(
-                    cause.downcast_ref::<ApiError>(),
-                    Some(ApiError::ApiError { code, .. })
-                        if *code == ErrorCode::ObjectExisted as i32
-                )
-            }) => {
-                tracing::info!(
-                    target: "tasks::upload",
-                    task_id = %self.task.task_id,
-                    path = %self.task.payload.local_path_display(),
-                    "File already exists on server, retrying with overwrite"
-                );
-                let retry_params = UploadParams {
-                    overwrite: true,
-                    ..params
-                };
-                let retry_progress = InMemoryProgressReporter::new(
-                    self.task.task_id.clone(),
-                    Arc::clone(&self.progress_map),
-                    Arc::clone(&self.notifier),
-                );
-                let retry_config = UploaderConfig::default();
-                let retry_uploader = Uploader::new(
-                    self.cr_client.clone(),
-                    self.inventory.clone(),
-                    retry_config,
-                ).with_cancel_token(self.cancel_token.clone());
-                retry_uploader.upload(retry_params, retry_progress).await.context("upload failed (retry with overwrite)")?;
-            }
-            Err(e) => return Err(e).context("upload failed"),
-            Ok(()) => {}
-        }
+        uploader.upload(params, progress).await.context("upload failed")?;
 
         self.finalize_upload().await
     }
@@ -318,16 +335,7 @@ impl<'a> UploadTask<'a> {
             self.remote_base.clone(),
         ).context("failed to compute remote URI")?.to_string();
 
-        let file_info = self.cr_client
-            .get_file_info(&cloudreve_api::models::explorer::GetFileInfoService {
-                uri: Some(uri),
-                id: None,
-                extended: None,
-                folder_summary: None,
-            })
-            .await
-            .context("failed to get file info after upload")?;
-
+        let file_info = self.remote_info(uri).await.context("upload done, but not confirmed")?;
         self.file_uploaded(&file_info)
     }
 

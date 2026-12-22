@@ -447,6 +447,13 @@ impl Mount {
         Ok(())
     }
 
+    /// Test-only: lets a test stop the watcher, to be the only one queueing
+    /// tasks.
+    #[cfg(test)]
+    pub(crate) fn fs_watcher_for_tests(&self) -> &Mutex<Option<FsWatcher>> {
+        &self.fs_watcher
+    }
+
     /// See `drive::sync_root`.
     pub(crate) async fn check_sync_root(&self) -> Result<()> {
         let (sync_path, known) = {

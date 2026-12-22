@@ -417,9 +417,13 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
             // the user picks one, as for an edit on both sides.
             (false, true, true) => {
                 if let (Some(rf), Some(uuid)) = (remote_map.get(rel), drive_uuid) {
+                    // The server has no content to compare with yet: this
+                    // file's own upload most of the time.
+                    if is_uploading(rf) {
+                        continue;
+                    }
                     let local_size = std::fs::metadata(&local_path).ok().map(|m| m.len());
-                    // A listed size is final only once the upload is done.
-                    let differs = !is_uploading(rf) && local_size.is_some_and(|len| len != rf.size as u64);
+                    let differs = local_size.is_some_and(|len| len != rf.size as u64);
                     let parse_ts = |s: &str| -> i64 {
                         chrono::DateTime::parse_from_rfc3339(s).map(|dt| dt.timestamp()).unwrap_or(0)
                     };
