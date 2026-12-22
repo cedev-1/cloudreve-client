@@ -19,5 +19,6 @@ keeps the network out, not other local processes (another account, a sandboxed a
 | Connections stop when their listener is dropped (its task aborted) instead of serving forever from detached tasks | `src/tcp.rs` |
 | `Invalid Mount Version` logged at debug (mount_nfs probes MOUNT v1 on every mount); `Accepting connection` at debug | `src/mount_handlers.rs`, `src/tcp.rs` |
 | Unix socket listener (`NFSTcpListener::bind_unix`), so the mount is not reachable from other accounts; each connection gets its own name for retransmission tracking | `src/tcp.rs` |
+| A message is at most 2 MiB (upstream allocated up to 2 GiB from an unauthenticated header) and at most 64 connections are served at once; beyond either, the connection closes | `src/rpcwire/messages.rs`, `src/tcp.rs` |
 
 The random handle generation uses upstream's own `bind_with_generation`.

@@ -9,6 +9,10 @@ use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info};
 
+// Cloudreve fork: how many connections are served at once; the kernel uses
+// one per mount.
+const MAX_CONNECTIONS: usize = 64;
+
 // Cloudreve fork: see `handle_forever`.
 // Same values on macOS and Linux.
 const EMFILE: i32 = 24;
@@ -98,7 +102,9 @@ where
                         return Ok(());
                     }
                     Ok(n) => {
-                        let _ = socksend.write_all(&buf[..n]).await;
+                        // Cloudreve fork: an error means the message handler
+                        // gave up on this connection (upstream ignored it).
+                        socksend.write_all(&buf[..n]).await?;
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     Err(e) => {
@@ -366,6 +372,7 @@ impl<T: NfsFileSystem + 'static> NFSTcp for NFSTcpListener<T> {
         .run();
         tokio::spawn(cleaner_future);
 
+        let places = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
         loop {
             // Cloudreve fork: upstream returned on the first accept error,
             // silently killing the server — EMFILE (a GUI app starts with
@@ -386,6 +393,10 @@ impl<T: NfsFileSystem + 'static> NFSTcp for NFSTcpListener<T> {
                     continue;
                 }
             };
+            let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
+                debug!("refusing a connection: {MAX_CONNECTIONS} are open already");
+                continue;
+            };
             let context = RPCContext {
                 local_port: self.port,
                 client_addr,
@@ -401,6 +412,7 @@ impl<T: NfsFileSystem + 'static> NFSTcp for NFSTcpListener<T> {
             debug!("Accepting socket {:?}", context);
             let mut closed = self.closed.subscribe();
             tokio::spawn(async move {
+                let _place = place;
                 let serve = async {
                     match socket {
                         Socket::Tcp(socket) => {

@@ -33,6 +33,10 @@ impl PackedRpcMessage {
     }
 }
 
+/// Cloudreve fork: the largest message accepted, all fragments together. The
+/// biggest legitimate one is a WRITE of `wtmax` (1 MiB) plus its headers.
+const MAX_MESSAGE_LENGTH: usize = 2 * 1024 * 1024;
+
 /// Contains collected RPC message fragments without their headers.
 #[derive(Default, Debug)]
 pub struct IncompleteRpcMessage(Vec<u8>);
@@ -44,6 +48,11 @@ impl IncompleteRpcMessage {
         let header: fragment_header = header_buf.into();
         let prev_length = self.0.len();
         let fragment_length = header.fragment_length() as usize;
+        // Cloudreve fork: upstream allocated whatever the header announced
+        // (up to 2 GiB), before knowing anything about the caller.
+        if prev_length + fragment_length > MAX_MESSAGE_LENGTH {
+            bail!("RPC message longer than {MAX_MESSAGE_LENGTH} bytes");
+        }
         self.0.resize(prev_length + fragment_length, 0);
         input.read_exact(&mut self.0[prev_length..]).await?;
 

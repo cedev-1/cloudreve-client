@@ -306,3 +306,79 @@ async fn connections_close_when_the_server_is_stopped() {
     );
     assert!(!answered, "a connection outlived its server");
 }
+
+/// Whether the server closed `sock` within 3 s.
+async fn closed(sock: &mut TcpStream) -> bool {
+    let mut byte = [0u8; 1];
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), sock.read(&mut byte)).await,
+        Ok(Ok(0) | Err(_))
+    )
+}
+
+/// Any local process — a web page's `fetch()` to the port, whose "GET /"
+/// reads as a 1.19 GB fragment — could make the app allocate gigabytes
+/// before saying who it is.
+#[tokio::test]
+async fn a_message_announcing_more_than_a_write_can_hold_closes_the_connection() {
+    let (_env, _vfs, port, _server) = server().await;
+    let mut sock = connect(port).await;
+    sock.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
+    assert!(closed(&mut sock).await, "the server kept waiting for 1.19 GB");
+}
+
+/// The limit is on the whole message, not on each fragment of it.
+#[tokio::test]
+async fn a_message_growing_too_big_fragment_by_fragment_closes_the_connection() {
+    let (_env, _vfs, port, _server) = server().await;
+    let mut sock = connect(port).await;
+    let fragment = vec![0u8; 512 * 1024];
+    for _ in 0..8 {
+        // Not the last fragment: the high bit stays clear.
+        let sent = async {
+            sock.write_all(&(fragment.len() as u32).to_be_bytes()).await?;
+            sock.write_all(&fragment).await
+        }
+        .await;
+        if sent.is_err() {
+            return; // closed already
+        }
+    }
+    assert!(closed(&mut sock).await, "4 MiB of one message were accepted");
+}
+
+/// A 1 MiB WRITE, the largest the mount negotiates, is under the limit.
+#[tokio::test]
+async fn a_full_size_write_is_accepted() {
+    let (_env, _vfs, port, _server) = server().await;
+    let mut sock = connect(port).await;
+    let (fh, _) = mnt(&mut sock, Cred::Unix(me())).await.unwrap();
+    let mut a = Vec::new();
+    put_opaque(&mut a, &fh); // the root: not a file, but the call is read whole
+    put_u32(&mut a, 0);
+    put_u32(&mut a, 0); // offset
+    put_u32(&mut a, 1024 * 1024);
+    put_u32(&mut a, 2); // FILE_SYNC
+    put_opaque(&mut a, &vec![7u8; 1024 * 1024]);
+    let r = rpc(&mut sock, call(0, NFS_PROGRAM, 3, 7, Cred::Unix(me()), &a)).await;
+    assert!(r.accepted && r.accept_stat == 0);
+}
+
+/// Each connection costs buffers: a process opening them without end must
+/// not drain the app. Closing some makes room again.
+#[tokio::test]
+async fn connections_are_limited_and_their_places_are_freed() {
+    let (_env, _vfs, port, _server) = server().await;
+    let mut hoard = Vec::new();
+    for _ in 0..100 {
+        hoard.push(connect(port).await);
+    }
+    let mut extra = hoard.pop().unwrap();
+    assert!(closed(&mut extra).await, "the 100th connection is still open");
+
+    drop(hoard);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let mut sock = connect(port).await;
+    let r = rpc(&mut sock, call(9, NFS_PROGRAM, 3, 0, Cred::Null, &[])).await;
+    assert!(r.accepted && r.accept_stat == 0);
+}
