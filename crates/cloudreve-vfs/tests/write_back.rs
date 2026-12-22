@@ -1677,31 +1677,12 @@ async fn a_panic_during_upload_does_not_leak_in_flight_tracking() {
     );
 }
 
-/// R3 (phase 4 task 3, routed from the task 2 re-review): the plain
-/// (non-conflict) upload path in `WriteBackQueue::process` used to have no
-/// terminal/adaptive handling for Cloudreve's `ObjectExisted` (40004) at
-/// all — R1 and R2 closed the two known doors into "a plain upload runs
-/// overwrite=false against a uri that already exists", but a THIRD,
-/// residual door stays open even with both fixed: the destination gets
-/// created remotely by someone else inside the listing-TTL window between
-/// `Vfs::create`'s own EEXIST check (which only sees a locally-cached,
-/// possibly stale listing) and the eventual, debounced upload. This test
-/// exercises exactly that residual door, independent of R1/R2's rename
-/// machinery entirely: `create()` sees nothing at the name (empty local
-/// listing), the draft begins with an empty `base_etag` (D5's conflict
-/// check never even runs for it), and only AFTER `close()` arms the
-/// debounce does the mock's listing start reporting a real file already at
-/// that exact name — simulating the server-side race. Before this fix, the
-/// eventual upload's `overwrite=false` request was refused with 40004,
-/// exhausted its full transient-retry budget retrying the IDENTICAL
-/// request, and parked the draft `Pending` with `UploadFailed{will_retry:
-/// true}` — forever, since nothing about the identical retry could ever
-/// succeed. The fix (controller ruling: prefer landing the bytes) re-runs
-/// the adoption logic inline: resolves what's ACTUALLY at the path now,
-/// adopts its etag, and retries once as an ordinary overwrite-in-place —
-/// the bytes land, `UploadSucceeded` fires, in bounded time.
+/// Someone else puts a file under the same name on the server between
+/// `create` finding the name free and this draft's upload. Theirs is not
+/// ours to replace: the draft goes up next to it as a conflict copy, once,
+/// without retrying a request that can only be refused again.
 #[tokio::test]
-async fn a_residual_40004_on_a_plain_upload_settles_via_adoption_not_endless_retry() {
+async fn a_file_created_on_both_sides_keeps_both_versions() {
     let env = VfsTestEnv::new().await;
     env.expect_uploads().await;
     env.set_remote_files(vec![]).await; // nothing at all when `create()` runs.
@@ -1716,42 +1697,30 @@ async fn a_residual_40004_on_a_plain_upload_settles_via_adoption_not_endless_ret
     let (_node, h) = vfs.create(root, "raced.txt").await.unwrap();
     let local_bytes = b"local draft bytes".to_vec();
     vfs.write(h, 0, &local_bytes).await.unwrap();
-    vfs.close(h).await.unwrap(); // Pending, debounce armed, base_etag == "".
-
-    // The residual race: the server gets a same-named file from somewhere
-    // else (another client, another device) in the window before this
-    // draft's own upload attempt runs.
-    env.set_remote_files(vec![remote_file("raced.txt", 5, "server-side-etag")]).await;
+    // Same size on purpose: only the content tells the two apart.
+    env.add_remote_file("raced.txt", b"their other bytes".to_vec(), "server-side-etag").await;
+    vfs.close(h).await.unwrap();
 
     let events = collect_events(&mut rx, 2).await;
-    match &events[..] {
-        [VfsEvent::UploadQueued { remote_path: q }, terminal] => {
-            assert!(q.ends_with("raced.txt"));
-            assert!(
-                matches!(terminal, VfsEvent::UploadSucceeded { .. }),
-                "a residual 40004 on a plain upload must settle via adoption (UploadSucceeded), \
-                 never park as UploadFailed{{will_retry:true}} to retry an identical doomed \
-                 request forever — got: {terminal:?}"
-            );
+    let copy = match &events[..] {
+        [VfsEvent::UploadQueued { .. }, VfsEvent::ConflictSaved { original, conflict_copy }] => {
+            assert_eq!(original, &uri_of("raced.txt"));
+            conflict_copy.clone()
         }
-        other => panic!("expected [Queued, Succeeded], got {other:?}"),
-    }
-
+        other => panic!("expected [Queued, ConflictSaved], got {other:?}"),
+    };
     vfs.wait_for_writeback_idle().await;
-    assert_eq!(
-        env.uploaded_content("raced.txt"),
-        Some(local_bytes),
-        "the draft's real bytes must actually land on the server, adopted onto the \
-         destination's current identity"
-    );
+    assert_eq!(env.uploaded_content(copy.rsplit('/').next().unwrap()), Some(local_bytes));
+    assert_eq!(env.uploaded_content("raced.txt"), None, "their file was overwritten");
+    assert_eq!(env.remote_entry(&uri_of("raced.txt")), Some((17, "server-side-etag".to_string())));
+    assert_eq!(env.upload_session_count(), 2, "one refused, one for the copy");
+    assert_eq!(vfs.unsynced_file_count().await, 0);
 }
 
-/// R3's disclosed fallback: when the 40004 destination resolves to a
-/// DIRECTORY, adoption is unsound (this facade never deletes a directory
-/// to make room for a file), so the controller ruling's fallback applies —
-/// a single terminal `UploadFailed{will_retry:false}`, never a retry of the
-/// identical doomed request, and never adoption either (which would be
-/// nonsensical for a directory).
+/// When a FOLDER took the name instead (this facade never deletes a
+/// directory to make room for a file): a single terminal
+/// `UploadFailed{will_retry:false}`, never a retry of the identical doomed
+/// request.
 #[tokio::test]
 async fn a_residual_40004_against_a_directory_settles_as_a_terminal_failure() {
     let env = VfsTestEnv::new().await;
@@ -1778,8 +1747,8 @@ async fn a_residual_40004_against_a_directory_settles_as_a_terminal_failure() {
             assert!(remote_path.ends_with("raced-dir"));
             assert!(
                 !will_retry,
-                "adoption is unsound against a directory — this must be the controller ruling's \
-                 disclosed terminal fallback, not an endless identical-request retry loop"
+                "a retry can only be refused again: this must not be an endless \
+                 identical-request loop"
             );
         }
         other => panic!("expected [Queued, Failed{{will_retry:false}}], got {other:?}"),

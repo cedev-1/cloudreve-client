@@ -861,6 +861,19 @@ impl Drop for RunGuard<'_> {
     }
 }
 
+/// How far one cycle's upload got.
+enum Attempt {
+    /// Every byte acknowledged, not confirmed yet (`confirm_upload`).
+    Sent { uri: String, copy: bool },
+    /// On the server, in place.
+    Landed { etag: String },
+    /// On the server, as a conflict copy at `uri`.
+    Copied { uri: String },
+    /// `terminal`: trying again cannot help. `copy`: while uploading a
+    /// conflict copy.
+    Failed { err: anyhow::Error, terminal: bool, copy: bool },
+}
+
 /// Cancels an [`Uploader`]'s chunk workers when dropped — a no-op once its
 /// upload has returned.
 struct CancelOnDrop<'a>(&'a Uploader);
@@ -1063,23 +1076,23 @@ impl WriteBackQueue {
 
     /// End of a cycle whose file was deleted mid-upload (see
     /// [`Self::discard_in_flight`]): best-effort removal of what the upload
-    /// may have created at `uploaded_uri`, then `UploadCancelled`.
-    async fn finish_discarded(&self, remote_path: &str, uploaded_uri: &str) {
+    /// created at `uploaded_uri`, if anything, then `UploadCancelled`.
+    async fn finish_discarded(&self, remote_path: &str, uploaded_uri: Option<&str>) {
         use cloudreve_api::api::ExplorerApi;
-        if let Err(err) = self
-            .client
-            .delete_files(&cloudreve_api::models::explorer::DeleteFileService {
-                uris: vec![uploaded_uri.to_string()],
-                unlink: None,
-                skip_soft_delete: None,
-            })
-            .await
-        {
-            // Nothing landed (the upload failed before finishing): there
-            // was nothing to delete.
-            tracing::debug!(remote_path, err = %format!("{err:#}"), "writeback: nothing to undo for a file deleted mid-upload");
+        if let Some(uploaded_uri) = uploaded_uri {
+            if let Err(err) = self
+                .client
+                .delete_files(&cloudreve_api::models::explorer::DeleteFileService {
+                    uris: vec![uploaded_uri.to_string()],
+                    unlink: None,
+                    skip_soft_delete: None,
+                })
+                .await
+            {
+                tracing::warn!(remote_path, err = %format!("{err:#}"), "writeback: failed to delete the upload of a file deleted meanwhile");
+            }
+            self.tree.invalidate_path(uploaded_uri).await;
         }
-        self.tree.invalidate_path(uploaded_uri).await;
         self.tree.invalidate_path(remote_path).await;
         let _ = self
             .events
@@ -1340,36 +1353,13 @@ impl WriteBackQueue {
         // future (`shutdown`, see `run`) must also stop those.
         let _cancel_chunks = CancelOnDrop(&uploader);
 
-        // Cycle B (phase-2 debt burn-down): a conflict copy always uploads
-        // with `overwrite=false` (it's assumed to be brand new), so if a
-        // SECOND conflicting edit lands on the SAME file on the SAME day,
-        // its deterministic name collides with the first copy's — the
-        // server refuses with `ObjectExisted`. Only a conflict-copy upload
-        // gets the uniqueness search below; a plain (non-conflict) upload's
-        // `ObjectExisted` goes through R3's adaptive-adoption path instead
-        // (phase 4 task 3, routed from the task 2 re-review) — see
-        // `upload_plain_with_adoption`'s doc.
-        let (last_err, final_uri, terminal) = if conflict_copy.is_some() {
-            let (uri, err) =
-                upload_conflict_copy(&uploader, params, upload_uri.clone(), backoff).await;
-            (err, uri, false)
-        } else {
-            let (err, terminal) =
-                upload_plain_with_adoption(self, remote_path, params, backoff, &uploader).await;
-            (err, upload_uri.clone(), terminal)
-        };
-        // The conflict copy may have been retargeted to a uniqueness-
-        // suffixed name above — the rest of this function (events, tree
-        // invalidation) must refer to wherever it actually landed, not the
-        // deterministic name first guessed.
-        let conflict_copy = conflict_copy.map(|_| final_uri);
-        let uploaded = conflict_copy.clone().unwrap_or(upload_uri);
+        let attempt = self.upload_draft(remote_path, params, conflict_copy.is_some(), &sent, &uploader).await;
 
         // Deleted while this upload ran (`Vfs::unlink`, see
         // `discard_in_flight`): its draft is gone, so there is nothing to
         // settle or retry — only to undo what may have landed.
         if self.is_discarded(remote_path) {
-            self.finish_discarded(remote_path, &uploaded).await;
+            self.undo_discarded(remote_path, attempt, sent.size).await;
             return;
         }
 
@@ -1381,52 +1371,188 @@ impl WriteBackQueue {
 
         // The server acknowledged every chunk; the draft goes away only once
         // it also says the file is there, whole.
-        let confirmed = match last_err {
-            Some(err) => Err(err),
-            None => self.confirm_upload(remote_path, &uploaded, sent.size, backoff).await,
+        let attempt = match attempt {
+            Attempt::Sent { uri, copy } => match self.confirm_upload(remote_path, &uri, sent.size, backoff).await {
+                Ok(_) if copy => Attempt::Copied { uri },
+                Ok(etag) => Attempt::Landed { etag },
+                Err(err) => Attempt::Failed { err, terminal: false, copy },
+            },
+            other => other,
         };
-        if confirmed.is_err() && self.is_discarded(remote_path) {
-            self.finish_discarded(remote_path, &uploaded).await;
+        if matches!(attempt, Attempt::Failed { .. }) && self.is_discarded(remote_path) {
+            self.undo_discarded(remote_path, attempt, sent.size).await;
             return;
         }
 
-        match confirmed {
-            Ok(new_etag) => match conflict_copy {
-                Some(conflict_path) => {
-                    // The original is untouched by design (D5): only
-                    // invalidate both paths so a subsequent lookup sees the
-                    // new copy and refetches the original's now-known-
-                    // divergent state, and drop the draft — its content is
-                    // safe under the copy. UNLESS the draft was written
-                    // again while this upload was in flight: then only the
-                    // snapshot is safe under the copy, and the draft (with
-                    // its acknowledged newer bytes) must survive and re-arm
-                    // — see `settle_uploaded_draft`.
-                    self.tree.invalidate_path(&conflict_path).await;
-                    self.tree.invalidate_path(remote_path).await;
-                    let Some(rearm) = self.settle_uploaded_draft(remote_path, sent.seq, None).await else {
-                        self.finish_discarded(remote_path, &conflict_path).await;
-                        return;
-                    };
-                    tracing::info!(
-                        drive = %self.drive_label(),
-                        original = remote_path,
-                        copy = %conflict_path,
-                        "writeback: changed on the server meanwhile, local version saved as a conflict copy"
-                    );
-                    let _ = self.events.send(crate::vfs::VfsEvent::ConflictSaved {
-                        original: remote_path.to_string(),
-                        conflict_copy: conflict_path,
-                    });
-                    if rearm {
-                        self.arm(remote_path.to_string());
-                    }
+        match attempt {
+            Attempt::Landed { etag } => self.finish_in_place(remote_path, sent, etag, started).await,
+            Attempt::Copied { uri: conflict_path } => {
+                // The original is untouched by design (D5): only
+                // invalidate both paths so a subsequent lookup sees the
+                // new copy and refetches the original's now-known-
+                // divergent state, and drop the draft — its content is
+                // safe under the copy. UNLESS the draft was written
+                // again while this upload was in flight: then only the
+                // snapshot is safe under the copy, and the draft (with
+                // its acknowledged newer bytes) must survive and re-arm
+                // — see `settle_uploaded_draft`.
+                self.tree.invalidate_path(&conflict_path).await;
+                self.tree.invalidate_path(remote_path).await;
+                let Some(rearm) = self.settle_uploaded_draft(remote_path, sent.seq, None).await else {
+                    self.finish_discarded(remote_path, Some(&conflict_path)).await;
+                    return;
+                };
+                tracing::info!(
+                    drive = %self.drive_label(),
+                    original = remote_path,
+                    copy = %conflict_path,
+                    "writeback: changed on the server meanwhile, local version saved as a conflict copy"
+                );
+                let _ = self.events.send(crate::vfs::VfsEvent::ConflictSaved {
+                    original: remote_path.to_string(),
+                    conflict_copy: conflict_path,
+                });
+                if rearm {
+                    self.arm(remote_path.to_string());
                 }
-                None => self.finish_in_place(remote_path, sent, new_etag, started).await,
-            },
-            Err(err) => self.park_failed(remote_path, err, terminal).await,
+            }
+            Attempt::Failed { err, terminal, .. } => self.park_failed(remote_path, err, terminal).await,
+            Attempt::Sent { .. } => unreachable!("resolved by confirm_upload above"),
         }
     }
+
+    /// Sends the draft's bytes: in place, or next to the server's version as
+    /// a conflict copy when `copy` says so — or when the server refuses the
+    /// upload in place because the file there is not the one this draft
+    /// started from: created by someone else since `Vfs::create` found the
+    /// name free (`ObjectExisted`), or changed since the conflict check
+    /// (`StaleVersion`). Someone else's file is never replaced: the only
+    /// drafts allowed to replace a file carry its etag, because they started
+    /// from it or were renamed over it (`Vfs::rename`).
+    ///
+    /// The server's file may also be this very draft, landed by an attempt
+    /// whose answer got lost: `already_landed` tells.
+    async fn upload_draft(
+        &self,
+        remote_path: &str,
+        mut params: UploadParams,
+        copy: bool,
+        sent: &Snapshot,
+        uploader: &Uploader,
+    ) -> Attempt {
+        let backoff = *self.retry_backoff.lock().unwrap();
+        if !copy {
+            let err = match self.retry_upload(remote_path, uploader, &params, backoff).await {
+                Ok(()) => return Attempt::Sent { uri: params.remote_uri, copy: false },
+                Err(err) => err,
+            };
+            if !is_name_taken(&err) || self.is_discarded(remote_path) {
+                return Attempt::Failed { err, terminal: false, copy: false };
+            }
+            match self.server_file(remote_path).await {
+                Ok(Some(current)) if current.file_type == file_type::FOLDER => {
+                    // This facade never deletes a folder to make room for a
+                    // file, and a retry can only fail the same way.
+                    tracing::warn!(remote_path, "writeback: a folder took the file's name on the server");
+                    return Attempt::Failed { err, terminal: true, copy: false };
+                }
+                Ok(Some(current)) => {
+                    if self.already_landed(remote_path, &current).await.is_some_and(|now| now.seq == sent.seq) {
+                        return Attempt::Landed { etag: etag_of(&current) };
+                    }
+                }
+                Ok(None) => return Attempt::Failed { err, terminal: false, copy: false }, // gone again: next cycle
+                Err(resolve_err) => {
+                    tracing::warn!(remote_path, err = %format!("{resolve_err:#}"), "writeback: failed to look at the file that took the name");
+                    return Attempt::Failed { err, terminal: false, copy: false };
+                }
+            }
+            params.remote_uri = conflict_copy_path(remote_path);
+            params.overwrite = false;
+            params.previous_version = String::new();
+        }
+        self.upload_conflict_copy(remote_path, uploader, params, backoff).await
+    }
+
+    /// Up to `UPLOAD_RETRIES` attempts of the same request, sleeping
+    /// `backoff` between failures. Ends early once trying again is
+    /// pointless: the name is taken, or the file was deleted mid-upload.
+    async fn retry_upload(
+        &self,
+        remote_path: &str,
+        uploader: &Uploader,
+        params: &UploadParams,
+        backoff: [Duration; 2],
+    ) -> Result<()> {
+        let mut last_err = None;
+        for attempt in 0..UPLOAD_RETRIES {
+            match uploader.upload(params.clone(), NoOpProgress).await {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let give_up = is_name_taken(&err) || self.is_discarded(remote_path);
+                    last_err = Some(err);
+                    if give_up {
+                        break;
+                    }
+                    if attempt + 1 < UPLOAD_RETRIES {
+                        tokio::time::sleep(backoff[attempt as usize]).await;
+                    }
+                }
+            }
+        }
+        Err(last_err.expect("the loop always records an error before falling through"))
+    }
+
+    /// Uploads a conflict copy, searching for a free name if the same-day
+    /// name (`params.remote_uri`) is taken by an earlier conflict copy.
+    ///
+    /// REACTIVE (retry on `ObjectExisted`) rather than a proactive listing
+    /// probe on purpose: another writer could still land the same name
+    /// between a probe and this upload, while the server's own "that name is
+    /// taken" is atomic. The transient-retry budget is spent per candidate
+    /// name.
+    async fn upload_conflict_copy(
+        &self,
+        remote_path: &str,
+        uploader: &Uploader,
+        mut params: UploadParams,
+        backoff: [Duration; 2],
+    ) -> Attempt {
+        let base_uri = params.remote_uri.clone();
+        for n in 1..=MAX_CONFLICT_NAME_ATTEMPTS {
+            params.remote_uri = if n == 1 { base_uri.clone() } else { append_uniqueness_suffix(&base_uri, n) };
+            match self.retry_upload(remote_path, uploader, &params, backoff).await {
+                Ok(()) => return Attempt::Sent { uri: params.remote_uri, copy: true },
+                Err(err) if is_name_taken(&err) && !self.is_discarded(remote_path) => {}
+                Err(err) => return Attempt::Failed { err, terminal: false, copy: true },
+            }
+        }
+        let err = anyhow::anyhow!(
+            "writeback: exhausted {MAX_CONFLICT_NAME_ATTEMPTS} conflict-name candidates for {base_uri} — \
+             refusing to keep searching indefinitely or silently overwrite an unrelated file"
+        );
+        Attempt::Failed { err, terminal: false, copy: true }
+    }
+
+    /// Ends a cycle whose file was deleted meanwhile: whatever this upload
+    /// put on the server goes too — and only that. A refused upload leaves
+    /// someone else's file alone; one that failed may still have landed,
+    /// which the size tells well enough for a file the user just deleted.
+    async fn undo_discarded(&self, remote_path: &str, attempt: Attempt, size: u64) {
+        let landed = match attempt {
+            Attempt::Sent { uri, .. } | Attempt::Copied { uri } => Some(uri),
+            Attempt::Landed { .. } => Some(remote_path.to_string()),
+            Attempt::Failed { err, copy, .. } if copy || is_name_taken(&err) => None,
+            Attempt::Failed { .. } => match self.server_file(remote_path).await {
+                Ok(Some(file)) if file.size == size as i64 && file.file_type == file_type::FILE => {
+                    Some(remote_path.to_string())
+                }
+                _ => None,
+            },
+        };
+        self.finish_discarded(remote_path, landed.as_deref()).await;
+    }
+
     /// Ends a cycle whose bytes are on the server, in place, under
     /// `new_etag` (D6): purge the file's now-stale block-cache entry so
     /// every future read refetches rather than serving pre-upload content
@@ -1447,7 +1573,7 @@ impl WriteBackQueue {
             );
         }
         let Some(rearm) = self.settle_uploaded_draft(remote_path, sent.seq, Some(&new_etag)).await else {
-            self.finish_discarded(remote_path, remote_path).await;
+            self.finish_discarded(remote_path, Some(remote_path)).await;
             return;
         };
         tracing::info!(
@@ -1581,10 +1707,8 @@ impl WriteBackQueue {
                 "writeback: upload failed"
             );
         }
-        // `terminal` (phase 4 task 3, R3): `true` only for the ONE
-        // fallback case `upload_plain_with_adoption` itself
-        // documents — adoption was unsound because the uri
-        // colliding with a 40004 is a directory. The draft is
+        // `terminal`: `true` only when a folder took the file's name on
+        // the server (`upload_draft`). The draft is
         // STILL parked `Pending` either way (see `VfsEvent`'s own
         // doc: `will_retry` describes the DRAFT's outlook, never
         // whether this terminal event itself has a successor) —
@@ -1730,203 +1854,20 @@ fn append_uniqueness_suffix(path: &str, n: u32) -> String {
 /// silently overwriting a name this draft never actually touched.
 const MAX_CONFLICT_NAME_ATTEMPTS: u32 = 100;
 
-/// Whether `err`'s cause chain is Cloudreve's `ObjectExisted` (40004) API
-/// error — the server's answer to an `overwrite=false` upload targeting a
-/// uri that already exists. Same detection idiom as
+/// Whether the server refused an upload over what it holds there:
+/// `ObjectExisted` (40004) for an `overwrite=false` upload to a uri that
+/// exists, `StaleVersion` (40076) for one replacing another version than the
+/// current one. Same detection idiom as
 /// `cloudreve-sync`'s upload task for the identical code.
-fn is_object_existed_error(err: &anyhow::Error) -> bool {
+fn is_name_taken(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         matches!(
             cause.downcast_ref::<cloudreve_api::error::ApiError>(),
             Some(cloudreve_api::error::ApiError::ApiError { code, .. })
                 if *code == cloudreve_api::error::ErrorCode::ObjectExisted as i32
+                    || *code == cloudreve_api::error::ErrorCode::StaleVersion as i32
         )
     })
-}
-
-/// R3 (phase 4 task 3, routed from the task 2 re-review): uploads a PLAIN
-/// (non-conflict-copy) draft with the ordinary transient-retry loop, plus
-/// ONE adaptive escalation if the final attempt is refused with
-/// Cloudreve's `ObjectExisted` (40004). Before this existed, ANY path that
-/// reached "a plain upload runs `overwrite=false` (or a stale
-/// `overwrite=true, previous_version=<etag>`) against a uri that already
-/// exists" retried the IDENTICAL request forever, `UploadFailed{will_retry:
-/// true}`-parking without end — R1 and R2 closed the two doors into that
-/// shape their own bridges cover (a drafted rename onto an existing name),
-/// but a THIRD, residual door stays open regardless: the destination gets
-/// created remotely by someone else inside the listing-TTL window between
-/// `Vfs::create`'s own EEXIST check and this draft's eventual, decoupled
-/// upload. This closes the whole CLASS, not just the two known doors into
-/// it.
-///
-/// Controller ruling (routed from the task 2 review): prefer landing the
-/// user's bytes over a bare terminal failure. On a 40004, this resolves
-/// what is ACTUALLY at `remote_path` right now
-/// (`VfsTree::refresh_attrs`) and:
-/// - if it's an ordinary FILE, adopts its current etag (persisted via
-///   `queue`'s own `DraftStore` — a caller-visible rebase, not just a
-///   local retry parameter) and retries ONCE more as an ordinary
-///   overwrite-in-place (`overwrite=true, previous_version=<adopted
-///   etag>`) — the SAME D5 conflict machinery an edit of an
-///   already-existing file always goes through from here on (a remote
-///   change since adoption correctly becomes a conflict copy on the NEXT
-///   cycle, not another 40004 loop).
-/// - if it's a DIRECTORY, adoption is unsound (this facade never deletes a
-///   directory to make room for a file — same reasoning `Vfs::rename`'s
-///   own directory-destination guards give): returns `terminal = true`,
-///   the ONE case the controller ruling accepts a bare terminal failure
-///   for.
-/// - if the destination has already vanished again by the time this
-///   resolves, or the resolve itself fails: falls through to an ORDINARY
-///   (non-terminal) failure — the draft stays `Pending`, retried honestly
-///   on the next cycle rather than this call guessing further.
-///
-/// Adoption is attempted AT MOST ONCE per call: if the adopted retry
-/// itself ALSO fails (even with another 40004), that failure is returned
-/// as an ordinary non-terminal one rather than adopting again — this
-/// closes the loop instead of chasing a moving target indefinitely within
-/// one call. A genuinely still-racing destination is still recoverable: it
-/// just takes the ordinary next debounce/retry cycle, which re-resolves
-/// fresh rather than reusing a stale guess.
-///
-/// Returns `(error, terminal)` — `None` error means success.
-async fn upload_plain_with_adoption(
-    queue: &WriteBackQueue,
-    remote_path: &str,
-    mut params: UploadParams,
-    backoff: [Duration; 2],
-    uploader: &Uploader,
-) -> (Option<anyhow::Error>, bool) {
-    let err = match retry_plain_upload(uploader, &params, backoff, || queue.is_discarded(remote_path)).await {
-        Ok(()) => return (None, false),
-        Err(err) => err,
-    };
-
-    // Deleted mid-upload: no adoption, nothing more to land.
-    if !is_object_existed_error(&err) || queue.is_discarded(remote_path) {
-        return (Some(err), false);
-    }
-
-    match queue.tree.refresh_attrs(remote_path).await {
-        Ok(Some(dest_attr)) if dest_attr.is_dir => {
-            tracing::warn!(
-                remote_path,
-                "writeback: 40004 destination is a directory — adoption is unsound, \
-                 terminal failure"
-            );
-            (Some(err), true)
-        }
-        Ok(Some(dest_attr)) => {
-            if let Err(e) = queue.drafts.lock().await.set_base_etag(remote_path, &dest_attr.etag) {
-                tracing::warn!(remote_path, err = %format!("{e:#}"), "writeback: failed to persist the adopted etag");
-            }
-            params.overwrite = true;
-            params.previous_version = dest_attr.etag;
-            match retry_plain_upload(uploader, &params, backoff, || queue.is_discarded(remote_path)).await {
-                Ok(()) => (None, false),
-                Err(second_err) => (Some(second_err), false),
-            }
-        }
-        Ok(None) => (Some(err), false), // vanished remotely again — ordinary retry next cycle
-        Err(resolve_err) => {
-            tracing::warn!(
-                remote_path,
-                err = %format!("{resolve_err:#}"),
-                "writeback: failed to resolve the 40004 destination for adoption"
-            );
-            (Some(err), false)
-        }
-    }
-}
-
-/// Shared plain (no uniqueness search) transient-retry loop: up to
-/// `UPLOAD_RETRIES` attempts of the exact same request, sleeping `backoff`
-/// between failures. Used both by `upload_plain_with_adoption`'s original
-/// attempt and its one adopted retry.
-/// `stop` ends the loop early after a failure (the file was deleted
-/// mid-upload, see `WriteBackQueue::discard_in_flight`).
-async fn retry_plain_upload(
-    uploader: &Uploader,
-    params: &UploadParams,
-    backoff: [Duration; 2],
-    stop: impl Fn() -> bool,
-) -> Result<()> {
-    let mut last_err = None;
-    for attempt in 0..UPLOAD_RETRIES {
-        match uploader.upload(params.clone(), NoOpProgress).await {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                last_err = Some(err);
-                if stop() {
-                    break;
-                }
-                if attempt + 1 < UPLOAD_RETRIES {
-                    tokio::time::sleep(backoff[attempt as usize]).await;
-                }
-            }
-        }
-    }
-    Err(last_err.expect("the loop always records an error before falling through"))
-}
-
-/// Uploads a conflict copy, searching for a free name if the deterministic
-/// same-day name (`base_uri`, already reflected in `params.remote_uri`) is
-/// already taken by an EARLIER conflict copy uploaded today. Returns the uri
-/// the upload actually landed under (== `base_uri` unless a retarget
-/// happened) and, on failure, the last error encountered.
-///
-/// REACTIVE (retry-on-`ObjectExisted`) rather than a proactive listing probe
-/// on purpose: a probe-then-upload has its own TOCTOU window — another
-/// writer (or another device syncing the same drive) could still land the
-/// same name in the gap between the probe and this upload — while reacting
-/// to the server's own authoritative "no, that name is taken" is atomic by
-/// construction. It also reuses the exact error classification
-/// `cloudreve-sync`'s upload task already relies on for the same code,
-/// rather than inventing a second, listing-based signal for what is really
-/// the same condition. A collision is NOT treated as a transient failure:
-/// retrying the same name would only reproduce it, so the transient-retry
-/// budget (`UPLOAD_RETRIES`/`backoff`) is spent per CANDIDATE NAME, not
-/// shared across the whole search.
-async fn upload_conflict_copy(
-    uploader: &Uploader,
-    mut params: UploadParams,
-    base_uri: String,
-    backoff: [Duration; 2],
-) -> (String, Option<anyhow::Error>) {
-    for n in 1..=MAX_CONFLICT_NAME_ATTEMPTS {
-        let candidate = if n == 1 { base_uri.clone() } else { append_uniqueness_suffix(&base_uri, n) };
-        params.remote_uri = candidate.clone();
-
-        let mut last_err = None;
-        for attempt in 0..UPLOAD_RETRIES {
-            match uploader.upload(params.clone(), NoOpProgress).await {
-                Ok(()) => return (candidate, None),
-                Err(err) => {
-                    let collided = is_object_existed_error(&err);
-                    last_err = Some(err);
-                    if collided {
-                        break; // not transient — try the next candidate name instead
-                    }
-                    if attempt + 1 < UPLOAD_RETRIES {
-                        tokio::time::sleep(backoff[attempt as usize]).await;
-                    }
-                }
-            }
-        }
-        let err = last_err.expect("the inner loop always records an error before falling through");
-        if !is_object_existed_error(&err) {
-            return (candidate, Some(err));
-        }
-        // else: this name is taken — loop around to the next suffix.
-    }
-    (
-        base_uri.clone(),
-        Some(anyhow::anyhow!(
-            "writeback: exhausted {MAX_CONFLICT_NAME_ATTEMPTS} conflict-name candidates for \
-             {base_uri} — refusing to keep searching indefinitely or silently overwrite an \
-             unrelated file"
-        )),
-    )
 }
 
 /// Directory name for a remote path: first 16 hex chars (8 bytes) of
