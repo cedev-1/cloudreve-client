@@ -70,6 +70,10 @@ export interface StatusSummary {
   // On-demand drives whose uploads keep failing: drive id -> localized,
   // plain-language reason (`StatusSummary::upload_problems`).
   upload_problems?: Record<string, string>;
+  // Drives to sign in again, and whether the server answers
+  // (`StatusSummary::expired_drives`, `StatusSummary::online`).
+  expired_drives: string[];
+  online: boolean;
 }
 
 export interface FileIconResponse {

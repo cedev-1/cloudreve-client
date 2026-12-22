@@ -84,7 +84,13 @@
     "retry": "Erneut versuchen",
     "pause": "Synchronisierung pausieren",
     "resume": "Synchronisierung fortsetzen",
-    "pausedStatus": "Synchronisierung pausiert"
+    "pausedStatus": "Synchronisierung pausiert",
+    "statusUnavailable": "Der Status Ihrer Dateien kann nicht abgerufen werden. Neuer Versuch...",
+    "drivesUnavailable": "{{count}} Laufwerk(e) nicht verfügbar",
+    "signInAgainStatus": "Melden Sie sich erneut an, um {{count}} Laufwerk(e) zu synchronisieren",
+    "credentialExpired": "Für „{{name}}“ müssen Sie sich erneut anmelden. Bis dahin wird nichts synchronisiert.",
+    "uploadProblemStatus": "Einige Änderungen werden nicht hochgeladen",
+    "somePausedStatus": "Synchronisierung auf {{count}} Laufwerk(en) pausiert"
   },
   "settings": {
     "title": "Einstellungen",

@@ -76,6 +76,13 @@ pub struct StatusSummary {
     /// plain language (`Mount::upload_problem`).
     #[serde(default)]
     pub upload_problems: HashMap<String, String>,
+    /// Drives whose sign-in expired: nothing syncs until the user signs in
+    /// again (`DriveInfoStatus::CredentialExpired`).
+    #[serde(default)]
+    pub expired_drives: Vec<String>,
+    /// Whether the last heartbeat reached a server. The popup also follows
+    /// `Event::ConnectionStatusChanged`, but one opened later missed it.
+    pub online: bool,
 }
 
 /// A file conflict awaiting user resolution

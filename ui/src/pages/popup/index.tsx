@@ -12,12 +12,14 @@ import {
   CheckCircle as CheckCircleIcon,
   Refresh as RefreshIcon,
   CloudOff as CloudOffIcon,
+  CloudUpload as CloudUploadIcon,
+  ErrorOutlined as ErrorIcon,
   Sync as SyncIcon,
   PauseCircleOutlined as PauseIcon,
   PlayCircleOutlined as PlayIcon,
   PauseCircle as PausedStatusIcon,
 } from "@mui/icons-material";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -25,10 +27,24 @@ import { useTranslation } from "react-i18next";
 import Settings from "../../common/icons/Settings";
 import CloudreveLogo from "../../common/CloudreveLogo";
 import { Warning as WarningIcon } from "@mui/icons-material";
-import type { StatusSummary } from "./types";
+import type { DriveConfig, StatusSummary } from "./types";
 import DriveChips from "./DriveChips";
 import TaskItem from "./TaskItem";
 import ConflictItem from "./ConflictItem";
+
+// How long to wait before asking again after the app could not answer.
+const RETRY_INTERVAL_MS = 2000;
+
+function StatusLine({ icon, children }: { icon: ReactNode; children: ReactNode }) {
+  return (
+    <>
+      {icon}
+      <Typography variant="caption" color="text.secondary">
+        {children}
+      </Typography>
+    </>
+  );
+}
 
 export default function Popup() {
   const { t } = useTranslation();
@@ -36,6 +52,8 @@ export default function Popup() {
   const [selectedDrive, setSelectedDrive] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [connected, setConnected] = useState(true);
+  // The last request for the summary failed: what is on screen may be old.
+  const [unavailable, setUnavailable] = useState(false);
   const isFetchingRef = useRef(false);
   const refetchQueuedRef = useRef(false);
 
@@ -87,9 +105,14 @@ export default function Popup() {
       refetchQueuedRef.current = false;
       await invoke<StatusSummary>("get_status_summary", {
         driveId: selectedDrive,
-      }).then(setSummary, (error) => {
-        console.error("Failed to fetch status summary:", error);
-      });
+      }).then(
+        (next) => {
+          setSummary(next);
+          setConnected(next.online);
+          setUnavailable(false);
+        },
+        () => setUnavailable(true)
+      );
       setLoading(false);
     } while (refetchQueuedRef.current);
     isFetchingRef.current = false;
@@ -119,6 +142,14 @@ export default function Popup() {
     };
   }, [fetchSummary]);
 
+  // Nothing signals that the app can answer again (at launch, it cannot
+  // until its drives are loaded).
+  useEffect(() => {
+    if (!unavailable) return;
+    const timer = setInterval(fetchSummary, RETRY_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [unavailable, fetchSummary]);
+
   const handleDriveSelect = (driveId: string | null) => {
     setSelectedDrive(driveId);
   };
@@ -128,6 +159,18 @@ export default function Popup() {
       await invoke("show_add_drive_window");
     } catch (error) {
       console.error("Failed to open add drive window:", error);
+    }
+  };
+
+  const handleReauthorize = async (drive: DriveConfig) => {
+    try {
+      await invoke("show_reauthorize_window", {
+        driveId: drive.id,
+        siteUrl: drive.instance_url,
+        driveName: drive.name,
+      });
+    } catch (error) {
+      console.error("Failed to open reauthorize window:", error);
     }
   };
 
@@ -171,6 +214,17 @@ export default function Popup() {
   const hasFinishedTasks =
     summary?.finished_tasks && summary.finished_tasks.length > 0;
   const hasConflicts = summary?.conflicts && summary.conflicts.length > 0;
+
+  // The footer speaks of the selected drive, or of all of them. The backend
+  // filters tasks and conflicts; the per-drive states below it does not.
+  const inView = (driveId: string) => !selectedDrive || driveId === selectedDrive;
+  const unmountedCount = Object.keys(summary?.mount_errors ?? {}).filter(inView).length;
+  const expiredCount = (summary?.expired_drives ?? []).filter(inView).length;
+  const pausedCount = (summary?.paused_drives ?? []).filter(inView).length;
+  const hasUploadProblem = Object.keys(summary?.upload_problems ?? {}).some(inView);
+  const pendingUploadCount = Object.entries(summary?.pending_uploads ?? {})
+    .filter(([driveId]) => inView(driveId))
+    .reduce((sum, [, count]) => sum + count, 0);
 
   return (
     <Box
@@ -269,6 +323,25 @@ export default function Popup() {
             </Alert>
           );
         })}
+
+        {/* Drives whose sign-in expired: nothing goes through until the user
+            signs in again. */}
+        {(summary?.drives ?? [])
+          .filter((drive) => summary?.expired_drives?.includes(drive.id))
+          .map((drive) => (
+            <Alert
+              key={`expired-${drive.id}`}
+              severity="error"
+              sx={{ mt: 1, py: 0, "& .MuiAlert-message": { fontSize: 12 } }}
+              action={
+                <Button color="inherit" size="small" onClick={() => handleReauthorize(drive)}>
+                  {t("settings.reauthorize")}
+                </Button>
+              }
+            >
+              {t("popup.credentialExpired", { name: drive.name })}
+            </Alert>
+          ))}
 
         {/* Uploads the server keeps refusing (full account, file too large,
             no write access, or failing again and again): why, in words the
@@ -416,62 +489,76 @@ export default function Popup() {
           gap: 1,
         }}
       >
-        {isPaused ? (
-          <>
-            <PausedStatusIcon sx={{ fontSize: 18, color: "text.secondary" }} />
-            <Typography variant="caption" color="text.secondary">
-              {t("popup.pausedStatus", "Sync paused")}
-            </Typography>
-          </>
+        {unavailable ? (
+          <StatusLine icon={<ErrorIcon sx={{ fontSize: 18, color: "error.main" }} />}>
+            {t("popup.statusUnavailable")}
+          </StatusLine>
+        ) : loading ? (
+          <StatusLine icon={<SyncIcon sx={{ fontSize: 18, color: "text.secondary" }} />}>
+            {t("popup.loading", "Loading...")}
+          </StatusLine>
+        ) : isPaused ? (
+          <StatusLine icon={<PausedStatusIcon sx={{ fontSize: 18, color: "text.secondary" }} />}>
+            {t("popup.pausedStatus", "Sync paused")}
+          </StatusLine>
+        ) : unmountedCount > 0 ? (
+          <StatusLine icon={<ErrorIcon sx={{ fontSize: 18, color: "error.main" }} />}>
+            {t("popup.drivesUnavailable", { count: unmountedCount })}
+          </StatusLine>
+        ) : expiredCount > 0 ? (
+          <StatusLine icon={<ErrorIcon sx={{ fontSize: 18, color: "error.main" }} />}>
+            {t("popup.signInAgainStatus", { count: expiredCount })}
+          </StatusLine>
         ) : !connected ? (
-          <>
-            <CloudOffIcon sx={{ fontSize: 18, color: "warning.main" }} />
-            <Typography variant="caption" color="text.secondary">
-              {t("popup.offline", "Offline — pending changes will sync when reconnected")}
-            </Typography>
-          </>
+          <StatusLine icon={<CloudOffIcon sx={{ fontSize: 18, color: "warning.main" }} />}>
+            {t("popup.offline", "Offline — pending changes will sync when reconnected")}
+          </StatusLine>
         ) : hasConflicts ? (
-          <>
-            <WarningIcon sx={{ fontSize: 18, color: "warning.main" }} />
-            <Typography variant="caption" color="text.secondary">
-              {t("popup.conflictsStatus", "{{count}} file(s) need your attention", {
-                count: summary?.conflicts.length ?? 0,
-              })}
-            </Typography>
-          </>
+          <StatusLine icon={<WarningIcon sx={{ fontSize: 18, color: "warning.main" }} />}>
+            {t("popup.conflictsStatus", "{{count}} file(s) need your attention", {
+              count: summary?.conflicts.length ?? 0,
+            })}
+          </StatusLine>
+        ) : hasUploadProblem ? (
+          <StatusLine icon={<WarningIcon sx={{ fontSize: 18, color: "warning.main" }} />}>
+            {t("popup.uploadProblemStatus")}
+          </StatusLine>
         ) : hasActiveTasks ? (
-          <>
-            <RefreshIcon
-              sx={{
-                fontSize: 18,
-                color: "primary.main",
-                animation: "spin 1s linear infinite",
-                "@keyframes spin": {
-                  "0%": { transform: "rotate(0deg)" },
-                  "100%": { transform: "rotate(360deg)" },
-                },
-              }}
-            />
-            <Typography variant="caption" color="text.secondary">
-              {t("popup.syncingStatus", "Syncing {{count}} file(s)...", {
-                count: summary?.active_tasks.length ?? 0,
-              })}
-            </Typography>
-          </>
+          <StatusLine
+            icon={
+              <RefreshIcon
+                sx={{
+                  fontSize: 18,
+                  color: "primary.main",
+                  animation: "spin 1s linear infinite",
+                  "@keyframes spin": {
+                    "0%": { transform: "rotate(0deg)" },
+                    "100%": { transform: "rotate(360deg)" },
+                  },
+                }}
+              />
+            }
+          >
+            {t("popup.syncingStatus", "Syncing {{count}} file(s)...", {
+              count: summary?.active_tasks.length ?? 0,
+            })}
+          </StatusLine>
+        ) : pendingUploadCount > 0 ? (
+          <StatusLine icon={<CloudUploadIcon sx={{ fontSize: 18, color: "primary.main" }} />}>
+            {t("popup.pendingUploads", { count: pendingUploadCount })}
+          </StatusLine>
         ) : !summary?.has_ever_synced && (summary?.drives.length ?? 0) > 0 ? (
-          <>
-            <SyncIcon sx={{ fontSize: 18, color: "text.secondary" }} />
-            <Typography variant="caption" color="text.secondary">
-              {t("popup.preparingSync", "Preparing sync...")}
-            </Typography>
-          </>
+          <StatusLine icon={<SyncIcon sx={{ fontSize: 18, color: "text.secondary" }} />}>
+            {t("popup.preparingSync", "Preparing sync...")}
+          </StatusLine>
+        ) : pausedCount > 0 ? (
+          <StatusLine icon={<PausedStatusIcon sx={{ fontSize: 18, color: "text.secondary" }} />}>
+            {t("popup.somePausedStatus", { count: pausedCount })}
+          </StatusLine>
         ) : (
-          <>
-            <CheckCircleIcon sx={{ fontSize: 18, color: "success.main" }} />
-            <Typography variant="caption" color="text.secondary">
-              {t("popup.upToDate", "Your files are up to date")}
-            </Typography>
-          </>
+          <StatusLine icon={<CheckCircleIcon sx={{ fontSize: 18, color: "success.main" }} />}>
+            {t("popup.upToDate", "Your files are up to date")}
+          </StatusLine>
         )}
       </Box>
     </Box>

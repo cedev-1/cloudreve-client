@@ -84,7 +84,13 @@
     "retry": "Retry",
     "pause": "Pause sync",
     "resume": "Resume sync",
-    "pausedStatus": "Sync paused"
+    "pausedStatus": "Sync paused",
+    "statusUnavailable": "Can't check the status of your files. Trying again...",
+    "drivesUnavailable": "{{count}} drive(s) not available",
+    "signInAgainStatus": "Sign in again to sync {{count}} drive(s)",
+    "credentialExpired": "\"{{name}}\" needs you to sign in again. Nothing syncs until then.",
+    "uploadProblemStatus": "Some changes are not uploading",
+    "somePausedStatus": "Sync paused on {{count}} drive(s)"
   },
   "settings": {
     "title": "Settings",

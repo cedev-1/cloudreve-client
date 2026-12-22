@@ -837,6 +837,7 @@ impl DriveManager {
         let mut pending_uploads = HashMap::new();
         let mut mount_errors = HashMap::new();
         let mut upload_problems = HashMap::new();
+        let mut expired_drives = Vec::new();
         for mount in read_guard.values() {
             let config = mount.get_config().await;
             // D7: an on-demand drive never runs `FullSync`
@@ -872,6 +873,9 @@ impl DriveManager {
             }
             if mount.is_paused() {
                 paused_drives.push(mount.id.clone());
+            }
+            if mount.get_status_flags().await.is_credential_expired() {
+                expired_drives.push(mount.id.clone());
             }
             drives.push(DriveSummary::from(&config));
         }
@@ -958,6 +962,8 @@ impl DriveManager {
             pending_uploads,
             mount_errors,
             upload_problems,
+            expired_drives,
+            online: self.heartbeat_manager.is_online(),
         })
     }
 
@@ -2068,5 +2074,32 @@ mod tests {
         drain(&mut rx).await;
         manager.remove_drive(&id).await.expect("remove");
         assert!(signals_a_change(&mut rx).await, "a removed drive");
+    }
+
+    /// What the popup's footer needs to not say "up to date" over a drive
+    /// that has to be signed in again, or while the server is unreachable
+    /// (a popup opened later never saw the event that said so).
+    #[tokio::test]
+    async fn the_status_summary_names_the_drives_to_sign_in_again_and_says_whether_we_are_online() {
+        let (manager, drive_id, _hook, _tmp) = manager_with_one_on_demand_drive_at("http://127.0.0.1:9").await;
+        let summary = manager.get_status_summary(None).await.unwrap();
+        assert!(summary.expired_drives.is_empty(), "{:?}", summary.expired_drives);
+        assert!(summary.online, "nothing failed yet");
+
+        manager.get_drive(&drive_id).await.unwrap().set_credential_expired(true).await;
+        // The first ping, right away, finds the port closed.
+        manager.heartbeat_manager.start().await;
+        let mut summary = manager.get_status_summary(None).await.unwrap();
+        for _ in 0..100 {
+            if !summary.online {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            summary = manager.get_status_summary(None).await.unwrap();
+        }
+        manager.heartbeat_manager.stop().await;
+
+        assert_eq!(summary.expired_drives, vec![drive_id]);
+        assert!(!summary.online, "the server cannot be reached");
     }
 }

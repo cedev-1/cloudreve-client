@@ -37,6 +37,14 @@ const S = {
     pause: "Pause sync",
     resume: "Resume sync",
     paused: "Sync paused",
+    somePaused: "Sync paused on 1 drive(s)",
+    loading: "Loading...",
+    statusUnavailable: "Can't check the status of your files. Trying again...",
+    driveUnavailable: "1 drive(s) not available",
+    signInAgain: "Sign in again to sync 1 drive(s)",
+    credentialExpired: "\"Work\" needs you to sign in again. Nothing syncs until then.",
+    reauthorize: "Reauthorize",
+    uploadsBlocked: "Some changes are not uploading",
   },
   fr: {
     all: "Tous",
@@ -68,6 +76,14 @@ const S = {
     pause: "Mettre la synchronisation en pause",
     resume: "Reprendre la synchronisation",
     paused: "Synchronisation en pause",
+    somePaused: "Synchronisation en pause sur 1 disque(s)",
+    loading: "Chargement...",
+    statusUnavailable: "Impossible de vérifier l'état de vos fichiers. Nouvel essai...",
+    driveUnavailable: "1 disque(s) indisponible(s)",
+    signInAgain: "Reconnectez-vous pour synchroniser 1 disque(s)",
+    credentialExpired: "« Work » demande de vous reconnecter. Rien n'est synchronisé d'ici là.",
+    reauthorize: "Réautoriser",
+    uploadsBlocked: "Certaines modifications ne sont pas envoyées",
   },
 };
 
@@ -237,5 +253,70 @@ describe.each(LANGUAGES)("popup (%s)", (lng) => {
     waiting = 0;
     act(() => void document.dispatchEvent(new Event("visibilitychange")));
     await waitFor(() => expect(screen.queryByTitle(s.pendingUploads)).not.toBeInTheDocument());
+  });
+
+  it.each([
+    ["files waiting to upload", { pending_uploads: { [workDrive.id]: 3 } }, "pendingUploads"],
+    [
+      "uploads that keep failing",
+      { pending_uploads: { [workDrive.id]: 3 }, upload_problems: { [workDrive.id]: "Your storage is full." } },
+      "uploadsBlocked",
+    ],
+    ["a drive that is not mounted", { mount_errors: { [workDrive.id]: "The folder is in use." } }, "driveUnavailable"],
+    ["an expired sign-in", { expired_drives: [workDrive.id] }, "signInAgain"],
+    ["an unreachable server", { online: false }, "offline"],
+    ["a paused drive among others", { paused_drives: [workDrive.id] }, "somePaused"],
+  ] as const)("does not say up to date over %s", async (_what, state, expected) => {
+    mockCommands({ get_status_summary: () => emptySummary(state) });
+    await renderApp("/popup", lng);
+    expect(await screen.findByText(s[expected])).toBeInTheDocument();
+    expect(screen.queryByText(s.upToDate)).not.toBeInTheDocument();
+  });
+
+  it("speaks only of the selected drive", async () => {
+    mockCommands({ get_status_summary: () => emptySummary({ pending_uploads: { [workDrive.id]: 3 } }) });
+    const { user } = await renderApp("/popup", lng);
+    await screen.findByText(s.pendingUploads);
+    await user.click(screen.getByText(photosDrive.name));
+    expect(await screen.findByText(s.upToDate)).toBeInTheDocument();
+    await user.click(screen.getByText(workDrive.name));
+    expect(await screen.findByText(s.pendingUploads)).toBeInTheDocument();
+  });
+
+  it("offers to sign in again to a drive whose sign-in expired", async () => {
+    mockCommands({
+      get_status_summary: () => emptySummary({ expired_drives: [workDrive.id] }),
+      show_reauthorize_window: () => null,
+    });
+    const { user } = await renderApp("/popup", lng);
+    const alert = (await screen.findByText(s.credentialExpired)).closest("[role=alert]") as HTMLElement;
+    await user.click(within(alert).getByRole("button", { name: s.reauthorize }));
+    expect(callsTo("show_reauthorize_window")).toEqual([
+      { driveId: workDrive.id, siteUrl: workDrive.instance_url, driveName: workDrive.name },
+    ]);
+  });
+
+  // The app answers with an error until its drives are loaded.
+  it("does not say up to date when it cannot know, and recovers by itself", async () => {
+    let ready = false;
+    mockCommands({
+      get_status_summary: () => {
+        if (!ready) throw "App not yet initialized";
+        return emptySummary();
+      },
+    });
+    await renderApp("/popup", lng);
+    expect(await screen.findByText(s.statusUnavailable)).toBeInTheDocument();
+    expect(screen.queryByText(s.upToDate)).not.toBeInTheDocument();
+    ready = true;
+    expect(await screen.findByText(s.upToDate, {}, { timeout: 6000 })).toBeInTheDocument();
+    expect(screen.queryByText(s.statusUnavailable)).not.toBeInTheDocument();
+  });
+
+  it("does not say up to date before the first answer", async () => {
+    mockCommands({ get_status_summary: () => new Promise(() => {}) });
+    await renderApp("/popup", lng);
+    expect((await screen.findAllByText(s.loading)).length).toBeGreaterThan(0);
+    expect(screen.queryByText(s.upToDate)).not.toBeInTheDocument();
   });
 });

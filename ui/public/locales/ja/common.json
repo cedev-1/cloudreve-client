@@ -84,7 +84,13 @@
     "retry": "再試行",
     "pause": "同期を一時停止",
     "resume": "同期を再開",
-    "pausedStatus": "同期は一時停止中です"
+    "pausedStatus": "同期は一時停止中です",
+    "statusUnavailable": "ファイルの状態を確認できません。再試行しています...",
+    "drivesUnavailable": "{{count}} 個のドライブを利用できません",
+    "signInAgainStatus": "{{count}} 個のドライブを同期するには再度サインインしてください",
+    "credentialExpired": "「{{name}}」には再度サインインが必要です。それまでは何も同期されません。",
+    "uploadProblemStatus": "一部の変更がアップロードされていません",
+    "somePausedStatus": "{{count}} 個のドライブで同期が一時停止中"
   },
   "settings": {
     "title": "設定",

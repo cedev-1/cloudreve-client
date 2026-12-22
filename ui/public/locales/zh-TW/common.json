@@ -84,7 +84,13 @@
     "retry": "重試",
     "pause": "暫停同步",
     "resume": "繼續同步",
-    "pausedStatus": "同步已暫停"
+    "pausedStatus": "同步已暫停",
+    "statusUnavailable": "無法檢查檔案狀態，正在重試...",
+    "drivesUnavailable": "{{count}} 個雲端硬碟無法使用",
+    "signInAgainStatus": "請重新登入以同步 {{count}} 個雲端硬碟",
+    "credentialExpired": "「{{name}}」需要您重新登入，在此之前不會同步任何內容。",
+    "uploadProblemStatus": "部分變更未能上傳",
+    "somePausedStatus": "{{count}} 個雲端硬碟已暫停同步"
   },
   "settings": {
     "title": "設定",

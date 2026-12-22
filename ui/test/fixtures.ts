@@ -62,6 +62,8 @@ export function emptySummary(over: Record<string, unknown> = {}) {
     pending_uploads: { [workDrive.id]: 0 },
     mount_errors: {},
     upload_problems: {},
+    expired_drives: [],
+    online: true,
     ...over,
   };
 }

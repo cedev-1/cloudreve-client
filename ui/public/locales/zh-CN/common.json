@@ -84,7 +84,13 @@
     "retry": "重试",
     "pause": "暂停同步",
     "resume": "恢复同步",
-    "pausedStatus": "同步已暂停"
+    "pausedStatus": "同步已暂停",
+    "statusUnavailable": "无法检查文件状态，正在重试...",
+    "drivesUnavailable": "{{count}} 个云盘不可用",
+    "signInAgainStatus": "请重新登录以同步 {{count}} 个云盘",
+    "credentialExpired": "“{{name}}”需要您重新登录，在此之前不会同步任何内容。",
+    "uploadProblemStatus": "部分更改未能上传",
+    "somePausedStatus": "{{count}} 个云盘已暂停同步"
   },
   "settings": {
     "title": "设置",

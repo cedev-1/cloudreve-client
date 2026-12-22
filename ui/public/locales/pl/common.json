@@ -84,7 +84,13 @@
     "retry": "Ponów",
     "pause": "Wstrzymaj synchronizację",
     "resume": "Wznów synchronizację",
-    "pausedStatus": "Synchronizacja wstrzymana"
+    "pausedStatus": "Synchronizacja wstrzymana",
+    "statusUnavailable": "Nie można sprawdzić stanu plików. Ponawianie...",
+    "drivesUnavailable": "Niedostępne dyski: {{count}}",
+    "signInAgainStatus": "Zaloguj się ponownie, aby synchronizować dyski: {{count}}",
+    "credentialExpired": "„{{name}}” wymaga ponownego zalogowania. Do tego czasu nic nie jest synchronizowane.",
+    "uploadProblemStatus": "Niektóre zmiany nie są wysyłane",
+    "somePausedStatus": "Synchronizacja wstrzymana, dyski: {{count}}"
   },
   "settings": {
     "title": "Ustawienia",

@@ -84,7 +84,13 @@
     "retry": "Réessayer",
     "pause": "Mettre la synchronisation en pause",
     "resume": "Reprendre la synchronisation",
-    "pausedStatus": "Synchronisation en pause"
+    "pausedStatus": "Synchronisation en pause",
+    "statusUnavailable": "Impossible de vérifier l'état de vos fichiers. Nouvel essai...",
+    "drivesUnavailable": "{{count}} disque(s) indisponible(s)",
+    "signInAgainStatus": "Reconnectez-vous pour synchroniser {{count}} disque(s)",
+    "credentialExpired": "« {{name}} » demande de vous reconnecter. Rien n'est synchronisé d'ici là.",
+    "uploadProblemStatus": "Certaines modifications ne sont pas envoyées",
+    "somePausedStatus": "Synchronisation en pause sur {{count}} disque(s)"
   },
   "settings": {
     "title": "Paramètres",

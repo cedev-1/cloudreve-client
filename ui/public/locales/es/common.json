@@ -84,7 +84,13 @@
     "retry": "Reintentar",
     "pause": "Pausar la sincronización",
     "resume": "Reanudar la sincronización",
-    "pausedStatus": "Sincronización en pausa"
+    "pausedStatus": "Sincronización en pausa",
+    "statusUnavailable": "No se puede comprobar el estado de sus archivos. Reintentando...",
+    "drivesUnavailable": "{{count}} unidad(es) no disponible(s)",
+    "signInAgainStatus": "Inicie sesión de nuevo para sincronizar {{count}} unidad(es)",
+    "credentialExpired": "\"{{name}}\" requiere que inicie sesión de nuevo. Hasta entonces no se sincroniza nada.",
+    "uploadProblemStatus": "Algunos cambios no se están subiendo",
+    "somePausedStatus": "Sincronización en pausa en {{count}} unidad(es)"
   },
   "settings": {
     "title": "Configuración",
