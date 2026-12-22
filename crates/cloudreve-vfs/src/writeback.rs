@@ -97,6 +97,9 @@ struct DraftMeta {
     /// See `Entry::uploaded`.
     #[serde(default)]
     uploaded: Option<DataStamp>,
+    /// See `Entry::copy_uri`.
+    #[serde(default)]
+    copy_uri: Option<String>,
 }
 
 /// `DraftMeta::format` from which `remote_path` is a canonical URI
@@ -161,6 +164,10 @@ struct Entry {
     /// is still open on the file, which goes on reading and writing it. The
     /// next write clears this, the last close removes the draft.
     uploaded: Option<DataStamp>,
+    /// Where the current content was last sent as a conflict copy. The server
+    /// may hold it there already: the next cycle looks before it makes one
+    /// more, under yet another name. Persisted, like `attempted`.
+    copy_uri: Option<String>,
     /// Its content went up as a conflict copy while a handle was open: it
     /// conflicts for good, so it is not uploaded again until that handle
     /// closes — each idle flush would add one more copy.
@@ -427,6 +434,7 @@ impl DraftStore {
             unsynced: true, // about to be written
             incomplete: false,
             uploaded: None,
+            copy_uri: None,
             diverged: false,
             last_write: std::time::Instant::now(),
         };
@@ -470,6 +478,7 @@ impl DraftStore {
         entry.last_write_unix = now_unix();
         entry.write_seq = seq;
         entry.attempted = false;
+        entry.copy_uri = None;
         write_meta(&self.root, &hash, entry, None)?;
         Ok(())
     }
@@ -521,6 +530,7 @@ impl DraftStore {
         entry.last_write_unix = now_unix();
         entry.write_seq = seq;
         entry.attempted = false;
+        entry.copy_uri = None;
         write_meta(&self.root, &hash, entry, None)?;
         Ok(())
     }
@@ -709,6 +719,20 @@ impl DraftStore {
     /// See `Entry::attempted`.
     pub fn attempted(&self, remote_path: &str) -> bool {
         self.entries.get(&hash16(remote_path)).is_some_and(|e| e.attempted)
+    }
+
+    /// See `Entry::copy_uri`.
+    fn copy_uri(&self, remote_path: &str) -> Option<String> {
+        self.entries.get(&hash16(remote_path)).and_then(|e| e.copy_uri.clone())
+    }
+
+    /// The content numbered `seq` is about to be sent to `uri` as a conflict
+    /// copy. Nothing to remember if the draft was written since.
+    fn set_copy_uri(&mut self, remote_path: &str, uri: &str, seq: u64) -> Result<()> {
+        let hash = hash16(remote_path);
+        let Some(entry) = self.entries.get_mut(&hash).filter(|e| e.write_seq == seq) else { return Ok(()) };
+        entry.copy_uri = Some(uri.to_string());
+        write_meta(&self.root, &hash, entry, Some(&self.syncer))
     }
 
     /// See `Entry::incomplete`.
@@ -2083,7 +2107,7 @@ impl WriteBackQueue {
                 }
             }
         }
-        self.upload_conflict_copy(remote_path, uploader, params, backoff).await
+        self.upload_conflict_copy(remote_path, uploader, params, sent, backoff).await
     }
 
     /// Up to `UPLOAD_RETRIES` attempts of the same request, sleeping
@@ -2124,20 +2148,44 @@ impl WriteBackQueue {
     /// between a probe and this upload, while the server's own "that name is
     /// taken" is atomic. The transient-retry budget is spent per candidate
     /// name.
+    ///
+    /// The copy may be there already: sent by an earlier cycle that could not
+    /// confirm it (`Entry::copy_uri`), or by an attempt of this one whose
+    /// answer got lost, which is then what takes the name.
     async fn upload_conflict_copy(
         &self,
         remote_path: &str,
         uploader: &Uploader,
         mut params: UploadParams,
+        sent: &Snapshot,
         backoff: [Duration; 2],
     ) -> Attempt {
+        let earlier = self.drafts.lock().await.copy_uri(remote_path);
+        if let Some(uri) = earlier {
+            match self.holds_copy(&uri, sent).await {
+                Ok(true) => return Attempt::Copied { uri },
+                Ok(false) => {}
+                // Later, rather than a second copy.
+                Err(err) => {
+                    let err = err.context("failed to check the last conflict copy");
+                    return Attempt::Failed { err, terminal: false, copy: true };
+                }
+            }
+        }
         params.overwrite = false;
         params.previous_version = String::new();
         for n in 1..=MAX_CONFLICT_NAME_ATTEMPTS {
             params.remote_uri = conflict_copy_path(remote_path, n);
+            if let Err(err) = self.drafts.lock().await.set_copy_uri(remote_path, &params.remote_uri, sent.seq) {
+                tracing::warn!(remote_path, err = %format!("{err:#}"), "writeback: failed to record where a conflict copy goes");
+            }
             match self.retry_upload(remote_path, uploader, &params, backoff).await {
                 Ok(()) => return Attempt::Sent { uri: params.remote_uri, copy: true },
-                Err(err) if is_name_taken(&err) && !self.is_called_off(remote_path) => {}
+                Err(err) if is_name_taken(&err) && !self.is_called_off(remote_path) => {
+                    if matches!(self.holds_copy(&params.remote_uri, sent).await, Ok(true)) {
+                        return Attempt::Copied { uri: params.remote_uri };
+                    }
+                }
                 Err(err) => return Attempt::Failed { err, terminal: false, copy: true },
             }
         }
@@ -2274,6 +2322,16 @@ impl WriteBackQueue {
                 tracing::warn!(remote_path, err = %format!("{err:#}"), "writeback: failed to compare the server's copy with the draft");
                 None
             }
+        }
+    }
+
+    /// Whether the server's file at `uri` has the content of `sent`.
+    async fn holds_copy(&self, uri: &str, sent: &Snapshot) -> Result<bool> {
+        match self.server_file(uri).await? {
+            Some(file) if file.file_type == file_type::FILE && file.size == sent.size as i64 => {
+                self.same_content(uri, &etag_of(&file), sent).await
+            }
+            _ => Ok(false),
         }
     }
 
@@ -2558,6 +2616,7 @@ fn write_meta(root: &Path, hash: &str, entry: &Entry, syncer: Option<&Syncer>) -
         unsynced: entry.unsynced,
         incomplete: entry.incomplete,
         uploaded: entry.uploaded.clone(),
+        copy_uri: entry.copy_uri.clone(),
         boot_id: boot_id().map(str::to_string),
     };
     let json = serde_json::to_vec(&meta)?;
@@ -2727,6 +2786,7 @@ fn load_draft(dir: &Path) -> Result<Option<(Entry, u32)>> {
         unsynced: meta.unsynced,
         incomplete: meta.incomplete || !(same_boot || (flushed && data_len == meta.size)),
         uploaded: None,
+        copy_uri: meta.copy_uri,
         diverged: false,
         last_write: std::time::Instant::now(),
     };

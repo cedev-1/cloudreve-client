@@ -161,6 +161,48 @@ async fn someone_elses_file_is_not_mistaken_for_an_unconfirmed_upload() {
     assert_eq!(env.uploaded_content(&common::name_of(&conflict_copy)).as_deref(), Some(&b"mine!"[..]));
 }
 
+/// The conflict copy landed but the server could not say so: that is the copy
+/// to settle on later, not a reason to make another one each time. The app may
+/// have been restarted in between.
+#[tokio::test]
+async fn an_unconfirmed_conflict_copy_is_not_made_twice() {
+    for relaunched in [false, true] {
+        let env = VfsTestEnv::new().await;
+        env.expect_uploads().await;
+        env.add_remote_file("doc.txt", b"abcde".to_vec(), "e1").await;
+        let (vfs, mut rx) = open_vfs(&env);
+        vfs.set_debounce_for_tests(Duration::from_millis(300));
+        let hook = Arc::new(CreatePauseHook::new());
+        vfs.pause_upload_before_settle_for_tests(hook.clone());
+        save_over(&vfs, "doc.txt", b"my version").await;
+        env.add_remote_file("doc.txt", b"their version".to_vec(), "e2").await;
+        tokio::time::timeout(Duration::from_secs(5), hook.parked.notified()).await.expect("no copy was uploaded");
+        env.set_file_info_down(true);
+        hook.resume.notify_one();
+        failure(outcome(&mut rx).await);
+        let sessions = env.upload_session_count();
+
+        env.set_file_info_down(false);
+        let end = if relaunched {
+            vfs.shutdown();
+            let (_vfs, mut rx) = open_vfs(&env);
+            outcome(&mut rx).await
+        } else {
+            hook.resume.notify_one();
+            vfs.retry_pending_uploads().await;
+            outcome(&mut rx).await
+        };
+        let conflict_copy = match end {
+            VfsEvent::ConflictSaved { conflict_copy, .. } => conflict_copy,
+            other => panic!("relaunched: {relaunched}: {other:?}"),
+        };
+        assert_eq!(env.upload_session_count(), sessions, "relaunched: {relaunched}: the copy was sent again");
+        assert_eq!(env.uploaded_names(), vec![common::name_of(&conflict_copy)]);
+        assert_eq!(env.uploaded_content(&common::name_of(&conflict_copy)).as_deref(), Some(&b"my version"[..]));
+        assert_eq!(env.remote_entry(&uri_of("doc.txt")).unwrap().1, "e2");
+    }
+}
+
 /// Saves `first.txt` and holds the queue right after its upload landed:
 /// everything saved from then on waits its turn.
 async fn hold_the_queue(vfs: &Vfs) -> Arc<CreatePauseHook> {

@@ -138,6 +138,7 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
   sent; otherwise, or if it cannot be asked (3 tries), the upload counts as
   failed and the draft stays. The next cycle compares the server's file with
   the draft and drops the draft without sending it again if they are equal.
+  Same for a conflicted copy, whose place `draft.json` keeps (`copy_uri`).
 - That check, and reading the new etag after an upload, ask the server about
   the one file (`GET /file/info`), never re-list its folder: copying n files
   into a folder would otherwise cost n listings of up to n entries.
