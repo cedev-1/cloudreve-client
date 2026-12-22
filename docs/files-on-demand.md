@@ -60,6 +60,10 @@ If the folder of a "Download everything" drive is gone, or is suddenly another, 
 
 Emptying the folder yourself is different: the folder is still the same one, so your deletions are sent to your cloud as described above, even if the app was closed.
 
+## Pausing
+
+A paused drive stays paused until you resume it, also after quitting or restarting the app. While it is paused, the folder of a "Files on demand" drive is empty; a "Download everything" drive keeps its files but does not sync them.
+
 ## Requirements
 
 - **macOS**: nothing to install. The drive is served by the app itself and mounted with the system's network file system support. The first time, macOS may ask whether Cloudreve can access files on a network volume: click **Allow**.

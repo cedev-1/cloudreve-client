@@ -101,6 +101,11 @@ pub struct DriveConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_root_id: Option<u64>,
 
+    /// Paused by the user, until they resume it: also after a restart.
+    /// Declared before `extra` like `mode`.
+    #[serde(default)]
+    pub paused: bool,
+
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -278,9 +283,12 @@ pub struct Mount {
     /// before treating the connection as dead and reconnecting.
     /// Defaults to 120 s; tests override with a short value.
     pub sse_idle_timeout_secs: std::sync::atomic::AtomicU64,
-    /// Runtime-only pause flag (not persisted). When true, sync operations
-    /// are skipped and background workers are stopped.
+    /// Pause flag, `DriveConfig::paused` as it is now. When true, sync
+    /// operations are skipped and background workers are stopped.
     pub paused: std::sync::atomic::AtomicBool,
+    /// Launched paused, never started since: `start()`'s last step (the
+    /// sidebar) is still to do. See `start_paused`.
+    launched_paused: std::sync::atomic::AtomicBool,
 }
 
 impl Mount {
@@ -340,7 +348,10 @@ impl Mount {
         // call. See `TaskQueue::new`'s own doc for the disclosure.
         // Nor does a mirror whose folder is not there: a download would
         // create it again on the wrong disk (`bring_up_mirror` replays them).
+        // A paused drive's tasks wait for its resume, the same way.
+        let paused = config.paused;
         let resume_on_start = config.mode == DriveMode::FullMirror
+            && !paused
             && sync_root::check(&config.sync_path, config.sync_root_id, || inventory.tracked_files(&config.id)).is_ok();
         let task_queue = TaskQueue::new(
             config.id.clone(),
@@ -390,7 +401,31 @@ impl Mount {
             ignore_matcher: RwLock::new(ignore_matcher),
             status_flags: Mutex::new(MountStatusFlags::new()),
             sse_idle_timeout_secs: std::sync::atomic::AtomicU64::new(120),
-            paused: std::sync::atomic::AtomicBool::new(false),
+            paused: std::sync::atomic::AtomicBool::new(paused),
+            launched_paused: std::sync::atomic::AtomicBool::new(paused),
+        }
+    }
+
+    /// Instead of `start()`, for a drive the user left paused: nothing is
+    /// mounted, watched or synced. An on-demand drive still gets its facade,
+    /// as when it is paused while running: the changes not uploaded yet are
+    /// counted, and go on uploading.
+    pub async fn start_paused(&self) {
+        tracing::info!(target: "drive::mounts", id = %self.id, "Drive left paused, not started");
+        let mode = self.config.read().await.mode;
+        if mode == DriveMode::OnDemand
+            && let Err(e) = self.build_on_demand().await
+        {
+            // Built at the resume then (`remount_on_demand`).
+            tracing::warn!(target: "drive::mounts", id = %self.id, error = %format_args!("{e:#}"), "Failed to prepare a paused on-demand drive");
+        }
+    }
+
+    /// After the first successful resume of a drive launched paused: what
+    /// `start()` does once a drive is up.
+    pub async fn finish_late_start(&self) {
+        if self.launched_paused.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.apply_sidebar_at_start().await;
         }
     }
 
@@ -598,6 +633,19 @@ impl Mount {
     /// matters). Stores the resulting `Vfs`, event receiver, and OS mount
     /// handle on `self`.
     async fn start_on_demand(&self, mountpoint: &Path) -> Result<()> {
+        let (vfs, cache_dir, cap) = self.build_on_demand().await?;
+        let name = self.config.read().await.name.clone();
+
+        let hook = self.vfs_mount_test_hook.lock().await.clone();
+        let mounted = vfs_mode::attach(vfs, mountpoint, &name, &cache_dir, cap, hook.as_ref()).await?;
+        self.attached(mounted, mountpoint).await;
+
+        Ok(())
+    }
+
+    /// `start_on_demand` up to the attach: the facade, its cache folder and
+    /// the cap that applies to it.
+    async fn build_on_demand(&self) -> Result<(Arc<Vfs>, PathBuf, u64)> {
         let cache_dir = vfs_mode::cache_dir_for(&self.id)?;
         let cap = vfs_mode::effective_cache_cap(&cache_dir);
 
@@ -634,11 +682,7 @@ impl Mount {
             }
         }
 
-        let hook = self.vfs_mount_test_hook.lock().await.clone();
-        let mounted = vfs_mode::attach(vfs, mountpoint, &name, &cache_dir, cap, hook.as_ref()).await?;
-        self.attached(mounted, mountpoint).await;
-
-        Ok(())
+        Ok((vfs, cache_dir, cap))
     }
 
     /// D5: re-attaches the on-demand vfs after a pause, reusing the SAME
@@ -1136,7 +1180,8 @@ impl Mount {
     /// 1). There is no local mirror for a stale on-demand task to apply
     /// to, same reasoning as the launch-time guard.
     pub async fn re_enqueue_offline_tasks(&self) -> Result<usize> {
-        if self.config.read().await.mode == DriveMode::OnDemand || self.mirror_is_down().await {
+        let mode = self.config.read().await.mode;
+        if mode == DriveMode::OnDemand || self.mirror_is_down().await {
             return Ok(0);
         }
         let matcher = self.ignore_matcher.read().await.clone();
@@ -1435,16 +1480,20 @@ impl Mount {
         self.paused.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Pause sync: sets the flag, stops background workers (SSE, periodic
+    /// Pause sync: sets the flag (the caller persists the config), stops background workers (SSE, periodic
     /// sync, props refresh, FS watcher), and cancels running tasks.
     /// The command processor stays alive so it can process Resume.
     pub async fn pause(&self) {
         self.paused.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.config.write().await.paused = true;
         tracing::info!(target: "drive::mounts", id = %self.id, "Drive paused");
 
         // D5: unmount an on-demand drive (the volume disappears — no
         // half-alive mount) rather than stop a fs watcher it never had.
-        match self.config.read().await.mode {
+        // The mode is read first: held across the unmount, which reads the
+        // config too, the guard would deadlock with a writer in between.
+        let mode = self.config.read().await.mode;
+        match mode {
             DriveMode::FullMirror => {
                 *self.fs_watcher.lock().await = None;
             }
@@ -1469,11 +1518,13 @@ impl Mount {
     }
 
     /// Resume sync: clears the flag. Callers (DriveManager) are responsible
-    /// for restarting background workers and triggering a full sync.
+    /// for restarting background workers, triggering a full sync and
+    /// persisting the config.
     /// Returns whether the drive WAS paused: of two resumes racing, only one
     /// sees `true`, so only one restarts the workers and remounts.
     pub async fn resume(&self) -> bool {
         let was_paused = self.paused.swap(false, std::sync::atomic::Ordering::SeqCst);
+        self.config.write().await.paused = false;
         if was_paused {
             tracing::info!(target: "drive::mounts", id = %self.id, "Drive resumed");
         }
@@ -1495,7 +1546,8 @@ impl Mount {
 
         // D5: shutdown unmounts an on-demand drive the same way pause does
         // (Drop is only the crash net, not the primary teardown path).
-        match self.config.read().await.mode {
+        let mode = self.config.read().await.mode;
+        match mode {
             DriveMode::FullMirror => {
                 *self.fs_watcher.lock().await = None;
             }

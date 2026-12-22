@@ -385,6 +385,9 @@ impl DriveManager {
         if let Some(hook) = test_hook {
             mount.install_vfs_mount_hook_for_tests(hook).await;
         }
+        if config.paused {
+            return Ok(self.keep_paused(mount).await);
+        }
         if let Err(e) = mount.start().await {
             tracing::error!(target: "drive", drive_id = %config.id, error = ?e, "Failed to start drive");
             let message = folder_problem_message(mode, &e, &config.sync_path);
@@ -464,6 +467,19 @@ impl DriveManager {
         }
 
         Ok(id)
+    }
+
+    /// A drive the user left paused at the last quit: listed, paused, and
+    /// doing nothing until it is resumed (`resume_drive` starts the rest).
+    async fn keep_paused(&self, mount: Mount) -> String {
+        mount.start_paused().await;
+        let mount = Arc::new(mount);
+        mount.spawn_command_processor(mount.clone()).await;
+        mount.spawn_vfs_event_pump().await;
+        let id = mount.id.clone();
+        self.drives.write().await.insert(id.clone(), mount);
+        self.heartbeat_manager.start().await;
+        id
     }
 
     // Search drive by child file path.
@@ -772,18 +788,34 @@ impl DriveManager {
     }
 
     pub async fn pause_drive(&self, id: &str) -> Result<()> {
-        let read_guard = self.drives.read().await;
-        let mount = read_guard
-            .get(id)
-            .ok_or_else(|| anyhow::anyhow!("Drive not found: {}", id))?;
+        let mount = self.get_drive(id).await.ok_or_else(|| anyhow::anyhow!("Drive not found: {}", id))?;
 
         mount.pause().await;
         tracing::info!(target: "drive::manager", drive_id = %id, "Drive paused");
+        self.persist_pause(id).await;
         Ok(())
     }
 
-    /// Resume a paused drive: restart background workers and trigger a full sync.
+    /// Saves a pause or a resume for the next launch. The drive is already
+    /// paused or running: failing to save it does not undo that.
+    async fn persist_pause(&self, id: &str) {
+        if let Err(e) = self.persist().await {
+            tracing::warn!(target: "drive::manager", drive_id = %id, error = %format_args!("{e:#}"), "Failed to save the pause state");
+        }
+    }
+
+    /// Resume a paused drive: restart background workers and trigger a full
+    /// sync. Saved even if it fails: the drive is no longer paused, it waits
+    /// for a "Retry".
     pub async fn resume_drive(&self, id: &str) -> Result<()> {
+        let resumed = self.bring_up_drive(id).await;
+        if self.get_drive(id).await.is_some() {
+            self.persist_pause(id).await;
+        }
+        resumed
+    }
+
+    async fn bring_up_drive(&self, id: &str) -> Result<()> {
         let read_guard = self.drives.read().await;
         let mount = read_guard
             .get(id)
@@ -840,6 +872,7 @@ impl DriveManager {
             }
         }
 
+        mount.finish_late_start().await;
         tracing::info!(target: "drive::manager", drive_id = %id, "Drive resumed");
         Ok(())
     }

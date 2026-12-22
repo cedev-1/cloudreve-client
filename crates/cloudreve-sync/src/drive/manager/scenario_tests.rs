@@ -956,3 +956,57 @@ async fn a_file_that_comes_back_on_the_server_is_synced_again() {
     assert!(!app.dir().join("a.txt").exists());
     assert_eq!(app.cloud.writes(), Vec::<String>::new());
 }
+
+// ------------------------------------------------ a pause survives a restart
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_mirror_drive_is_still_paused_after_a_restart() {
+    let (mut app, id) = synced().await;
+    app.manager.pause_drive(&id).await.unwrap();
+
+    app.relaunch().await;
+    app.cloud.put("later.txt", b"added meanwhile");
+    app.write("mine.txt", b"written while paused");
+    app.manager.start_sync(&id).await.unwrap();
+    watcher_settles().await;
+
+    assert!(app.info(&id).await.paused);
+    let summary = app.manager.get_status_summary(None).await.unwrap();
+    assert_eq!(summary.paused_drives, vec![id.clone()]);
+    assert!(summary.mount_errors.is_empty(), "paused is not a problem: {:?}", summary.mount_errors);
+    assert!(!app.dir().join("later.txt").exists(), "synced while paused");
+    assert_eq!(app.cloud.writes(), Vec::<String>::new());
+
+    app.manager.resume_drive(&id).await.unwrap();
+    let later = app.dir().join("later.txt");
+    until("the drive to catch up", || later.exists() && app.cloud.content("mine.txt").is_some()).await;
+
+    app.relaunch().await;
+    assert!(!app.info(&id).await.paused, "resumed, then paused again by the restart");
+}
+
+/// Not mounted at launch, but its unsent changes still count: removing the
+/// drive warns about them. Mounted once resumed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_on_demand_drive_is_still_paused_after_a_restart() {
+    let mut app = App::new().await;
+    app.manager.install_vfs_mount_hook_for_tests(MountTestHook::new());
+    let config = drive("Lazy", &app.cloud.uri(), app.dir(), DriveMode::OnDemand);
+    let id = app.manager.add_drive(config).await.unwrap();
+    app.manager.pause_drive(&id).await.unwrap();
+
+    app.manager.shutdown().await;
+    app.manager = launch(app.root.path()).await;
+    let hook = MountTestHook::new();
+    app.manager.install_vfs_mount_hook_for_tests(hook.clone());
+    app.manager.load().await.unwrap();
+
+    assert!(app.info(&id).await.paused);
+    assert_eq!(hook.mount_count(), 0, "mounted although paused");
+    assert!(app.manager.get_drive(&id).await.unwrap().vfs.lock().await.is_some(), "its unsent changes are not counted");
+
+    app.manager.resume_drive(&id).await.unwrap();
+    assert_eq!(hook.mount_count(), 1);
+    assert!(!app.info(&id).await.paused);
+    app.manager.remove_drive(&id).await.unwrap();
+}

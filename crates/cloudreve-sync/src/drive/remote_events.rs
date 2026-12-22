@@ -391,9 +391,9 @@ impl Mount {
         // old local copy is removed right here, and its content under the
         // new name can only come from a listing — a download of the new path
         // is a download of a folder. Removed BEFORE that full sync, not by
-        // queued downloads: the full sync forgets the old files' inventory
-        // rows (server-deleted, kept locally), and a download running after
-        // that could no longer tell them from local work.
+        // queued downloads: the full sync marks the old files
+        // deleted on the server and kept here, and a download running after
+        // that would not remove them any more.
         let mut folder_moved = false;
 
         for event in events {
