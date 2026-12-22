@@ -429,18 +429,36 @@ pub async fn show_reauthorize_window(
 }
 
 pub fn show_add_drive_window_impl(app: &AppHandle) {
-    show_drive_window_internal(app, "Add Drive", &get_url_with_lang("index.html/#/add-drive"));
+    show_drive_window_internal(app, "Add Drive", &get_url_with_lang("index.html/#/add-drive"), false);
 }
 
 pub fn show_reauthorize_window_impl(app: &AppHandle, drive_id: &str, site_url: &str, drive_name: &str) {
     let encoded_site_url = urlencoding::encode(site_url);
     let encoded_drive_name = urlencoding::encode(drive_name);
     let url_path = format!("index.html/#/reauthorize/{}/{}/{}", drive_id, encoded_site_url, encoded_drive_name);
-    show_drive_window_internal(app, "Reauthorize Drive", &get_url_with_lang(&url_path));
+    // `n`: a request of its own each time, or asking twice for the same drive
+    // would be the same address, and the page would stay where it was.
+    let url_path = format!("{}&n={}", get_url_with_lang(&url_path), Utc::now().timestamp_millis());
+    show_drive_window_internal(app, "Reauthorize Drive", &url_path, true);
 }
 
-fn show_drive_window_internal(app: &AppHandle, title: &str, url_path: &str) {
+/// `current`, the address of an open window, at the `#` route of `url_path`.
+fn at_route_of(mut current: tauri::Url, url_path: &str) -> tauri::Url {
+    current.set_fragment(url_path.split_once('#').map(|(_, route)| route));
+    current
+}
+
+/// `navigate`: whether a window already open leaves what it was showing for
+/// `url_path`. Not for "add drive": the browser sign-in comes back through it
+/// (deep link), to whichever page started it.
+fn show_drive_window_internal(app: &AppHandle, title: &str, url_path: &str, navigate: bool) {
     if let Some(window) = app.get_webview_window("add-drive") {
+        if navigate {
+            let _ = window.set_title(title);
+            if let Err(e) = window.url().and_then(|current| window.navigate(at_route_of(current, url_path))) {
+                tracing::error!(target: "main", error = %format_args!("{e:#}"), "Failed to navigate the drive window");
+            }
+        }
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -764,6 +782,22 @@ mod tests {
         assert_eq!(
             json(RemoveDriveError::Failed { message: "disk full".into() }),
             serde_json::json!({ "kind": "failed", "message": "disk full" })
+        );
+    }
+
+    /// "Reauthorize" while the add-drive window is open sends that window to
+    /// the reauthorize page: same document, only the route changes, and the
+    /// site and drive name reach it still encoded (they are path segments).
+    #[test]
+    fn an_open_drive_window_is_sent_to_the_reauthorize_route() {
+        let open = tauri::Url::parse("tauri://localhost/index.html/#/add-drive?lng=fr").unwrap();
+        let next = at_route_of(
+            open,
+            "index.html/#/reauthorize/d1/https%3A%2F%2Fcloud.example/My%20Drive%20%231?lng=fr&n=7",
+        );
+        assert_eq!(
+            next.as_str(),
+            "tauri://localhost/index.html/#/reauthorize/d1/https%3A%2F%2Fcloud.example/My%20Drive%20%231?lng=fr&n=7"
         );
     }
 

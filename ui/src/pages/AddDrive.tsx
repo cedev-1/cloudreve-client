@@ -123,8 +123,9 @@ export default function AddDrive({ mode = "add" }: AddDriveProps) {
 
   // Listen for deeplink events from OAuth callback
   useEffect(() => {
-    let unlisten: () => void;
-    listen<string>('deeplink', (event) => {
+    // The promise, not its result: a page left before it settled would keep
+    // listening, and call the sign-in of the page after it a mismatch.
+    const unlisten = listen<string>('deeplink', (event) => {
       console.log("Received deeplink event:", event.payload);
 
       const callbackData = parseDeeplinkUrl(event.payload);
@@ -147,14 +148,10 @@ export default function AddDrive({ mode = "add" }: AddDriveProps) {
       // Transition to final setup page
       if (callbackData.name) setDriveName(callbackData.name);
       setPageState("final_setup");
-    }).then((fn) => {
-      unlisten = fn;
     });
 
     return () => {
-      if (unlisten) {
-        unlisten();
-      }
+      unlisten.then((fn) => fn());
     };
   }, [t]);
 
