@@ -153,6 +153,12 @@ impl<'a> UploadTask<'a> {
         let path_str = self.task.payload.local_path.to_str().context("invalid path")?;
         self.inventory_meta = self.inventory.query_by_path(path_str).context("failed to query inventory")?;
 
+        // Deleted on the server, then changed here: a new file, with no
+        // version there to replace.
+        if self.inventory_meta.as_ref().is_some_and(|m| m.is_gone_from_server()) {
+            self.inventory_meta = None;
+        }
+
         // Whatever queued this upload (a save, a task left from before): while
         // the user has not picked a version, neither may replace the other.
         let unresolved = self

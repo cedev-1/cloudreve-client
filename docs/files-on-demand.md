@@ -44,6 +44,12 @@ This follows the drive's **Delete and rename in the cloud too** switch, on by de
 - **Many files at once**: deleting 200 files or more at once, or more than half of the drive, looks like an accident. Nothing is deleted from your cloud and you get a notification; if it was intended, delete them on the web interface.
 - Nothing is deleted from your cloud while the drive is paused (deletions made meanwhile are sent when it resumes), nor when the sync folder itself is missing (an unplugged disk, a folder deleted or moved away): see below. Ignored files (system junk, your ignore patterns) never cause a deletion.
 
+### Deleting in the cloud
+
+A file deleted from the web or another device while the app is running and connected is deleted from this computer too, unless you changed it since it was last synced.
+
+If it was deleted while the app was closed or offline, the copy on this computer is **kept**, because it may be the last one, but it is not sent back to your cloud. Delete it here if you no longer need it. If you do want it back in your cloud, save it again or rename it: it is then uploaded as a new file. A file you had already changed is uploaded by itself.
+
 ### What is not synced
 
 Symbolic links inside the folder are not followed: neither a linked folder's content nor a linked file is sent to your cloud. If you replace a synced folder with a link to it, its copy in the cloud stays there and simply stops being updated.

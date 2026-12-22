@@ -164,7 +164,12 @@ async fn warn_if_sync_will_not_fit(mount: &Mount, local_root: &PathBuf, needed: 
 ///   goes as one item; nothing is deleted when it is a mass deletion (see
 ///   `drive::propagate`). A local rename made offline shows up as this plus
 ///   `(false, true, false)` for the new name: offline renames are not paired.
-/// - `(true, true, false)` : deleted from server → keep the local copy, forget tracking
+/// - `(true, true, false)` : deleted from server → keep the local copy, and do not
+///   send it back while it stays unchanged. (Deleted while this computer is
+///   listening, it is removed here too, by the download task; found out
+///   later, it is not: nothing tells a deletion from a server restored from
+///   an old backup, and the local copy may be the last one.) Changed here
+///   since, or never synced: forgotten, so it goes up as a new file
 /// - `(true, false, false)` : deleted from both → clean DB entry
 /// - `(false, true, false)` : new local file → upload
 /// - `(false, false, true)` : new remote file → download
@@ -393,8 +398,18 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
                     mount.task_queue.enqueue(download_payload(local_path, rf)).await?;
                 }
             }
-            // Deleted from server (still local) → keep local copy, forget tracking
+            // Deleted from server (still local) → keep the local copy; only
+            // one with changes the server never had goes back up
             (true, true, false) => {
+                let Some(db_entry) = db_map.get(rel) else { continue };
+                if db_entry.is_gone_from_server() && !db_entry.is_locally_modified(&local_path) {
+                    continue;
+                }
+                if db_entry.is_synced_copy(&local_path) {
+                    tracing::info!(target: "drive::sync", path = %rel.display(), "Deleted on the server, keeping the local copy without sending it back");
+                    mount.inventory.set_gone_from_server(db_entry, true)?;
+                    continue;
+                }
                 mount
                     .inventory
                     .batch_delete_by_path(vec![&path_str])
@@ -489,6 +504,10 @@ pub async fn full_sync(mount: &Mount, local_root: &PathBuf, remote_path: &str) -
             // Already tracked and present everywhere → check for modifications
             (true, true, true) => {
                 if let (Some(db_entry), Some(rf)) = (db_map.get(rel), remote_map.get(rel)) {
+                    if db_entry.is_gone_from_server() {
+                        // Restored from the server's trash: synced as before.
+                        mount.inventory.set_gone_from_server(db_entry, false)?;
+                    }
                     // The user chose this version over the server's, and the
                     // upload did not get through (paused, app quit, refused):
                     // queue it again (a no-op while it is still queued).

@@ -908,3 +908,51 @@ async fn files_of_the_same_size_are_compared_before_being_adopted() {
     assert_eq!(app.cloud.writes(), Vec::<String>::new());
     assert!(app.cloud.bytes_served() < 2 * 1024 * 1024, "downloaded {} bytes to compare", app.cloud.bytes_served());
 }
+
+// ------------------------------- deleted on the web while the app was closed
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_deleted_on_the_web_while_the_app_was_closed_is_kept_and_not_sent_back() {
+    let (mut app, id) = synced().await;
+    app.manager.shutdown().await;
+    app.cloud.remove("a.txt");
+    app.cloud.remove("b.txt");
+    app.write("b.txt", b"changed here before anyone knew");
+
+    app.relaunch().await;
+    for _ in 0..3 {
+        app.sync(&id).await;
+    }
+
+    assert_eq!(app.read("a.txt"), b"a.txt");
+    assert_eq!(app.cloud.content("a.txt"), None, "sent back");
+    assert_eq!(app.cloud.content("b.txt").unwrap(), b"changed here before anyone knew", "local work was lost");
+
+    // Changed later on, it is a new file.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    app.write("a.txt", b"I need this one after all");
+    watcher_settles().await;
+    app.idle(&id).await;
+    assert_eq!(app.cloud.content("a.txt").unwrap(), b"I need this one after all");
+    assert!(app.conflicts(&id).is_empty());
+}
+
+/// Restored from the server's trash: synced again as if nothing happened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_comes_back_on_the_server_is_synced_again() {
+    let (app, id) = synced().await;
+    app.cloud.remove("a.txt");
+    app.sync(&id).await;
+
+    app.cloud.put("a.txt", b"another version");
+    app.sync(&id).await;
+    assert_eq!(app.read("a.txt"), b"another version");
+
+    app.cloud.remove("a.txt");
+    app.sync(&id).await;
+    std::fs::remove_file(app.dir().join("a.txt")).unwrap();
+    watcher_settles().await;
+    app.sync(&id).await;
+    assert!(!app.dir().join("a.txt").exists());
+    assert_eq!(app.cloud.writes(), Vec::<String>::new());
+}

@@ -313,6 +313,24 @@ impl InventoryDb {
         rows.into_iter().map(FileMetadata::try_from).collect()
     }
 
+    /// Records that `file` is no longer on the server, or is there again.
+    /// See `FileMetadata::is_gone_from_server`.
+    pub fn set_gone_from_server(&self, file: &FileMetadata, gone: bool) -> Result<()> {
+        let mut metadata = file.metadata.clone();
+        if gone {
+            metadata.insert(crate::inventory::GONE_FROM_SERVER_KEY.to_string(), "1".to_string());
+        } else {
+            metadata.remove(crate::inventory::GONE_FROM_SERVER_KEY);
+        }
+        let json = serde_json::to_string(&metadata).context("Failed to serialize metadata map")?;
+        let mut conn = self.connection()?;
+        diesel::update(file_metadata_dsl::file_metadata.filter(file_metadata_dsl::id.eq(file.id)))
+            .set(file_metadata_dsl::metadata.eq(json))
+            .execute(&mut conn)
+            .context("Failed to record a file deleted on the server")?;
+        Ok(())
+    }
+
     /// The user gave up the local version of a conflicted file: clears the
     /// conflict, and makes the row match no server version
     /// (`NEVER_SYNCED_ETAG`). Should the download that follows not get

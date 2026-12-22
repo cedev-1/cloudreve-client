@@ -260,8 +260,12 @@ async fn remote_deletion_preserves_local_file() {
         env.local_path("memories.jpg").exists(),
         "local file must survive a remote deletion"
     );
-    assert!(env.db_entry("memories.jpg").is_none(), "tracking forgotten");
     assert!(env.all_tasks().is_empty());
+
+    // Nor does it come back on the server at the next sync: it was deleted
+    // there on purpose.
+    env.full_sync().await.unwrap();
+    assert!(env.all_tasks().is_empty(), "the deleted file was sent back");
 }
 
 // ---------------------------------------------------------------------------
