@@ -151,6 +151,7 @@
     "cancel": "キャンセル",
     "driveStatus": {
       "active": "アクティブ",
+      "paused": "一時停止中",
       "eventPushLost": "リアルタイムイベントプッシュが切断",
       "offline": "オフライン",
       "credentialExpired": "認証期限切れ",

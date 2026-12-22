@@ -151,6 +151,7 @@
     "cancel": "Anuluj",
     "driveStatus": {
       "active": "Aktywny",
+      "paused": "Wstrzymany",
       "eventPushLost": "Utracono połączenie z powiadomieniami w czasie rzeczywistym",
       "offline": "Offline",
       "credentialExpired": "Dane uwierzytelniające wygasły",

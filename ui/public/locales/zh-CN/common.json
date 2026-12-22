@@ -151,6 +151,7 @@
     "cancel": "取消",
     "driveStatus": {
       "active": "活跃",
+      "paused": "已暂停",
       "eventPushLost": "实时事件推送丢失",
       "offline": "离线",
       "credentialExpired": "凭证已过期",

@@ -1196,6 +1196,8 @@ impl DriveManager {
                 DriveInfoStatus::MountFailed
             } else if drive_state.is_credential_expired() {
                 DriveInfoStatus::CredentialExpired
+            } else if mount.is_paused() {
+                DriveInfoStatus::Paused
             } else if !self.heartbeat_manager.is_online() {
                 DriveInfoStatus::Offline
             } else if !drive_state.is_event_push_subscribed() {

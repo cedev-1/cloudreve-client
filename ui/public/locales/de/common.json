@@ -151,6 +151,7 @@
     "cancel": "Abbrechen",
     "driveStatus": {
       "active": "Aktiv",
+      "paused": "Pausiert",
       "eventPushLost": "Echtzeit-Event-Push unterbrochen",
       "offline": "Offline",
       "credentialExpired": "Anmeldedaten abgelaufen",

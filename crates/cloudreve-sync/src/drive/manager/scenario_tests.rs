@@ -1042,7 +1042,9 @@ async fn a_paused_mirror_drive_is_still_paused_after_a_restart() {
     app.manager.start_sync(&id).await.unwrap();
     watcher_settles().await;
 
-    assert!(app.info(&id).await.paused);
+    let info = app.info(&id).await;
+    assert!(info.paused);
+    assert!(matches!(info.status, DriveInfoStatus::Paused), "{:?}", info.status);
     let summary = app.manager.get_status_summary(None).await.unwrap();
     assert_eq!(summary.paused_drives, vec![id.clone()]);
     assert!(summary.mount_errors.is_empty(), "paused is not a problem: {:?}", summary.mount_errors);
@@ -1054,7 +1056,9 @@ async fn a_paused_mirror_drive_is_still_paused_after_a_restart() {
     until("the drive to catch up", || later.exists() && app.cloud.content("mine.txt").is_some()).await;
 
     app.relaunch().await;
-    assert!(!app.info(&id).await.paused, "resumed, then paused again by the restart");
+    let info = app.info(&id).await;
+    assert!(!matches!(info.status, DriveInfoStatus::Paused), "{:?}", info.status);
+    assert!(!info.paused, "resumed, then paused again by the restart");
 }
 
 /// Not mounted at launch, but its unsent changes still count: removing the
