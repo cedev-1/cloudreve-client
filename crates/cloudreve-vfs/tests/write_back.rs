@@ -556,7 +556,7 @@ async fn a_remote_change_since_the_draft_began_becomes_a_conflict_copy() {
     match event {
         VfsEvent::ConflictSaved { original, conflict_copy } => {
             assert!(original.ends_with("shared.txt"));
-            assert!(conflict_copy.contains("(conflict "));
+            assert!(common::name_of(&conflict_copy).contains("(conflict "));
         }
         other => panic!("unexpected event: {other:?}"),
     }
@@ -1701,7 +1701,7 @@ async fn a_file_created_on_both_sides_keeps_both_versions() {
         other => panic!("expected [Queued, ConflictSaved], got {other:?}"),
     };
     vfs.wait_for_writeback_idle().await;
-    assert_eq!(env.uploaded_content(copy.rsplit('/').next().unwrap()), Some(local_bytes));
+    assert_eq!(env.uploaded_content(&common::name_of(&copy)), Some(local_bytes));
     assert_eq!(env.uploaded_content("raced.txt"), None, "their file was overwritten");
     assert_eq!(env.remote_entry(&uri_of("raced.txt")), Some((17, "server-side-etag".to_string())));
     assert_eq!(env.upload_session_count(), 2, "one refused, one for the copy");

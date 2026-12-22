@@ -992,6 +992,7 @@ fn to_nfsstat3(errno: FrontendErrno) -> nfsstat3 {
         FrontendErrno::IsDir => nfsstat3::NFS3ERR_ISDIR,
         // Junk (`crate::junk`): NFSv3's own codes for both conditions.
         FrontendErrno::Access => nfsstat3::NFS3ERR_ACCES,
+        FrontendErrno::InvalidName => nfsstat3::NFS3ERR_INVAL,
         FrontendErrno::CrossDevice => nfsstat3::NFS3ERR_XDEV,
         FrontendErrno::NoSpace => nfsstat3::NFS3ERR_NOSPC,
         FrontendErrno::FileTooBig => nfsstat3::NFS3ERR_FBIG,
@@ -1086,6 +1087,11 @@ mod tests {
     fn junk_refusals_map_to_acces_and_xdev() {
         assert_eq!(to_nfsstat3(FrontendErrno::Access), nfsstat3::NFS3ERR_ACCES);
         assert_eq!(to_nfsstat3(FrontendErrno::CrossDevice), nfsstat3::NFS3ERR_XDEV);
+    }
+
+    #[test]
+    fn a_name_the_server_never_accepts_maps_to_inval() {
+        assert_eq!(to_nfsstat3(FrontendErrno::InvalidName), nfsstat3::NFS3ERR_INVAL);
     }
 
     #[test]

@@ -103,6 +103,16 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
 - A draft is a full local copy (`~/.cloudreve/vfs-cache/<drive>/drafts/`) plus
   `draft.json` (path, base etag, state). Partial writes to an existing file
   first materialize its current content.
+- `remote_path` everywhere (tree, drafts, cache, locks, events) is a canonical
+  URI: names percent-encoded one way, whatever spelling the server or an old
+  version used, because it is compared as a string. Build one with `child_uri`,
+  read one from outside with `canonical_uri`, show a name with `uri_name`
+  (`cloudreve_api::models::uri`); never join a name by hand: the server takes
+  a raw `#` or `?` for the end of the path. Server events carry plain paths
+  (`descendant_uri`).
+- Drafts written before that (`draft.json` without `format`) are filed again
+  under their canonical path at launch. Two that turn out to be the same file
+  are both kept, one as a conflicted copy.
 - On restart, every draft is queued again (`Editing` and `Uploading` are
   demoted to `Pending`): nothing written is lost by quitting or crashing. A
   draft that cannot be read back is moved to `drafts/quarantine/`, never
@@ -270,6 +280,9 @@ docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor:u
 - Extended attributes and Finder tags are kept in memory only (forgotten at
   quit); permissions, owners and times set by programs are not stored.
 - No symlinks, hard links or special files on the drive.
+- Names Cloudreve refuses whatever its settings (`\ / : * ? " < > |`) are refused
+  with EINVAL. What a storage policy forbids on top is only known when the
+  upload fails.
 - The quota shown by the OS is a fixed 1 TiB, not the cloud's real quota.
 - Renaming a folder that contains unsaved changes is refused (busy) until they
   are uploaded.

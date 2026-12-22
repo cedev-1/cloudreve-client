@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use cloudreve_api::{
     api::explorer::FileEventsApi,
     models::explorer::{FileEvent, FileEventData, FileEventType},
+    models::uri::descendant_uri,
 };
 use std::{
     collections::HashMap,
@@ -376,9 +377,11 @@ impl Mount {
         let remote_base = self.config.read().await.remote_path.clone();
 
         for event in &events {
-            vfs.remote_changed(&event_path_to_remote_uri(&remote_base, &event.from)).await;
+            // Relative to the URI this drive subscribed with, not encoded, the
+            // root as "/" (`relativePath`, `pkg/filemanager/fs/dbfs/events.go`).
+            vfs.remote_changed(&descendant_uri(&remote_base, &event.from)).await;
             if event.event_type == FileEventType::Rename && !event.to.is_empty() {
-                vfs.remote_changed(&event_path_to_remote_uri(&remote_base, &event.to)).await;
+                vfs.remote_changed(&descendant_uri(&remote_base, &event.to)).await;
             }
         }
         Ok(())
@@ -537,45 +540,5 @@ impl Mount {
     pub async fn set_event_push_subscribed(&self, subscribed: bool) {
         let mut flags = self.status_flags.lock().await;
         flags.set_event_push_subscribed(subscribed);
-    }
-}
-
-/// Turns an SSE event's `from`/`to` into the full `cloudreve://` uri
-/// `VfsTree`'s `NodeAttr::remote_path` uses, so `invalidate_path`'s exact-
-/// string comparisons actually match.
-///
-/// The server sends `from`/`to` already relative to the URI this drive
-/// subscribed with (`remote_base`/`config.remote_path`) — decoded, leading-
-/// slash-prefixed, root as `"/"` (confirmed against the Cloudreve server's
-/// `relativePath`, `pkg/filemanager/fs/dbfs/events.go`). Deliberately plain
-/// string concatenation, NOT `CrUri::join` (which percent-encodes each
-/// segment it's given): the tree's own `NodeAttr::remote_path` entries are
-/// never percent-encoded either — `VfsTree::ensure_listed` stores the
-/// server listing's `path` field verbatim — so re-encoding here would make
-/// every invalidation silently miss its target for any name that needed
-/// encoding at all.
-fn event_path_to_remote_uri(remote_base: &str, event_path: &str) -> String {
-    if event_path.is_empty() || event_path == "/" {
-        remote_base.to_string()
-    } else {
-        format!("{remote_base}{event_path}")
-    }
-}
-
-#[cfg(test)]
-mod event_path_tests {
-    use super::*;
-
-    #[test]
-    fn root_event_path_maps_to_the_remote_base_itself() {
-        assert_eq!(event_path_to_remote_uri("cloudreve://my/sync", "/"), "cloudreve://my/sync");
-    }
-
-    #[test]
-    fn a_nested_event_path_is_appended_verbatim() {
-        assert_eq!(
-            event_path_to_remote_uri("cloudreve://my/sync", "/a/b.txt"),
-            "cloudreve://my/sync/a/b.txt"
-        );
     }
 }

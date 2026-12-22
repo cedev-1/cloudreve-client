@@ -280,13 +280,9 @@ impl Remote {
         Remote { url: self.url.clone(), token: self.token.clone(), root: self.root.clone(), http: self.http.clone() }
     }
 
+    /// `rel` is a plain path: each name is encoded, as the web app does.
     pub fn uri(&self, rel: &str) -> String {
-        let rel = rel.trim_matches('/');
-        if rel.is_empty() {
-            self.root.clone()
-        } else {
-            format!("{}/{}", self.root, rel)
-        }
+        rel.split('/').filter(|name| !name.is_empty()).fold(self.root.clone(), |uri, name| format!("{uri}/{}", enc(name)))
     }
 
     fn api(&self, path: &str) -> String {

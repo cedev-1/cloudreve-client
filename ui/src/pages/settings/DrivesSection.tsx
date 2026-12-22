@@ -40,6 +40,7 @@ import type { DriveInfo, DriveMode, RemoveDriveError } from "./types";
 import {  SecondaryButton, SecondaryErrorButton } from "../../common/StyledComponent";
 import { ask } from '@tauri-apps/plugin-dialog';
 import { platform } from "@tauri-apps/plugin-os";
+import { displayRemotePath } from "../../utils/remotePath";
 
 interface DriveInfoResponse {
   id: string;
@@ -498,7 +499,7 @@ export default function DrivesSection() {
                     </Box>
 
                     {/* Site URL */}
-                    <Tooltip title={drive.remote_path} placement="bottom-start">
+                    <Tooltip title={displayRemotePath(drive.remote_path)} placement="bottom-start">
                       <Box
                         sx={{
                           display: "flex",

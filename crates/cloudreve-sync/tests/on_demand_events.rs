@@ -41,8 +41,44 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 type Files = Arc<Mutex<HashMap<String, Vec<Value>>>>;
 type Hits = Arc<Mutex<HashMap<String, u32>>>;
 
-/// Listing endpoint, keyed by the `uri` query param exactly as
-/// `ExplorerApiExt::list_files_all` sends it — unlike `TestEnv::
+/// The plain path the real server reads in `uri` (Go's `url.Parse`), `None`
+/// if it refuses it. `Files` and `Hits` are keyed by it.
+fn server_path(uri: &str) -> Option<String> {
+    let mut plain = Vec::new();
+    let mut bytes = uri.split(['#', '?']).next()?.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let (high, low) = (bytes.next()? as char, bytes.next()? as char);
+            plain.push((high.to_digit(16)? * 16 + low.to_digit(16)?) as u8);
+        } else {
+            plain.push(b);
+        }
+    }
+    String::from_utf8(plain).ok()
+}
+
+/// `entry` as the server sends it: names encoded in its `path`.
+fn sent(mut entry: Value) -> Value {
+    let plain = entry["path"].as_str().unwrap_or_default().trim_start_matches("cloudreve://").to_string();
+    let encoded: String = plain
+        .bytes()
+        .map(|b| match b {
+            b'/' | b'-' | b'_' | b'.' | b'(' | b')' => (b as char).to_string(),
+            b if b.is_ascii_alphanumeric() => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    entry["path"] = json!(format!("cloudreve://{encoded}"));
+    entry
+}
+
+fn uri_param(req: &Request) -> String {
+    let uri = req.url.query_pairs().find(|(k, _)| k == "uri").map(|(_, v)| v.into_owned()).unwrap_or_default();
+    server_path(&uri).unwrap_or_else(|| panic!("the server cannot parse {uri}"))
+}
+
+/// Listing endpoint, keyed by the folder the `uri` query param
+/// `ExplorerApiExt::list_files_all` sends names — unlike `TestEnv::
 /// set_remote_files` (which answers every directory identically), this
 /// lets a test tell "listed the root" and "listed a subdirectory" apart,
 /// and count each independently (`hits_for`).
@@ -54,14 +90,10 @@ async fn mount_listing_mock(server: &MockServer) -> (Files, Hits) {
     Mock::given(method("GET"))
         .and(path("/api/v4/file"))
         .respond_with(move |req: &Request| {
-            let uri = req
-                .url
-                .query_pairs()
-                .find(|(k, _)| k == "uri")
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_default();
+            let uri = uri_param(req);
             *hits_captured.lock().unwrap().entry(uri.clone()).or_default() += 1;
             let dir_files = files_captured.lock().unwrap().get(&uri).cloned().unwrap_or_default();
+            let dir_files: Vec<Value> = dir_files.into_iter().map(sent).collect();
             ResponseTemplate::new(200).set_body_json(json!({
                 "code": 0,
                 "msg": "",
@@ -85,12 +117,7 @@ async fn mount_listing_mock(server: &MockServer) -> (Files, Hits) {
     Mock::given(method("GET"))
         .and(path("/api/v4/file/info"))
         .respond_with(move |req: &Request| {
-            let uri = req
-                .url
-                .query_pairs()
-                .find(|(k, _)| k == "uri")
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_default();
+            let uri = uri_param(req);
             let entry = uri.rsplit_once('/').and_then(|(dir, name)| {
                 files_captured
                     .lock()
@@ -101,7 +128,7 @@ async fn mount_listing_mock(server: &MockServer) -> (Files, Hits) {
                     .cloned()
             });
             match entry {
-                Some(entry) => ResponseTemplate::new(200).set_body_json(json!({ "code": 0, "msg": "", "data": entry })),
+                Some(entry) => ResponseTemplate::new(200).set_body_json(json!({ "code": 0, "msg": "", "data": sent(entry) })),
                 None => ResponseTemplate::new(200).set_body_json(json!({ "code": 40016, "msg": "Path not exist" })),
             }
         })
@@ -186,7 +213,7 @@ async fn mount_upload_mocks(server: &MockServer, files: &Files) -> Arc<AtomicU32
             let uri = body.get("uri").and_then(Value::as_str).unwrap_or_default().to_string();
             let size = body.get("size").and_then(Value::as_i64).unwrap_or_default();
             let session_id = format!("mock-session-{}", uuid::Uuid::new_v4());
-            if let Some((dir, name)) = uri.rsplit_once('/') {
+            if let Some((dir, name)) = server_path(&uri).expect("a valid uri").rsplit_once('/') {
                 let mut files = files.lock().unwrap();
                 let listed = files.entry(dir.to_string()).or_default();
                 listed.retain(|f| f.get("name").and_then(Value::as_str) != Some(name));
@@ -315,6 +342,39 @@ data: [{"type":"modify","file_id":"f1","from":"/a/b.txt"}]
         "an SSE modify event for a/b.txt must invalidate a/'s cached listing so the next \
          readdir refetches"
     );
+}
+
+/// The server announces plain paths and lists encoded ones: both must name
+/// the same file.
+#[tokio::test]
+async fn an_event_about_a_name_that_needs_encoding_reaches_its_file() {
+    let env = TestEnv::with_mode(DriveMode::OnDemand).await;
+    let (files, _hits) = mount_listing_mock(&env.server).await;
+    set_files(&files, REMOTE_BASE, vec![remote_dir_at("Factures #2026", REMOTE_BASE)]);
+    let folder = format!("{REMOTE_BASE}/Factures #2026");
+    let name = "\u{e9}t\u{e9} 100% a+b.pdf";
+    set_files(&files, &folder, vec![remote_file_at(name, &folder, 5, "e1")]);
+
+    let vfs = env.mount.vfs.lock().await.clone().expect("on-demand vfs");
+    let (dir, _) = vfs.lookup(vfs.tree().root(), "Factures #2026").await.unwrap().expect("folder");
+    let (file, attr) = vfs.lookup(dir, name).await.unwrap().expect("file");
+    assert_eq!(attr.size, 5);
+    let nudged = vfs.record_nudges_for_tests();
+
+    set_files(&files, &folder, vec![remote_file_at(name, &folder, 42, "e2")]);
+    let event = format!(r#"{{"type":"modify","file_id":"f1","from":"/Factures #2026/{name}"}}"#);
+    mount_sse(&env.server, format!("event: event\ndata: [{event}]\n\n")).await;
+    tokio::spawn(run_remote_event_loop(env.mount.clone()));
+
+    // Within less than the 5 s a listing stays fresh on its own.
+    for _ in 0..60 {
+        if !nudged.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(*nudged.lock().unwrap(), vec!["Factures #2026".to_string()], "the folder on screen was not refreshed");
+    assert_eq!(vfs.getattr(file).await.unwrap().unwrap().size, 42);
 }
 
 // ---------------------------------------------------------------------

@@ -617,6 +617,7 @@ fn to_errno(errno: FrontendErrno) -> i32 {
         // condition (`man 2 rename`'s "newpath is a non-empty directory").
         FrontendErrno::IsDir => libc::EISDIR,
         FrontendErrno::Access => libc::EACCES,
+        FrontendErrno::InvalidName => libc::EINVAL,
         FrontendErrno::CrossDevice => libc::EXDEV,
         FrontendErrno::NoSpace => libc::ENOSPC,
         FrontendErrno::FileTooBig => libc::EFBIG,
@@ -698,6 +699,11 @@ mod tests {
     fn junk_refusals_map_to_eacces_and_exdev() {
         assert_eq!(to_errno(FrontendErrno::Access), libc::EACCES);
         assert_eq!(to_errno(FrontendErrno::CrossDevice), libc::EXDEV);
+    }
+
+    #[test]
+    fn a_name_the_server_never_accepts_maps_to_einval() {
+        assert_eq!(to_errno(FrontendErrno::InvalidName), libc::EINVAL);
     }
 
     #[test]

@@ -206,6 +206,110 @@ async fn unicode_emoji_spaced_long_and_deeply_nested_names_list_and_read_back() 
     fx.remote.cleanup().await;
 }
 
+/// Names a uri cannot hold as they are, or that have several spellings.
+const SPECIAL_NAMES: [&str; 8] = ["a b", "\u{e9}", "#1", "100% done", "%20", "a+b", "a&b=c", "\u{1f389}"];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn numbered_invoices_all_reach_the_server_each_with_its_own_content() {
+    let Some(fx) = Fx::new("invoices").await else { return };
+    for n in 1..=3 {
+        fx.write_new(&format!("Invoice #{n}.pdf"), format!("invoice number {n}").as_bytes()).await;
+        fx.settle().await;
+    }
+    assert_eq!(fx.remote.names("").await, ["Invoice #1.pdf", "Invoice #2.pdf", "Invoice #3.pdf"]);
+    for n in 1..=3 {
+        let got = server_bytes(&fx.remote, &format!("Invoice #{n}.pdf")).await;
+        assert_eq!(got, format!("invoice number {n}").into_bytes());
+    }
+    fx.remote.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn special_names_survive_every_operation() {
+    for (i, name) in SPECIAL_NAMES.into_iter().enumerate() {
+        let Some(mut fx) = Fx::new(&format!("special-{i}")).await else { return };
+        let root = fx.node("").await;
+
+        // Create, then edit in place once the server listed it.
+        fx.write_new(name, b"first").await;
+        fx.settle().await;
+        assert_eq!(server_bytes(&fx.remote, name).await, b"first", "{name:?}");
+        fx.vfs.tree().invalidate_path(&fx.remote.root).await;
+        let h = fx.vfs.open(fx.node(name).await).await.unwrap();
+        fx.vfs.write(h, 5, b" and second").await.unwrap();
+        fx.vfs.close(h).await.unwrap();
+        fx.settle().await;
+        assert_eq!(server_bytes(&fx.remote, name).await, b"first and second", "{name:?}");
+        assert_eq!(fx.remote.names("").await, [name], "a stray file appeared next to {name:?}");
+        while let Ok(event) = fx.events.try_recv() {
+            assert!(!matches!(event, VfsEvent::ConflictSaved { .. }), "false conflict on {name:?}: {event:?}");
+        }
+
+        // An editor's safe save.
+        let temporary = format!("{name}.tmp");
+        fx.write_new(&temporary, b"saved safely").await;
+        fx.vfs.rename(root, &temporary, root, name).await.unwrap();
+        fx.settle().await;
+        assert_eq!(server_bytes(&fx.remote, name).await, b"saved safely", "{name:?}");
+        assert_eq!(fx.remote.names("").await, [name], "{name:?}");
+
+        // An edit made elsewhere, announced, then one made on both sides.
+        fx.remote.put(name, b"edited elsewhere").await;
+        fx.vfs.remote_changed(&fx.remote.uri(name)).await;
+        assert_eq!(fx.read(name).await, b"edited elsewhere", "{name:?}");
+        let h = fx.vfs.open(fx.node(name).await).await.unwrap();
+        fx.vfs.write(h, 0, b"MINE").await.unwrap();
+        fx.remote.put(name, b"theirs").await;
+        fx.vfs.close(h).await.unwrap();
+        fx.settle().await;
+        assert_eq!(server_bytes(&fx.remote, name).await, b"theirs", "{name:?}");
+        let names = fx.remote.names("").await;
+        let copy = names.iter().find(|n| n.as_str() != name).unwrap_or_else(|| panic!("no conflict copy: {names:?}"));
+        assert!(copy.starts_with(&format!("{name} (conflict ")), "{copy:?}");
+        assert_eq!(server_bytes(&fx.remote, copy).await, b"MINEed elsewhere", "{name:?}");
+        fx.vfs.remote_changed(&fx.remote.uri(copy)).await;
+        fx.vfs.unlink(root, copy).await.unwrap();
+
+        // Folders: made, filled, renamed, and emptied.
+        let folder = format!("folder {name}");
+        let dir = fx.vfs.mkdir(root, &folder).await.unwrap();
+        fx.vfs.rename(root, name, dir, name).await.unwrap();
+        let renamed = format!("{name} (2)");
+        fx.vfs.rename(root, &folder, root, &renamed).await.unwrap();
+        assert_eq!(server_bytes(&fx.remote, &format!("{renamed}/{name}")).await, b"theirs", "{name:?}");
+        assert_eq!(fx.names("").await, [renamed.as_str()], "{name:?}");
+        assert_eq!(fx.read(&format!("{renamed}/{name}")).await, b"theirs");
+        fx.vfs.unlink(dir, name).await.unwrap();
+        fx.vfs.unlink(root, &renamed).await.unwrap();
+        assert_eq!(fx.remote.names("").await, Vec::<String>::new());
+        fx.remote.cleanup().await;
+    }
+}
+
+/// The names this client refuses are those the server refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_refuses_the_names_refused_here() {
+    let Some(fx) = Fx::new("illegal").await else { return };
+    let root = fx.node("").await;
+    let http = reqwest::Client::new();
+    let token = fx.e2e.password_token().await;
+    for name in ["12:30", "what?", "a*b", "a\\b", "a\"b", "a<b", "a>b", "a|b"] {
+        assert!(fx.vfs.create(root, name).await.is_err(), "{name:?} accepted here");
+        let answer: serde_json::Value = http
+            .post(format!("{}/api/v4/file/create", fx.e2e.url))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "uri": fx.remote.uri(name), "type": "folder" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_ne!(answer["code"], 0, "the server accepts {name:?}: refused here for nothing");
+    }
+    fx.remote.cleanup().await;
+}
+
 // ------------------------------------------------------------------- read
 
 #[tokio::test(flavor = "multi_thread")]

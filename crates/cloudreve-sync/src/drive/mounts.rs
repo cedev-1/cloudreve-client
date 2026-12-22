@@ -1327,9 +1327,8 @@ impl Mount {
                 // `cloudreve://…` remote uri (`VfsEvent`'s own doc; traced
                 // to `ConflictSaved`'s emission site in `writeback.rs`,
                 // which passes `remote_path.to_string()` straight through —
-                // `NodeAttr::remote_path` for a child is built as
-                // `format!("{parent_path}/{name}")` off the tree's
-                // `remote_base`, so it is NEVER a local path). Every OTHER
+                // names encoded, off the tree's `remote_base`, so it is
+                // NEVER a local path). Every OTHER
                 // `send_conflict_toast` call site (`tasks/upload.rs`,
                 // `tasks/download.rs`, `drive/sync.rs`) passes a genuine
                 // local filesystem path — `toast.rs` renders it with
@@ -1372,8 +1371,7 @@ impl Mount {
             Ok(sync_path.join(relative))
         })();
         mapped.unwrap_or_else(|_| {
-            let name = remote_path.rsplit('/').next().unwrap_or(remote_path);
-            sync_path.join(name)
+            sync_path.join(cloudreve_api::models::uri::uri_name(remote_path))
         })
     }
 

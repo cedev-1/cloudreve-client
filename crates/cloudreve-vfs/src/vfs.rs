@@ -21,6 +21,7 @@ use cloudreve_api::api::ExplorerApi;
 use cloudreve_api::models::explorer::{
     CreateFileService, DeleteFileService, FileURLService, MoveFileService, RenameFileService,
 };
+use cloudreve_api::models::uri::{canonical_uri, child_uri, uri_name};
 use tokio::sync::{mpsc, Mutex, RwLock};
 
 use crate::cache::{BlockCache, FileKey, BLOCK_SIZE};
@@ -436,6 +437,34 @@ impl std::fmt::Display for JunkNameError {
 
 impl std::error::Error for JunkNameError {}
 
+/// Returned by [`Vfs::create`], [`Vfs::mkdir`] and [`Vfs::rename`] for a new
+/// name the server never accepts: frontends answer EINVAL at once, instead
+/// of keeping a file whose upload fails forever. Detectable via
+/// `anyhow::Error::downcast_ref::<InvalidNameError>()`.
+#[derive(Debug, Clone)]
+pub struct InvalidNameError {
+    pub name: String,
+}
+
+impl std::fmt::Display for InvalidNameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?} is not a name the server accepts: \\ / : * ? \" < > | are not allowed", self.name)
+    }
+}
+
+impl std::error::Error for InvalidNameError {}
+
+/// Refuses what Cloudreve refuses whatever its settings (`validateFileName`,
+/// `pkg/filemanager/fs/dbfs/validator.go`). What a storage policy forbids on
+/// top of it (extensions, a name pattern) is for the server to say. A `/`
+/// typed in Finder arrives here as `:`.
+fn check_new_name(name: &str) -> Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+        return Err(anyhow::Error::new(InvalidNameError { name: name.to_string() }));
+    }
+    Ok(())
+}
+
 /// Returned by [`Vfs::rename`] for a local-only junk file (see
 /// `crate::junk`) renamed onto a real name. The overlay and the synced
 /// tree behave like two filesystems, so frontends answer EXDEV, exactly
@@ -536,7 +565,7 @@ impl JunkOverlay {
     /// The drive folder's icon and the root's own sidecar (its Finder
     /// info, `crate::appledouble`): never forgotten to make room.
     fn is_pinned(path: &str) -> bool {
-        let leaf = path.rsplit('/').next().unwrap_or(path);
+        let leaf = uri_name(path);
         leaf == ".VolumeIcon.icns" || leaf == "Icon\r" || leaf == crate::appledouble::ROOT_SIDECAR_NAME
     }
 
@@ -831,6 +860,7 @@ impl Vfs {
         cache_dir: &Path,
         cache_max_bytes: u64,
     ) -> Result<(Self, mpsc::UnboundedReceiver<VfsEvent>)> {
+        let remote_base = canonical_uri(&remote_base);
         let remote_base_label = remote_base.clone();
         let tree = Arc::new(VfsTree::new(client.clone(), remote_base));
         // D1 TRAP: `BlockCache::open` deletes any directory under its root
@@ -1579,7 +1609,7 @@ impl Vfs {
     /// transitions). Same non-`#[cfg(test)]` reasoning as the two methods
     /// above. Reproduces the state a cycle that died midway leaves behind.
     pub async fn set_draft_state_for_tests(&self, remote_path: &str, state: DraftState) -> Result<()> {
-        self.drafts.lock().await.set_state(remote_path, state)
+        self.drafts.lock().await.set_state(&canonical_uri(remote_path), state)
     }
 
     /// Test-only: reads a draft's current state directly, without going
@@ -1590,7 +1620,7 @@ impl Vfs {
     /// `wait_for_writeback_idle`, which a still-in-flight or panicked
     /// attempt may not resolve promptly (phase 4, this task's panic test).
     pub async fn draft_state_for_tests(&self, remote_path: &str) -> Option<DraftState> {
-        self.drafts.lock().await.state(remote_path)
+        self.drafts.lock().await.state(&canonical_uri(remote_path))
     }
 
     /// Test-only: makes the very next write-back `process` call panic right
@@ -1669,11 +1699,14 @@ impl Vfs {
             .getattr(parent)
             .await?
             .context("create: unknown parent (readdir/lookup it first)")?;
-        let remote_path = format!("{}/{name}", parent_attr.remote_path);
+        let remote_path = child_uri(&parent_attr.remote_path, name);
 
         let junk_kind = self.junk_kind(name);
         if junk_kind == Some(JunkKind::Reserved) {
             return Err(anyhow::Error::new(JunkNameError { name: name.to_string() }));
+        }
+        if junk_kind.is_none() {
+            check_new_name(name)?;
         }
 
         let open_lock = self.open_lock_for(&remote_path);
@@ -1779,13 +1812,14 @@ impl Vfs {
         if junk::classify(name).is_some() {
             return Err(anyhow::Error::new(JunkNameError { name: name.to_string() }));
         }
+        check_new_name(name)?;
         let parent_attr = self
             .tree
             .getattr(parent)
             .await?
             .context("mkdir: unknown parent (readdir/lookup it first)")?;
         anyhow::ensure!(parent_attr.is_dir, "mkdir: parent is not a directory");
-        let uri = format!("{}/{name}", parent_attr.remote_path);
+        let uri = child_uri(&parent_attr.remote_path, name);
 
         self.client
             .create_file(&CreateFileService {
@@ -2093,7 +2127,7 @@ impl Vfs {
             .getattr(new_parent)
             .await?
             .context("rename: unknown new_parent (readdir/lookup it first)")?;
-        let new_path = format!("{}/{new_name}", new_parent_attr.remote_path);
+        let new_path = child_uri(&new_parent_attr.remote_path, new_name);
 
         if old_path == new_path {
             return Ok(()); // renaming onto itself: nothing to do.
@@ -2114,7 +2148,8 @@ impl Vfs {
             None if source_is_junk => {
                 return Err(anyhow::Error::new(CrossOverlayRenameError { remote_path: old_path }));
             }
-            _ => {}
+            None => check_new_name(new_name)?,
+            Some(JunkKind::LocalOnly) => {}
         }
 
         // D10 (phase 4, outermost lock — see `namespace_lock`'s and this
@@ -2265,8 +2300,8 @@ impl Vfs {
             if let Err(err) = relocated {
                 if let (Some(aside), Some(dest)) = (&aside, &dest_remote) {
                     // Its own spelling, not `new_name`'s (see `tree::to_nfc`).
-                    let dest_name = dest.remote_path.rsplit('/').next().unwrap_or(new_name);
-                    self.undo_step(self.rename_remote(aside, dest_name).await, aside);
+                    let dest_name = uri_name(&dest.remote_path);
+                    self.undo_step(self.rename_remote(aside, &dest_name).await, aside);
                 }
                 // Whatever the server did before failing: look again.
                 self.tree.invalidate_path(&old_path).await;
@@ -2401,7 +2436,7 @@ impl Vfs {
             .getattr(parent)
             .await?
             .context("put_local_only: unknown parent (readdir/lookup it first)")?;
-        let remote_path = format!("{}/{name}", parent_attr.remote_path);
+        let remote_path = child_uri(&parent_attr.remote_path, name);
         self.junk.lock().unwrap().insert(remote_path, JunkFile { data, mtime_secs: unix_now() });
         self.tree.insert_local_entry(parent, name).await?;
         Ok(())
@@ -2584,7 +2619,7 @@ impl Vfs {
     /// after the folder holding it was renamed.
     async fn lookup_junk(&self, parent: NodeId, name: &str) -> Result<Option<(NodeId, NodeAttr)>> {
         let Some(parent_attr) = self.tree.getattr(parent).await? else { return Ok(None) };
-        let path = format!("{}/{name}", parent_attr.remote_path);
+        let path = child_uri(&parent_attr.remote_path, name);
         if !self.junk.lock().unwrap().contains_key(&path) {
             return Ok(None);
         }
@@ -2853,8 +2888,8 @@ impl Vfs {
         } else {
             aside_name(name)
         };
-        let renamed_here = format!("{old_dir}/{via}");
-        let moved = format!("{new_dir}/{via}");
+        let renamed_here = child_uri(old_dir, &via);
+        let moved = child_uri(new_dir, &via);
 
         if via != name {
             self.rename_remote(old_path, &via).await?;
@@ -2891,13 +2926,14 @@ impl Vfs {
     /// Gives the file at `uri` a temporary name in its own folder, to make
     /// room for the one replacing it; returns its new uri.
     async fn move_aside(&self, uri: &str) -> Result<String> {
-        let (dir, name) = uri.rsplit_once('/').context("a file uri without a folder")?;
-        let aside = aside_name(name);
-        let aside_uri = format!("{dir}/{aside}");
+        let (dir, _) = uri.rsplit_once('/').context("a file uri without a folder")?;
+        let name = uri_name(uri);
+        let aside = aside_name(&name);
+        let aside_uri = child_uri(dir, &aside);
         if let Err(err) = self.rename_remote(uri, &aside).await {
             // A lost answer: the server may have done it all the same.
             if !matches!(self.write_queue.server_file(uri).await, Ok(Some(_))) {
-                self.undo_step(self.rename_remote(&aside_uri, name).await, &aside_uri);
+                self.undo_step(self.rename_remote(&aside_uri, &name).await, &aside_uri);
             }
             return Err(err).context("failed to move the rename destination aside");
         }
