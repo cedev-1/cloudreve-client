@@ -242,8 +242,8 @@ impl VfsNfs {
 
     /// Remembers the files deleted while open (`crate::deleted_open`) in
     /// `journal`, so they do not outlive a crash on the server.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn with_deleted_open_journal(mut self, journal: std::path::PathBuf) -> Self {
+    #[doc(hidden)]
+    pub fn with_deleted_open_journal(mut self, journal: std::path::PathBuf) -> Self {
         self.deleted_open = DeletedOpenFiles::new(self.vfs.clone(), Some(journal));
         self
     }
@@ -715,11 +715,9 @@ impl NfsFileSystem for VfsNfs {
         // pretending to honor a value it can't keep.
         if let Nfs3Option::Some(size) = setattr.size {
             let vfs = self.vfs.clone();
-            let deleted_open = self.deleted_open.clone();
             self.apply(Change::Resize { node: node.0, size }, Arc::default(), async move {
                 let handle = vfs.open(node).await.map_err(|e| to_errno(&e))?;
                 let result = vfs.truncate(handle, size).await;
-                deleted_open.hold_back_upload(node).await;
                 crate::frontend_util::close_logged(&vfs, handle).await;
                 result.map(|_| ()).map_err(|e| to_errno(&e))
             })
@@ -747,13 +745,11 @@ impl NfsFileSystem for VfsNfs {
         }
         let node = NodeId(id.as_u64());
         let vfs = self.vfs.clone();
-        let deleted_open = self.deleted_open.clone();
         let bytes = Arc::new(data.to_vec());
         let change = Change::Write { node: node.0, offset, len: data.len() as u64 };
         self.apply(change, bytes.clone(), async move {
             let handle = vfs.open(node).await.map_err(|e| to_errno(&e))?;
             let result = vfs.write(handle, offset, &bytes).await;
-            deleted_open.hold_back_upload(node).await;
             crate::frontend_util::close_logged(&vfs, handle).await;
             result.map(|_| ()).map_err(|e| to_errno(&e))
         })
@@ -895,7 +891,7 @@ impl NfsFileSystem for VfsNfs {
         let renamed = if from_parent == to_parent && is_deleted_open_name(&to_name) {
             self.deleted_open.rename(from_parent, &from_name, &to_name).await
         } else {
-            self.vfs.rename(from_parent, &from_name, to_parent, &to_name).await
+            self.deleted_open.rename_around(from_parent, &from_name, to_parent, &to_name).await
         };
         self.forget_names();
         renamed.map_err(|e| to_errno(&e))

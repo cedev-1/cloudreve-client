@@ -2396,6 +2396,19 @@ impl Vfs {
             self.write_queue.follow_rename(&old_path, &new_path).await;
         }
 
+        if source_is_dir {
+            // Files deleted while open in it (`crate::deleted_open`) go
+            // along: the apps holding them still read and write them.
+            let nested = format!("{old_path}/");
+            let mut drafts = self.drafts.lock().await;
+            for path in drafts.deleted_open().into_iter().filter(|path| path.starts_with(&nested)) {
+                let moved_to = format!("{new_path}/{}", &path[nested.len()..]);
+                if let Err(err) = drafts.rename(&path, &moved_to, None) {
+                    tracing::warn!(remote_path = %path, err = %format!("{err:#}"), "vfs: the draft of a deleted file did not follow its folder");
+                }
+            }
+        }
+
         // The entry keeps its NodeId under the new name (see
         // `VfsTree::rename_entry`): the kernel goes on addressing a renamed
         // file by the fileid/inode it already holds, and a WRITE that
@@ -2526,12 +2539,6 @@ impl Vfs {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) async fn deleted_open_drafts(&self) -> Vec<String> {
         self.drafts.lock().await.deleted_open()
-    }
-
-    /// Whether `node` has local changes not uploaded yet.
-    pub(crate) async fn has_draft_of(&self, node: NodeId) -> bool {
-        let Ok(Some(attr)) = self.tree.getattr(node).await else { return false };
-        self.drafts.lock().await.state(&attr.remote_path).is_some()
     }
 
     /// A draft parked after failed uploads was just written again: back to

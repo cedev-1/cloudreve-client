@@ -160,7 +160,8 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
   a file of that name (idle flush, retries and relaunch included), and it is
   recorded in `<cache>/deleted-open.json`, so that what a crash leaves, on the
   server or as a draft, is deleted at the next mount. (While it is open, a file the server
-  already had is there under that name.) On Linux deleting an open file answers
+  already had is there under that name.) Renaming its folder takes its draft
+  and that record along. On Linux deleting an open file answers
   busy.
 - Temp files editors rename onto the real name (`.goutputstream-*`,
   `~WRL*.tmp`, `lu*.tmp`) are ordinary files: junk can never be renamed onto

@@ -1005,6 +1005,40 @@ async fn a_file_deleted_while_open_is_never_uploaded_however_long_it_stays_open(
     );
 }
 
+/// Renaming the folder of such a file must neither wait for the app to close
+/// it (the kernel's rename hung) nor lose it, or the record of what to delete.
+#[tokio::test]
+async fn a_folder_is_renamed_while_a_file_deleted_in_it_is_still_open() {
+    const HIDDEN: &str = ".nfs.00000004.0a2f";
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.set_remote_files(vec![]).await;
+    let vfs = new_vfs(&env);
+    vfs.set_debounce_for_tests(Duration::from_millis(300));
+    let journal = env.cache_dir().join("deleted-open.json");
+    let recorded = || serde_json::from_slice::<Vec<String>>(&std::fs::read(&journal).unwrap()).unwrap();
+    let fs = VfsNfs::new(vfs.clone()).with_deleted_open_journal(journal.clone());
+    let root = fs.root_dir();
+    let (folder, _) = fs.mkdir(&root, &fname("Old")).await.unwrap();
+    let (file, _) = fs.create(&folder, &fname("scratch.tmp"), sattr3::default()).await.unwrap();
+    fs.rename(&folder, &fname("scratch.tmp"), &folder, &fname(HIDDEN)).await.unwrap();
+    fs.write(&file, 0, b"before ", stable_how::UNSTABLE).await.unwrap();
+
+    let started = std::time::Instant::now();
+    fs.rename(&root, &fname("Old"), &root, &fname("New")).await.expect("the folder is not busy");
+    assert!(started.elapsed() < Duration::from_secs(1), "waited {:?}", started.elapsed());
+    assert_eq!(recorded(), vec![format!("{}/New/{HIDDEN}", common::REMOTE_BASE)]);
+
+    fs.write(&file, 7, b"after", stable_how::UNSTABLE).await.expect("still open");
+    assert_eq!(fs.read(&file, 0, 100).await.unwrap().0, b"before after");
+    fs.remove(&folder, &fname(HIDDEN)).await.unwrap();
+    assert!(!journal.exists(), "nothing is left to delete later");
+    tokio::time::timeout(Duration::from_secs(5), vfs.wait_for_writeback_idle()).await.unwrap();
+    assert_eq!(env.uploaded_names(), Vec::<String>::new());
+    assert_eq!(vfs.unsynced_file_count().await, 0);
+}
+
 /// A file the server has: readable until the last close, then deleted
 /// there too. Changes written to it meanwhile are nobody's to keep.
 #[tokio::test]

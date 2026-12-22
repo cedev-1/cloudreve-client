@@ -711,9 +711,13 @@ impl DraftStore {
     /// edit inside, while the new location keeps stale content. Denying
     /// the whole rename is deliberately simpler than teaching `rename`
     /// (the method) to migrate a whole subtree of drafts at once.
+    ///
+    /// The drafts of files deleted while open (`deleted_open`) do not count:
+    /// they never upload, so waiting for that would never end. `Vfs::rename`
+    /// moves them along.
     pub fn has_draft_strictly_under(&self, prefix: &str) -> bool {
         let nested = format!("{prefix}/");
-        self.entries.values().any(|e| e.remote_path.starts_with(&nested))
+        self.entries.values().any(|e| e.remote_path.starts_with(&nested) && !is_deleted_open_path(&e.remote_path))
     }
 
     /// Names of the never-uploaded drafts (empty `base_etag`: created here,
