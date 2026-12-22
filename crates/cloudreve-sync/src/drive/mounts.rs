@@ -487,6 +487,12 @@ impl Mount {
         Ok(())
     }
 
+    /// Test-only: held, it stops an attach or a detach right before it acts.
+    #[cfg(test)]
+    pub(crate) fn attach_lock_for_tests(&self) -> &Mutex<()> {
+        &self.attach_lock
+    }
+
     /// Test-only: lets a test stop the watcher, to be the only one queueing
     /// tasks.
     #[cfg(test)]
@@ -1651,6 +1657,38 @@ impl Mount {
         }
     }
 
+    /// The last check before a removal that must not lose anything: takes the
+    /// volume away, so nothing more can be saved there, lets uploads under
+    /// way land, and answers how many files `delete` would lose
+    /// (`unsynced_file_count`). If any, the drive goes on as before.
+    pub async fn detach_for_removal(&self) -> u64 {
+        if self.config.read().await.mode != DriveMode::OnDemand {
+            return 0;
+        }
+        let attached = self.vfs_attached.load(std::sync::atomic::Ordering::SeqCst);
+        self.unmount_on_demand().await;
+        self.wait_for_uploads().await;
+        let left = self.unsynced_file_count().await;
+        if left > 0 && attached && !self.is_paused() {
+            if let Err(e) = self.remount_on_demand().await {
+                tracing::error!(target: "drive::mounts", id = %self.id, error = ?e, "Failed to mount back a drive that was not removed");
+                let sync_path = self.get_sync_path().await;
+                self.set_mount_problem(Some(vfs_mode::mount_problem_message(vfs_mode::classify_mount_error(&e), &sync_path)));
+            }
+        }
+        left
+    }
+
+    /// Gives uploads already under way a chance to land.
+    async fn wait_for_uploads(&self) {
+        let vfs = self.vfs.lock().await.clone();
+        if let Some(vfs) = vfs {
+            let _ = tokio::time::timeout(Duration::from_secs(20), vfs.wait_for_writeback_idle()).await;
+        }
+    }
+
+    /// Removes everything this app keeps for the drive, changes not uploaded
+    /// yet included: see `detach_for_removal`.
     pub async fn delete(&self) -> Result<()> {
         self.stop(false).await;
 
@@ -1673,16 +1711,12 @@ impl Mount {
         // accumulate forever across add/remove cycles.
         if self.config.read().await.mode == DriveMode::OnDemand {
             // The cache holds the drafts — changes not on the server yet.
-            // Give uploads already under way a chance to land first; the
-            // settings window warned the user about whatever is left
-            // (`DriveInfo::unsynced_files`).
-            let vfs = self.vfs.lock().await.clone();
-            if let Some(vfs) = vfs {
-                let _ = tokio::time::timeout(Duration::from_secs(20), vfs.wait_for_writeback_idle()).await;
-                let left = vfs.unsynced_file_count().await;
-                if left > 0 {
-                    tracing::warn!(target: "drive::mounts", id = %self.id, left, "removing an on-demand drive with changes that were never uploaded");
-                }
+            // The user accepted to lose whatever is left
+            // (`DriveManager::remove_drive_checked`).
+            self.wait_for_uploads().await;
+            let left = self.unsynced_file_count().await;
+            if left > 0 {
+                tracing::warn!(target: "drive::mounts", id = %self.id, left, "removing an on-demand drive with changes that were never uploaded");
             }
             // Whatever did not land in time never will: no retry may run
             // later with the tokens of a drive that no longer exists.

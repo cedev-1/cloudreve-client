@@ -567,7 +567,11 @@ impl DriveManager {
         if !force
             && let Some(mount) = self.get_drive(id).await
         {
-            let count = mount.unsynced_file_count().await;
+            let mut count = mount.unsynced_file_count().await;
+            if count == 0 {
+                // Something can still be saved there until it is detached.
+                count = mount.detach_for_removal().await;
+            }
             if count > 0 {
                 tracing::info!(target: "drive::manager", drive_id = %id, count, "Drive not removed: changes are not uploaded yet");
                 return Err(RemoveDriveError::UnsyncedChanges { count });
@@ -2288,6 +2292,63 @@ mod tests {
         assert_eq!(removed.map(|c| c.id), Some(drive_id.clone()));
         assert!(manager.get_drive(&drive_id).await.is_none());
         assert!(!cache_dir.exists());
+    }
+
+    /// Saved after the changes were counted, before the folder went away: the
+    /// drive stays, with that file, as if nothing had been asked.
+    #[tokio::test]
+    async fn a_file_saved_while_the_drive_is_being_removed_stops_the_removal() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/api/v4/file"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0, "msg": "",
+                "data": {
+                    "files": [],
+                    "pagination": { "page": 1, "page_size": 500, "total_items": 0 },
+                    "props": { "max_page_size": 10000, "order_by_options": ["name"], "order_direction_options": ["asc"] },
+                },
+            })))
+            .mount(&server)
+            .await;
+        let (manager, drive_id, hook, _tmp) = manager_with_one_on_demand_drive_at(&server.uri()).await;
+        let mount = manager.get_drive(&drive_id).await.unwrap();
+        let vfs = mount.vfs.lock().await.clone().unwrap();
+        let mounted = hook.mount_count();
+        let detaching = mount.attach_lock_for_tests().lock().await;
+        let save = async {
+            // The removal has counted, and waits to detach the folder.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let (_node, h) = vfs.create(vfs.tree().root(), "minutes.txt").await.expect("create");
+            vfs.write(h, 0, b"decisions").await.expect("write");
+            drop(detaching);
+        };
+
+        let (removed, ()) = tokio::join!(manager.remove_drive_checked(&drive_id, false), save);
+
+        assert_eq!(removed.expect_err("the file would be lost"), RemoveDriveError::UnsyncedChanges { count: 1 });
+        assert!(manager.get_drive(&drive_id).await.is_some(), "the drive must still be there");
+        assert_eq!(hook.mount_count(), mounted + 1, "and mounted again");
+        assert_eq!(vfs.unsynced_file_count().await, 1);
+        assert!(mount.mount_problem().is_none());
+
+        manager.remove_drive_checked(&drive_id, true).await.expect("the user accepted the loss");
+        assert!(manager.get_drive(&drive_id).await.is_none());
+    }
+
+    /// The same on a paused drive, which must not come out of it mounted.
+    #[tokio::test]
+    async fn a_paused_drive_whose_removal_is_refused_stays_unmounted() {
+        let (manager, drive_id, hook, _tmp) = manager_with_one_on_demand_drive_at("http://127.0.0.1:9").await;
+        manager.pause_drive(&drive_id).await.unwrap();
+        let mounted = hook.mount_count();
+        let quarantine = crate::drive::vfs_mode::cache_dir_for(&drive_id).unwrap().join("drafts/quarantine/x-1");
+        std::fs::create_dir_all(&quarantine).unwrap();
+        std::fs::write(quarantine.join("data"), b"the only copy").unwrap();
+
+        let left = manager.get_drive(&drive_id).await.unwrap().detach_for_removal().await;
+
+        assert_eq!(left, 1);
+        assert_eq!(hook.mount_count(), mounted);
     }
 
     #[tokio::test]
