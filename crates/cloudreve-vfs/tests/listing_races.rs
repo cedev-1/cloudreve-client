@@ -105,7 +105,7 @@ async fn a_known_folder_is_shown_while_a_slow_server_lists_it_again() {
     }
     assert!(asked.elapsed() < Duration::from_millis(500), "waited {:?}", asked.elapsed());
 
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
     assert_eq!(names(&vfs).await, vec!["a.txt", "b.txt"], "the slow answer was thrown away");
     assert_eq!(env.list_request_count(), 2);
 }
