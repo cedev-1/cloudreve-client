@@ -51,8 +51,9 @@
 //!   of this app, or a relaunch that reused the same mountpoint before the
 //!   old one fully exited) still correctly serving it". [`mount`] now
 //!   records an identity marker at `<cache_dir>/mount.port` on every
-//!   successful bind (macOS: the server's Unix socket path, or its port when
-//!   it had to fall back to loopback — always a port before the socket;
+//!   successful bind (macOS: the server's Unix socket path and, on a second
+//!   line, this process's pid; or the port alone when it had to fall back to
+//!   loopback — always a port before the socket;
 //!   Linux: this process's pid — there is no port at all for a FUSE mount,
 //!   see `linux_impl`'s doc for why a pid is the closest analogous
 //!   identity signal), and [`cleanup_stale_mount`] only ever force-unmounts
@@ -282,6 +283,21 @@ fn is_stale(mount_table_match: bool, marker_owner_alive: Option<bool>) -> bool {
     matches!(marker_owner_alive, Some(false))
 }
 
+/// Whether pid `pid` currently names a live process — `kill(pid, 0)`
+/// sends no signal, only checking permission/existence: `ESRCH` means
+/// dead, anything else (success, or `EPERM` — the process exists but we
+/// lack permission to signal it, still proof it's alive) means alive.
+/// A pid can be reused by an unrelated process: that errs on the side of
+/// leaving a mount alone.
+fn is_pid_alive(pid: i32) -> bool {
+    // SAFETY: `kill` with signal 0 sends nothing; it only queries
+    // existence/permission, and takes no pointer arguments — there is
+    // nothing here for the caller to uphold beyond a valid `pid`
+    // value, which every `i32` is.
+    let result = unsafe { libc::kill(pid, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
 #[cfg(target_os = "macos")]
 mod macos_impl {
     //! macOS mount lifecycle (phase 3, D1/D4/D5; phase 4 this task):
@@ -333,7 +349,7 @@ mod macos_impl {
     use anyhow::{bail, Context, Result};
 
     use super::{
-        blocking_bounded, read_mount_marker, remove_mount_marker, resolve_mountpoint_for_comparison,
+        blocking_bounded, is_pid_alive, read_mount_marker, remove_mount_marker, resolve_mountpoint_for_comparison,
         run_ok, run_ok_bounded, write_mount_marker, DETECT_BUDGET, MOUNT_BUDGET, UMOUNT_STEP_BUDGET,
     };
     use crate::deleted_open::DeletedOpenFiles;
@@ -589,7 +605,7 @@ mod macos_impl {
         };
         tracing::info!(%drive, mountpoint = %mountpoint.display(), %address, "vfs: mounted");
 
-        if let Err(err) = write_mount_marker(cache_dir, &address.to_string()) {
+        if let Err(err) = write_mount_marker(cache_dir, &address.marker()) {
             tracing::warn!(
                 ?err,
                 "vfs mount: failed to persist the mount.port marker — a future crash at this \
@@ -644,13 +660,23 @@ mod macos_impl {
     }
 
     /// Where the in-process server listens: what `mount_nfs` is pointed at,
-    /// what `/sbin/mount` shows as the source, and (its `Display`) what the
-    /// `mount.port` marker holds — a bare port number, like every version
-    /// before the socket wrote, or the socket's absolute path.
+    /// and what `/sbin/mount` shows as the source.
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Address {
         Loopback(u16),
         Socket(PathBuf),
+    }
+
+    impl Address {
+        /// What the `mount.port` marker holds: a bare port number, like every
+        /// version before the socket wrote (and still reads), or the socket's
+        /// absolute path, then this process's pid on a line of its own.
+        fn marker(&self) -> String {
+            match self {
+                Address::Loopback(port) => port.to_string(),
+                Address::Socket(path) => format!("{}\n{}", path.display(), std::process::id()),
+            }
+        }
     }
 
     impl std::fmt::Display for Address {
@@ -674,13 +700,26 @@ mod macos_impl {
             .is_some_and(|name| name.starts_with("cloudreve-") && name.ends_with(".sock"))
     }
 
+    /// Where the app keeps its sockets, all drives together: `nfs` in its data
+    /// root, `cache_dir` being `<data root>/vfs-cache/<drive id>` — short, so
+    /// that it fits `SOCKET_PATH_MAX` under any reasonable home folder. A
+    /// `cache_dir` elsewhere (tests) holds its own.
+    fn socket_dir(cache_dir: &Path) -> PathBuf {
+        let data_root = cache_dir
+            .parent()
+            .filter(|caches| caches.file_name() == Some(OsStr::new("vfs-cache")))
+            .and_then(Path::parent);
+        data_root.unwrap_or(cache_dir).join("nfs")
+    }
+
     /// A free path for this mount's socket, in a directory only this user can
-    /// enter: `<cache_dir>/nfs/`, or a folder of the per-user temp directory
-    /// when that is too long or holds a character `mount_nfs` would read as
-    /// syntax. `None` when neither works. A new name per mount, so a running
-    /// instance's socket is never replaced; dead ones are removed.
+    /// enter: [`socket_dir`], or a folder of the per-user temp directory when
+    /// that is too long or holds a character `mount_nfs` would read as syntax
+    /// (second best: macOS deletes files left there for days, see
+    /// [`mount_owner_alive`]). `None` when neither works. A new name per mount,
+    /// so a running instance's socket is never replaced; dead ones are removed.
     fn socket_path(cache_dir: &Path) -> Option<PathBuf> {
-        [cache_dir.join("nfs"), std::env::temp_dir().join("cloudreve-nfs")].into_iter().find_map(|dir| {
+        [socket_dir(cache_dir), std::env::temp_dir().join("cloudreve-nfs")].into_iter().find_map(|dir| {
             let mut random = [0u8; 6];
             std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom").ok()?, &mut random).ok()?;
             let id: String = random.iter().map(|b| format!("{b:02x}")).collect();
@@ -697,6 +736,10 @@ mod macos_impl {
         })
     }
 
+    /// How old a socket nobody answers on must be to be removed: another drive,
+    /// or another instance, may be about to listen on the one it just made.
+    const DEAD_SOCKET_AGE: Duration = Duration::from_secs(60);
+
     /// Makes `dir` a real directory of this user's with mode 0700, and drops
     /// the sockets of crashed runs from it.
     fn prepare_socket_dir(dir: &Path) -> std::io::Result<()> {
@@ -709,7 +752,11 @@ mod macos_impl {
         }
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         for entry in std::fs::read_dir(dir)?.flatten() {
-            if is_our_socket(&entry.path()) && !is_socket_alive(&entry.path()) {
+            let is_old = || {
+                let made = entry.metadata().and_then(|meta| meta.modified()).ok();
+                made.and_then(|made| made.elapsed().ok()).is_some_and(|age| age >= DEAD_SOCKET_AGE)
+            };
+            if is_our_socket(&entry.path()) && is_old() && !still_served(connect(&entry.path())) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -842,7 +889,8 @@ mod macos_impl {
         #[doc(hidden)]
         pub fn abort_server_for_tests(mut self) {
             self.vfs.stop_nudging_now();
-            if let Some(task) = self.server_task.take() {
+            if let Some(mut task) = self.server_task.take() {
+                task.leave_socket_file();
                 task.abort();
             }
         }
@@ -932,20 +980,38 @@ mod macos_impl {
     /// runs; `None` when the mount cannot be shown to be ours.
     ///
     /// - A Unix socket: ours by its name (see [`is_our_socket`]), marker or
-    ///   not, dead once nothing accepts connections on it.
+    ///   not, dead once connections to it are refused. No file there proves
+    ///   nothing: something may have deleted it under a running server, whose
+    ///   kernel client keeps its connection. The pid in the marker decides, and
+    ///   without one the mount is left alone.
     /// - `127.0.0.1` (older versions, and the fallback): the port is in the
     ///   marker, or else asked from `nfsstat`. Nothing listening on it means
     ///   nobody can serve this mount any more.
     fn mount_owner_alive(source: &str, mountpoint: &str, marker: Option<&str>) -> Option<bool> {
         if let Some(socket) = source.strip_prefix('<').and_then(|s| s.strip_suffix(">:/")) {
             let socket = Path::new(socket);
-            return is_our_socket(socket).then(|| is_socket_alive(socket));
+            if !is_our_socket(socket) {
+                return None;
+            }
+            return match connect(socket) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    marked_pid(marker?, socket).map(is_pid_alive)
+                }
+                connected => Some(still_served(connected)),
+            };
         }
         if !source.starts_with("127.0.0.1:") {
             return None;
         }
         let port = marker.and_then(|m| m.parse::<u16>().ok()).or_else(|| mounted_port(mountpoint))?;
         Some(is_port_alive(port))
+    }
+
+    /// The pid a marker gives for the server on `socket` (see
+    /// [`Address::marker`]).
+    fn marked_pid(marker: &str, socket: &Path) -> Option<i32> {
+        let (path, pid) = marker.split_once('\n')?;
+        (Path::new(path) == socket).then(|| pid.trim().parse().ok()).flatten()
     }
 
     /// The port of the NFS mount at `mountpoint`, from the kernel's own
@@ -968,8 +1034,8 @@ mod macos_impl {
         still_served(TcpStream::connect(("127.0.0.1", port)).map(drop))
     }
 
-    fn is_socket_alive(path: &Path) -> bool {
-        still_served(UnixStream::connect(path).map(drop))
+    fn connect(socket: &Path) -> std::io::Result<()> {
+        UnixStream::connect(socket).map(drop)
     }
 
     fn still_served(connected: std::io::Result<()>) -> bool {
@@ -1124,13 +1190,43 @@ mod macos_impl {
             let dir = tempfile::tempdir().unwrap();
             let ours = dir.path().join("cloudreve-00ff.sock");
             let source = format!("<{}>:/", ours.display());
-            assert_eq!(mount_owner_alive(&source, "/m", None), Some(false), "no socket left");
             let listener = std::os::unix::net::UnixListener::bind(&ours).unwrap();
             assert_eq!(mount_owner_alive(&source, "/m", None), Some(true), "a running instance's");
             drop(listener);
             assert_eq!(mount_owner_alive(&source, "/m", None), Some(false), "a crashed instance's");
             assert_eq!(mount_owner_alive("</Users/ana/.other/nfs.sock>:/", "/m", None), None, "another app's");
             assert_eq!(mount_owner_alive("nas.local:/", "/m", Some("1")), None, "a real server's");
+        }
+
+        /// macOS empties the temp directory of files not used for days, the
+        /// app may run for weeks: its drive must survive the launch of a
+        /// second instance.
+        #[test]
+        fn a_socket_file_that_vanished_does_not_prove_its_server_dead() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("cloudreve-00ff.sock");
+            let source = format!("<{}>:/", socket.display());
+            let marker = |pid: u32| format!("{}\n{pid}", socket.display());
+            assert_eq!(mount_owner_alive(&source, "/m", None), None, "nothing to tell");
+            assert_eq!(mount_owner_alive(&source, "/m", Some(&marker(std::process::id()))), Some(true));
+
+            let mut exited = Command::new("/usr/bin/true").spawn().unwrap();
+            let pid = exited.id();
+            exited.wait().unwrap();
+            assert_eq!(mount_owner_alive(&source, "/m", Some(&marker(pid))), Some(false));
+            // The marker of another mount, or of a version that wrote no pid.
+            let other = format!("/elsewhere/cloudreve-01.sock\n{pid}");
+            assert_eq!(mount_owner_alive(&source, "/m", Some(&other)), None);
+            assert_eq!(mount_owner_alive(&source, "/m", Some(&socket.display().to_string())), None);
+        }
+
+        #[test]
+        fn a_mount_is_recorded_with_its_socket_and_process_or_its_port() {
+            let socket = PathBuf::from("/Users/ana/.cloudreve/nfs/cloudreve-00ff.sock");
+            let marker = Address::Socket(socket.clone()).marker();
+            assert_eq!(marked_pid(&marker, &socket), Some(std::process::id() as i32));
+            // What older versions read.
+            assert_eq!(Address::Loopback(61234).marker(), "61234");
         }
 
         #[test]
@@ -1160,13 +1256,38 @@ mod macos_impl {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             drop(std::os::unix::net::UnixListener::bind(dir.join("cloudreve-dead.sock")).unwrap());
             let live = std::os::unix::net::UnixListener::bind(dir.join("cloudreve-live.sock")).unwrap();
+            age(&dir.join("cloudreve-dead.sock"));
+            age(&dir.join("cloudreve-live.sock"));
+            // Not listened on yet, by a drive mounting at the same time.
+            drop(std::os::unix::net::UnixListener::bind(dir.join("cloudreve-new.sock")).unwrap());
 
             let path = socket_path(cache.path()).unwrap();
             assert_eq!(path.parent(), Some(dir.as_path()));
             assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
             assert!(!dir.join("cloudreve-dead.sock").exists());
             assert!(dir.join("cloudreve-live.sock").exists());
+            assert!(dir.join("cloudreve-new.sock").exists());
             drop(live);
+        }
+
+        /// Makes the file at `path` an hour old.
+        fn age(path: &Path) {
+            use std::os::unix::ffi::OsStrExt;
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            let then = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 3600;
+            let then = libc::timeval { tv_sec: then as libc::time_t, tv_usec: 0 };
+            // SAFETY: a NUL-terminated path and the two times `utimes` reads.
+            assert_eq!(unsafe { libc::utimes(path.as_ptr(), [then, then].as_ptr()) }, 0);
+        }
+
+        /// `<data root>/vfs-cache/<drive id>/nfs/...` was too long for the
+        /// socket of anyone whose name has more than six letters.
+        #[test]
+        fn the_sockets_of_all_drives_sit_in_the_data_root() {
+            let cache = Path::new("/Users/maximiliane.oberhuber/.cloudreve/vfs-cache/7c9e6679-7425-40de-944b-e07fc1f90ae7");
+            let dir = socket_dir(cache);
+            assert_eq!(dir, Path::new("/Users/maximiliane.oberhuber/.cloudreve/nfs"));
+            assert!(dir.join("cloudreve-0123456789ab.sock").as_os_str().len() <= 103);
         }
 
         #[test]
@@ -1300,7 +1421,7 @@ mod linux_impl {
     use anyhow::{bail, Context, Result};
 
     use super::{
-        blocking_bounded, read_mount_marker, remove_mount_marker, resolve_mountpoint_for_comparison,
+        blocking_bounded, is_pid_alive, read_mount_marker, remove_mount_marker, resolve_mountpoint_for_comparison,
         run_ok_bounded, write_mount_marker, DETECT_BUDGET, MOUNT_BUDGET, UMOUNT_STEP_BUDGET,
     };
     use crate::fuse::{SessionEndNotifier, VfsFuse};
@@ -1585,21 +1706,6 @@ mod linux_impl {
         })
         .await
         .unwrap_or(false)
-    }
-
-    /// Whether pid `pid` currently names a live process — `kill(pid, 0)`
-    /// sends no signal, only checking permission/existence: `ESRCH` means
-    /// dead, anything else (success, or `EPERM` — the process exists but we
-    /// lack permission to signal it, still proof it's alive) means alive.
-    /// See the module doc's "Stale-mount detection" section for the known
-    /// pid-reuse weakness this inherits.
-    fn is_pid_alive(pid: i32) -> bool {
-        // SAFETY: `kill` with signal 0 sends nothing; it only queries
-        // existence/permission, and takes no pointer arguments — there is
-        // nothing here for the caller to uphold beyond a valid `pid`
-        // value, which every `i32` is.
-        let result = unsafe { libc::kill(pid, 0) };
-        result == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     }
 
     /// Escalating unmount for the crash-recovery path, where nothing is

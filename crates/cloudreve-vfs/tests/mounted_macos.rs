@@ -1931,6 +1931,7 @@ async fn the_server_of_a_mount_listens_only_on_a_socket_other_accounts_cannot_re
 /// Leaves a mount whose server is really gone, as a crash does (see
 /// `a_stale_mount_from_a_crashed_server_is_cleaned_and_remountable`).
 async fn leave_a_dead_mount(vfs: Arc<Vfs>, mountpoint: PathBuf, cache_dir: PathBuf, over_loopback: bool) {
+    let marker = cache_dir.join("mount.port");
     let dedicated = tokio::runtime::Runtime::new().expect("build a dedicated runtime");
     let mounted = dedicated
         .spawn(async move {
@@ -1943,8 +1944,16 @@ async fn leave_a_dead_mount(vfs: Arc<Vfs>, mountpoint: PathBuf, cache_dir: PathB
         .await
         .expect("mount task panicked")
         .expect("mount should succeed");
+    let owner = std::fs::read_to_string(marker).unwrap();
     dedicated.shutdown_background();
     mounted.abort_server_for_tests();
+    // The runtime closes its sockets in its own time.
+    let socket = owner.lines().next().unwrap().to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !over_loopback && std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+        assert!(std::time::Instant::now() < deadline, "the server never died");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// The app was updated, or its cache folder deleted, between a crash and
@@ -1996,6 +2005,26 @@ async fn a_live_mount_is_never_cleaned_even_without_its_marker() {
         assert!(!cleaned, "a live mount was torn down (loopback: {over_loopback})");
         mounted.unmount().await.unwrap();
     }
+}
+
+/// The socket's file was deleted under the running app (a cleanup of the temp
+/// folder): the drive works on, and a second instance must leave it alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_mount_whose_socket_file_vanished_is_not_cleaned() {
+    let env = VfsTestEnv::new().await;
+    env.set_remote_files(vec![remote_file("hello.txt", 11, "e1")]).await;
+    let vfs = new_test_vfs(&env).await;
+    let mp = tempfile::tempdir().unwrap();
+    let _guard = MountpointGuard(mp.path().to_path_buf());
+    let mounted = mount::mount(vfs, mp.path(), "CloudreveTest", env.cache_dir()).await.expect("mount");
+    let owner = std::fs::read_to_string(env.cache_dir().join("mount.port")).unwrap();
+    std::fs::remove_file(owner.lines().next().unwrap()).expect("mounted over a socket");
+
+    assert!(!mount::cleanup_stale_mount(mp.path(), env.cache_dir()).await.unwrap(), "a live mount was torn down");
+    let dir = mp.path().to_path_buf();
+    let listed = blocking_with_timeout(move || std::fs::read_dir(dir).unwrap().count()).await;
+    assert_eq!(listed, 1);
+    mounted.unmount().await.expect("unmount");
 }
 
 /// The kernel must come back by itself after its connection to the socket
@@ -2125,6 +2154,39 @@ async fn a_deleted_open_file_left_by_a_crash_is_removed_at_the_next_mount() {
     assert_eq!(env.last_deleted_uris(), vec![recorded[0].clone()]);
 }
 
+/// Same crash, with a scratch file the server never had: its draft goes, or
+/// it would stay on the disk, and in the folder, for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_draft_of_a_file_deleted_while_open_goes_at_the_next_mount_after_a_crash() {
+    const HIDDEN: &str = ".nfs.00000003.01ab";
+    let env = VfsTestEnv::new().await;
+    env.set_remote_files(vec![]).await;
+    env.expect_namespace_ops().await;
+    {
+        let vfs = new_test_vfs(&env).await;
+        let root = vfs.tree().root();
+        let (_, h) = vfs.create(root, "scratch.bin").await.unwrap();
+        vfs.write(h, 0, b"scratch").await.unwrap();
+        vfs.close(h).await.unwrap();
+        vfs.rename(root, "scratch.bin", root, HIDDEN).await.unwrap();
+        vfs.shutdown();
+    }
+    let vfs = new_test_vfs(&env).await;
+    let root = vfs.tree().root();
+    assert!(vfs.lookup(root, HIDDEN).await.unwrap().is_some(), "precondition: the draft survived the crash");
+
+    let mp = tempfile::tempdir().unwrap();
+    let _guard = MountpointGuard(mp.path().to_path_buf());
+    let mounted = mount::mount(vfs.clone(), mp.path(), "CloudreveTest", env.cache_dir()).await.expect("mount");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while vfs.lookup(root, HIDDEN).await.unwrap().is_some() {
+        assert!(std::time::Instant::now() < deadline, "the draft is still there");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    mounted.unmount().await.expect("unmount");
+    assert_eq!(env.delete_call_count(), 0, "the server never had it");
+}
+
 /// Quitting while an app has a file open and unflushed: the unmount must
 /// give what it wrote to the draft before forcing.
 #[tokio::test(flavor = "multi_thread")]
@@ -2134,8 +2196,6 @@ async fn unmounting_with_a_file_open_for_writing_keeps_what_was_written() {
     let env = VfsTestEnv::new().await;
     env.set_remote_files(vec![]).await;
     env.expect_uploads().await;
-    // The empty file may go up before its content does.
-    env.list_uploaded_files();
     let vfs = new_test_vfs(&env).await;
     let mp = tempfile::tempdir().unwrap();
     let mountpoint = mp.path().to_path_buf();

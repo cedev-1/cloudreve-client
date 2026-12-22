@@ -105,7 +105,7 @@ async fn a_known_folder_is_shown_while_a_slow_server_lists_it_again() {
     }
     assert!(asked.elapsed() < Duration::from_millis(500), "waited {:?}", asked.elapsed());
 
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
     assert_eq!(names(&vfs).await, vec!["a.txt", "b.txt"], "the slow answer was thrown away");
     assert_eq!(env.list_request_count(), 2);
 }
@@ -210,6 +210,27 @@ async fn a_remote_change_during_a_listing_is_seen_by_the_next_reader() {
     listing.await.unwrap();
 
     assert_eq!((attr.size, attr.etag.as_str()), (900, "e9"));
+}
+
+/// The connection to the server's events was lost and is back while an older
+/// listing is on its way: that answer may predate what was missed.
+#[tokio::test]
+async fn changes_missed_during_a_listing_are_seen_by_the_next_reader() {
+    let env = VfsTestEnv::new().await;
+    env.set_remote_files(vec![remote_file("a.txt", 5, "e1")]).await;
+    let vfs = vfs_on(&env);
+    let (id, _) = vfs.lookup(vfs.tree().root(), "a.txt").await.unwrap().unwrap();
+    env.slow_down_listing("", Duration::from_millis(300));
+    vfs.remote_changed(REMOTE_BASE).await;
+    let listing = list_in_background(&env, &vfs).await;
+
+    env.set_remote_files(vec![remote_file("a.txt", 900, "e9"), remote_file("b.txt", 1, "e2")]).await;
+    vfs.anything_may_have_changed().await;
+    listing.await.unwrap();
+
+    let attr = vfs.getattr(id).await.unwrap().unwrap();
+    assert_eq!((attr.size, attr.etag.as_str()), (900, "e9"));
+    assert_eq!(names(&vfs).await, vec!["a.txt", "b.txt"]);
 }
 
 /// A file uploaded while an older listing is on its way keeps the version

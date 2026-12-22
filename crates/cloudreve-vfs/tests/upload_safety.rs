@@ -7,8 +7,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cloudreve_vfs::vfs::{CreatePauseHook, Vfs, VfsEvent, DEFAULT_CACHE_MAX_BYTES};
+use cloudreve_vfs::writeback::{fsync_syncer, DraftState, Durable, Syncer};
 use common::{remote_file, uri_of, VfsTestEnv};
 use tokio::sync::mpsc::UnboundedReceiver;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, ResponseTemplate};
 
 fn open_vfs(env: &VfsTestEnv) -> (Arc<Vfs>, UnboundedReceiver<VfsEvent>) {
     let (vfs, rx) =
@@ -158,6 +161,48 @@ async fn someone_elses_file_is_not_mistaken_for_an_unconfirmed_upload() {
     assert_eq!(env.uploaded_content(&common::name_of(&conflict_copy)).as_deref(), Some(&b"mine!"[..]));
 }
 
+/// The conflict copy landed but the server could not say so: that is the copy
+/// to settle on later, not a reason to make another one each time. The app may
+/// have been restarted in between.
+#[tokio::test]
+async fn an_unconfirmed_conflict_copy_is_not_made_twice() {
+    for relaunched in [false, true] {
+        let env = VfsTestEnv::new().await;
+        env.expect_uploads().await;
+        env.add_remote_file("doc.txt", b"abcde".to_vec(), "e1").await;
+        let (vfs, mut rx) = open_vfs(&env);
+        vfs.set_debounce_for_tests(Duration::from_millis(300));
+        let hook = Arc::new(CreatePauseHook::new());
+        vfs.pause_upload_before_settle_for_tests(hook.clone());
+        save_over(&vfs, "doc.txt", b"my version").await;
+        env.add_remote_file("doc.txt", b"their version".to_vec(), "e2").await;
+        tokio::time::timeout(Duration::from_secs(5), hook.parked.notified()).await.expect("no copy was uploaded");
+        env.set_file_info_down(true);
+        hook.resume.notify_one();
+        failure(outcome(&mut rx).await);
+        let sessions = env.upload_session_count();
+
+        env.set_file_info_down(false);
+        let end = if relaunched {
+            vfs.shutdown();
+            let (_vfs, mut rx) = open_vfs(&env);
+            outcome(&mut rx).await
+        } else {
+            hook.resume.notify_one();
+            vfs.retry_pending_uploads().await;
+            outcome(&mut rx).await
+        };
+        let conflict_copy = match end {
+            VfsEvent::ConflictSaved { conflict_copy, .. } => conflict_copy,
+            other => panic!("relaunched: {relaunched}: {other:?}"),
+        };
+        assert_eq!(env.upload_session_count(), sessions, "relaunched: {relaunched}: the copy was sent again");
+        assert_eq!(env.uploaded_names(), vec![common::name_of(&conflict_copy)]);
+        assert_eq!(env.uploaded_content(&common::name_of(&conflict_copy)).as_deref(), Some(&b"my version"[..]));
+        assert_eq!(env.remote_entry(&uri_of("doc.txt")).unwrap().1, "e2");
+    }
+}
+
 /// Saves `first.txt` and holds the queue right after its upload landed:
 /// everything saved from then on waits its turn.
 async fn hold_the_queue(vfs: &Vfs) -> Arc<CreatePauseHook> {
@@ -294,6 +339,35 @@ async fn saving_over_unsent_edits_still_notices_a_remote_change() {
     assert_eq!(env.remote_entry(&uri_of("doc.txt")).unwrap().1, "e2");
 }
 
+/// Saving over a document fails on this side (disk full): both the document's
+/// unsent edits and the new version stay, and still go up.
+#[tokio::test]
+async fn a_save_that_fails_on_a_full_disk_leaves_both_files_to_upload() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.add_remote_file("doc.txt", b"abcde".to_vec(), "e1").await;
+    let (vfs, _rx) = open_vfs(&env);
+    vfs.set_debounce_for_tests(Duration::from_millis(500));
+    let root = vfs.tree().root();
+    save_over(&vfs, "doc.txt", b"unsent edits").await;
+    save_new(&vfs, "doc.txt.tmp", b"new version").await;
+
+    let full: Syncer = Arc::new(|_: &Durable| -> std::io::Result<()> {
+        Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+    });
+    vfs.set_draft_syncer_for_tests(full).await;
+    vfs.rename(root, "doc.txt.tmp", root, "doc.txt").await.expect_err("the disk is full");
+    vfs.set_draft_syncer_for_tests(fsync_syncer()).await;
+
+    assert_eq!(content_of(&vfs, "doc.txt").await, b"unsent edits");
+    assert_eq!(content_of(&vfs, "doc.txt.tmp").await, b"new version");
+    tokio::time::timeout(Duration::from_secs(10), vfs.wait_for_writeback_idle()).await.expect("never idle");
+    assert_eq!(env.uploaded_content("doc.txt").as_deref(), Some(&b"unsent edits"[..]));
+    assert_eq!(env.uploaded_content("doc.txt.tmp").as_deref(), Some(&b"new version"[..]));
+    assert_eq!(vfs.unsynced_file_count().await, 0);
+}
+
 /// Leaves an edit of `name` (known to the server as `e1`) still open when
 /// the session ends, then makes it look like the machine lost power.
 async fn edit_cut_by_a_power_loss(env: &VfsTestEnv, name: &str, content: &[u8]) {
@@ -304,6 +378,11 @@ async fn edit_cut_by_a_power_loss(env: &VfsTestEnv, name: &str, content: &[u8]) 
         vfs.truncate(h, 0).await.unwrap();
         vfs.write(h, 0, content).await.unwrap();
     }
+    lose_power(env);
+}
+
+/// Makes what the last session left look like it was written before a reboot.
+fn lose_power(env: &VfsTestEnv) {
     for draft in std::fs::read_dir(env.cache_dir().join("drafts")).unwrap() {
         let path = draft.unwrap().path().join("draft.json");
         let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -327,6 +406,41 @@ async fn an_edit_cut_by_a_power_loss_is_uploaded_next_to_the_cloud_version() {
     };
     assert_eq!(env.uploaded_content(&common::name_of(&conflict_copy)).as_deref(), Some(&b"the go"[..]));
     assert_eq!(env.remote_entry(&uri_of("budget.txt")), Some((16, "e1".to_string())));
+}
+
+/// Saved while an earlier version of it was going up, then the computer is
+/// turned off: closing the file, or quitting with it open, is enough for the
+/// save to be complete. It must replace the cloud version, not end up next to
+/// it as a doubtful copy.
+#[tokio::test]
+async fn a_save_made_during_its_upload_is_complete_after_a_power_loss() {
+    for closed in [true, false] {
+        let env = VfsTestEnv::new().await;
+        env.expect_uploads().await;
+        env.add_remote_file("budget.txt", b"last year".to_vec(), "e1").await;
+        {
+            let (vfs, _rx) = open_vfs(&env);
+            let node = vfs.lookup(vfs.tree().root(), "budget.txt").await.unwrap().unwrap().0;
+            let h = vfs.open(node).await.unwrap();
+            vfs.truncate(h, 0).await.unwrap();
+            // As an upload under way leaves it (none runs: the server must
+            // not change under this test).
+            vfs.set_draft_state_for_tests(&uri_of("budget.txt"), DraftState::Uploading).await.unwrap();
+            vfs.write(h, 0, b"this year").await.unwrap();
+            if closed {
+                vfs.close(h).await.unwrap();
+            } else {
+                vfs.shutdown();
+            }
+        }
+        lose_power(&env);
+
+        let (_vfs, mut rx) = open_vfs(&env);
+        let end = outcome(&mut rx).await;
+        assert!(matches!(end, VfsEvent::UploadSucceeded { .. }), "closed: {closed}: {end:?}");
+        assert_eq!(env.uploaded_content("budget.txt").as_deref(), Some(&b"this year"[..]));
+        assert_eq!(env.uploaded_names(), vec!["budget.txt".to_string()]);
+    }
 }
 
 /// The delete fails: the file is still there, and so must be the edits not
@@ -372,6 +486,38 @@ async fn edits_being_uploaded_survive_a_delete_the_server_refused() {
     assert_eq!(content_of(&vfs, "doc.txt").await, b"unsent edits");
 }
 
+/// A new file is deleted while a long upload of it runs, on a server slow to
+/// say what it has: the delete does not wait for the end, and the upload, seen
+/// too late to be stopped, must be undone. Someone else's file of that name,
+/// and of that size, is not ours to delete.
+#[tokio::test]
+async fn deleting_a_new_file_undoes_an_upload_that_landed_all_the_same() {
+    for theirs in [false, true] {
+        let env = VfsTestEnv::new().await;
+        env.expect_uploads().await;
+        env.expect_namespace_ops().await;
+        env.set_remote_files(vec![]).await;
+        // One chunk: the server has it all long before it answers.
+        env.slow_down_chunk_uploads(Duration::from_secs(20));
+        env.slow_down_file_info(Duration::from_secs(3));
+        let (vfs, mut rx) = open_vfs(&env);
+        let root = vfs.tree().root();
+        save_new(&vfs, "plan.txt", b"mine").await;
+        while env.remote_entry(&uri_of("plan.txt")).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if theirs {
+            env.add_remote_file("plan.txt", b"hers".to_vec(), "e-theirs").await;
+        }
+
+        vfs.unlink(root, "plan.txt").await.expect("unlink");
+        tokio::time::timeout(Duration::from_secs(20), vfs.wait_for_writeback_idle()).await.expect("never idle");
+        let expected = theirs.then(|| (4, "e-theirs".to_string()));
+        assert_eq!(env.remote_entry(&uri_of("plan.txt")), expected, "theirs: {theirs}");
+        assert!(matches!(outcome(&mut rx).await, VfsEvent::UploadCancelled { .. }));
+    }
+}
+
 /// A new file is deleted here while its upload is refused because someone
 /// else created one with the same name: theirs is not ours to delete.
 #[tokio::test]
@@ -380,12 +526,31 @@ async fn deleting_a_new_file_never_deletes_someone_elses_of_the_same_name() {
     env.expect_uploads().await;
     env.expect_namespace_ops().await;
     env.set_remote_files(vec![]).await;
-    let (vfs, _rx) = open_vfs(&env);
+    // The refusal takes longer to come than a delete waits for an upload.
+    Mock::given(method("PUT"))
+        .and(path("/api/v4/file/upload"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "code": 40004, "msg": "Object existed" }))
+                .set_delay(Duration::from_secs(4)),
+        )
+        .with_priority(1)
+        .mount(&env.server)
+        .await;
+    let (vfs, mut rx) = open_vfs(&env);
     let root = vfs.tree().root();
-    vfs.set_debounce_for_tests(Duration::from_millis(300));
-    save_new(&vfs, "plan.txt", b"mine").await;
-    env.add_remote_file("plan.txt", b"theirs".to_vec(), "e-theirs").await;
+    save_new(&vfs, "plan.txt", b"same words").await;
+    // The very same content: only the refusal says it is not ours.
+    env.add_remote_file("plan.txt", b"same words".to_vec(), "e-theirs").await;
+    while vfs.draft_state_for_tests(&uri_of("plan.txt")).await != Some(DraftState::Uploading) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await; // the request is out
+
     vfs.unlink(root, "plan.txt").await.expect("unlink");
+    assert_eq!(vfs.draft_state_for_tests(&uri_of("plan.txt")).await, None, "deleted before the refusal came");
     tokio::time::timeout(Duration::from_secs(10), vfs.wait_for_writeback_idle()).await.expect("never idle");
-    assert_eq!(env.remote_entry(&uri_of("plan.txt")), Some((6, "e-theirs".to_string())));
+    assert!(matches!(outcome(&mut rx).await, VfsEvent::UploadCancelled { .. }));
+    assert_eq!(env.remote_entry(&uri_of("plan.txt")), Some((10, "e-theirs".to_string())));
+    assert_eq!(env.delete_call_count(), 0);
 }

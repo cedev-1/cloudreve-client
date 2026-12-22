@@ -33,10 +33,11 @@ pub const LISTING_TTL: Duration = Duration::from_secs(5);
 /// How long a request waits for the new listing of a folder whose content is
 /// already known, before being answered from what is known. The listing goes
 /// on in the background and serves the requests after it. Long enough for an
-/// ordinary server to answer first; under the 3 s after which the macOS NFS
-/// client resends (`MOUNT_OPTS`), so that a server gone silent does not
-/// freeze folders already browsed.
-pub const LISTING_GRACE: Duration = Duration::from_secs(2);
+/// ordinary server to answer first. Short enough for the NFS adapter to still
+/// answer within the time it gives a LOOKUP or READDIRPLUS (1.5 s,
+/// `VfsNfs::listing_budget`): past that it says "try again later", and the app
+/// waits 4 s for a folder whose content is at hand.
+pub const LISTING_GRACE: Duration = Duration::from_secs(1);
 
 /// Opaque handle to a node in the tree. Allocated once per (parent, name)
 /// pair and stable for the lifetime of the `VfsTree`, so frontends (NFS on
@@ -334,6 +335,11 @@ impl VfsTree {
             }
         }
         Ok(self.inner.read().await.attrs.get(&node).cloned())
+    }
+
+    /// The path the tree knows `node` by, without asking the server anything.
+    pub(crate) async fn path_of(&self, node: NodeId) -> Option<String> {
+        self.inner.read().await.attrs.get(&node).map(|attr| attr.remote_path.clone())
     }
 
     /// Re-lists `node` first if it is a directory that was listed before
@@ -778,6 +784,12 @@ impl VfsTree {
                     inner.stale_files.insert(*child, *dir);
                 }
             }
+        }
+        // Listings under way may have been answered before what was missed.
+        for (dir, flight) in &mut inner.flights {
+            flight.dirty = true;
+            let children = inner.children.get(dir).into_iter().flatten();
+            flight.invalidated.extend(children.filter_map(|child| inner.attrs.get(child)).map(|attr| to_nfc(&attr.name)));
         }
         let Some(base) = inner.attrs.get(&ROOT).map(|attr| attr.remote_path.clone()) else {
             return Vec::new();

@@ -913,6 +913,61 @@ async fn getattr_of_a_folder_does_not_wait_for_a_slow_refresh() {
     }
 }
 
+/// Someone opens a huge folder while a copy goes on elsewhere: the files made
+/// there must not make its listing start over.
+#[tokio::test]
+async fn changes_in_one_folder_keep_the_slow_answers_about_another() {
+    let env = VfsTestEnv::new().await;
+    env.expect_namespace_ops().await;
+    env.set_remote_files(vec![remote_dir("big"), remote_dir("inbox")]).await;
+    let mut inside = remote_file("x.txt", 11, "e1");
+    inside["path"] = serde_json::json!(format!("{}/big/x.txt", common::REMOTE_BASE));
+    env.set_remote_files_at("big", vec![inside]).await;
+    env.set_remote_files_at("inbox", vec![]).await;
+    env.slow_down_listing("big", Duration::from_secs(7));
+    let vfs = new_vfs(&env);
+    let fs = VfsNfs::with_read_jukebox_after(vfs, Duration::from_millis(200));
+    let big = fs.lookup(&fs.root_dir(), &fname("big")).await.unwrap();
+    let inbox = fs.lookup(&fs.root_dir(), &fname("inbox")).await.unwrap();
+
+    assert_eq!(fs.readdirplus(&big, 0).await.err(), Some(nfsstat3::NFS3ERR_JUKEBOX));
+    tokio::time::sleep(Duration::from_millis(7500)).await; // listed, not collected
+    fs.create(&inbox, &fname("copied.jpg"), sattr3::default()).await.unwrap();
+    // The client is back after its pause; the listing has expired meanwhile.
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    env.slow_down_listing("big", Duration::from_secs(60));
+    let mut iter = fs.readdirplus(&big, 0).await.expect("the first answer was dropped");
+    let NextResult::Ok(entry) = iter.next().await else { panic!("the folder lists as empty") };
+    assert_eq!(name_of(&entry.name), "x.txt");
+}
+
+/// The server went silent: folders already browsed stay browsable, without
+/// the "try again later" that costs the app four seconds each time.
+#[tokio::test]
+async fn a_known_folder_is_answered_at_once_while_the_server_is_silent() {
+    let env = VfsTestEnv::new().await;
+    env.set_remote_files(vec![remote_file("a.txt", 1, "e1")]).await;
+    let vfs = new_vfs(&env);
+    let fs = VfsNfs::new(vfs.clone()); // the timings of a real mount
+    let root = fs.root_dir();
+    assert_eq!(collect_all(&fs, &root).await.len(), 1);
+    for (what, lookup) in [("LOOKUP", true), ("READDIRPLUS", false)] {
+        env.slow_down_listing("", Duration::from_secs(6));
+        vfs.remote_changed(&format!("{}/a.txt", common::REMOTE_BASE)).await;
+        let started = std::time::Instant::now();
+        if lookup {
+            fs.lookup(&root, &fname("a.txt")).await.expect(what);
+        } else {
+            assert_eq!(collect_all(&fs, &root).await.len(), 1);
+        }
+        assert!(started.elapsed() < Duration::from_millis(1500), "{what} held {:?}", started.elapsed());
+        // The next round starts from a listing of its own.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        env.slow_down_listing("", Duration::ZERO);
+        assert_eq!(collect_all(&fs, &root).await.len(), 1);
+    }
+}
+
 /// `rm -r` deletes what one page listed, then asks for the next. With
 /// positions as cookies, the entries that slid into the deleted ones'
 /// places were skipped, and the folder was "not empty" in the end.
@@ -967,6 +1022,76 @@ async fn a_scratch_file_deleted_while_open_stays_usable_and_never_reaches_the_se
     fs.remove(&root, &fname(".nfs.00000001.0a2f")).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), vfs.wait_for_writeback_idle()).await.unwrap();
     assert_eq!(env.uploaded_names(), Vec::<String>::new());
+}
+
+/// The file is gone for the user: nothing may bring it back to the cloud,
+/// neither the flush of files left open, nor a reconnect, nor the next launch
+/// after a crash.
+#[tokio::test]
+async fn a_file_deleted_while_open_is_never_uploaded_however_long_it_stays_open() {
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.set_remote_files(vec![]).await;
+    let vfs = new_vfs(&env);
+    vfs.set_idle_flush_for_tests(Duration::from_millis(100));
+    let fs = VfsNfs::new(vfs.clone());
+    let root = fs.root_dir();
+    let (file, _) = fs.create(&root, &fname("scratch.tmp"), sattr3::default()).await.unwrap();
+    fs.rename(&root, &fname("scratch.tmp"), &root, &fname(".nfs.00000001.0a2f")).await.unwrap();
+    fs.write(&file, 0, b"still written", stable_how::UNSTABLE).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(vfs.retry_pending_uploads().await, 0);
+    tokio::time::timeout(Duration::from_secs(5), vfs.wait_for_writeback_idle()).await.unwrap();
+    assert_eq!(env.uploaded_names(), Vec::<String>::new());
+    assert_eq!(vfs.unsynced_file_count().await, 0, "a deleted file is not waiting for its upload");
+    assert_eq!(fs.read(&file, 0, 100).await.unwrap().0, b"still written");
+
+    vfs.shutdown();
+    let relaunched = new_vfs(&env);
+    tokio::time::timeout(Duration::from_secs(5), relaunched.wait_for_writeback_idle()).await.unwrap();
+    assert_eq!(env.uploaded_names(), Vec::<String>::new());
+
+    // An app's own file of such a name would never be uploaded either.
+    assert_eq!(
+        fs.create(&root, &fname(".nfs.00000009.0001"), sattr3::default()).await.unwrap_err(),
+        nfsstat3::NFS3ERR_INVAL
+    );
+}
+
+/// Renaming the folder of such a file must neither wait for the app to close
+/// it (the kernel's rename hung) nor lose it, or the record of what to delete.
+#[tokio::test]
+async fn a_folder_is_renamed_while_a_file_deleted_in_it_is_still_open() {
+    const HIDDEN: &str = ".nfs.00000004.0a2f";
+    let env = VfsTestEnv::new().await;
+    env.expect_uploads().await;
+    env.expect_namespace_ops().await;
+    env.set_remote_files(vec![]).await;
+    let vfs = new_vfs(&env);
+    vfs.set_debounce_for_tests(Duration::from_millis(300));
+    let journal = env.cache_dir().join("deleted-open.json");
+    let recorded = || serde_json::from_slice::<Vec<String>>(&std::fs::read(&journal).unwrap()).unwrap();
+    let fs = VfsNfs::new(vfs.clone()).with_deleted_open_journal(journal.clone());
+    let root = fs.root_dir();
+    let (folder, _) = fs.mkdir(&root, &fname("Old")).await.unwrap();
+    let (file, _) = fs.create(&folder, &fname("scratch.tmp"), sattr3::default()).await.unwrap();
+    fs.rename(&folder, &fname("scratch.tmp"), &folder, &fname(HIDDEN)).await.unwrap();
+    fs.write(&file, 0, b"before ", stable_how::UNSTABLE).await.unwrap();
+
+    let started = std::time::Instant::now();
+    fs.rename(&root, &fname("Old"), &root, &fname("New")).await.expect("the folder is not busy");
+    assert!(started.elapsed() < Duration::from_secs(1), "waited {:?}", started.elapsed());
+    assert_eq!(recorded(), vec![format!("{}/New/{HIDDEN}", common::REMOTE_BASE)]);
+
+    fs.write(&file, 7, b"after", stable_how::UNSTABLE).await.expect("still open");
+    assert_eq!(fs.read(&file, 0, 100).await.unwrap().0, b"before after");
+    fs.remove(&folder, &fname(HIDDEN)).await.unwrap();
+    assert!(!journal.exists(), "nothing is left to delete later");
+    tokio::time::timeout(Duration::from_secs(5), vfs.wait_for_writeback_idle()).await.unwrap();
+    assert_eq!(env.uploaded_names(), Vec::<String>::new());
+    assert_eq!(vfs.unsynced_file_count().await, 0);
 }
 
 /// A file the server has: readable until the last close, then deleted

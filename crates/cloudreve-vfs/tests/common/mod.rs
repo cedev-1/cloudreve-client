@@ -200,6 +200,8 @@ pub struct VfsTestEnv {
     reported_upload_size: Arc<Mutex<Option<i64>>>,
     /// See `set_file_info_down`.
     info_down: Arc<AtomicBool>,
+    /// See `slow_down_file_info`.
+    info_delay: Arc<Mutex<Duration>>,
     /// Artificial per-chunk delay applied by the chunk-upload mock, so a
     /// concurrency test has a wide enough window to actually observe two
     /// sessions overlapping if the write-back queue ever failed to
@@ -265,6 +267,7 @@ impl VfsTestEnv {
         let landed: Arc<Mutex<HashMap<String, Value>>> = Arc::default();
         let reported_upload_size = Arc::new(Mutex::new(None));
         let info_down = Arc::new(AtomicBool::new(false));
+        let info_delay = Arc::new(Mutex::new(Duration::ZERO));
         let chunk_upload_delay = Arc::new(Mutex::new(Duration::ZERO));
         let create_file_calls = Arc::new(AtomicUsize::new(0));
         let delete_calls = Arc::new(AtomicUsize::new(0));
@@ -324,6 +327,7 @@ impl VfsTestEnv {
             let landed = landed.clone();
             let list_uploads = list_uploads.clone();
             let info_down = info_down.clone();
+            let info_delay = info_delay.clone();
             Mock::given(method("GET"))
                 .and(path("/api/v4/file/info"))
                 .respond_with(move |req: &Request| {
@@ -343,7 +347,7 @@ impl VfsTestEnv {
                     let lagging = (!list_uploads.load(Ordering::SeqCst))
                         .then(|| landed.lock().unwrap().get(&uri).cloned())
                         .flatten();
-                    match lagging.or(entry) {
+                    let answer = match lagging.or(entry) {
                         Some(entry) => ResponseTemplate::new(200).set_body_json(json!({
                             "code": 0,
                             "msg": "",
@@ -353,7 +357,8 @@ impl VfsTestEnv {
                             "code": 40016,
                             "msg": "Path not exist",
                         })),
-                    }
+                    };
+                    answer.set_delay(*info_delay.lock().unwrap())
                 })
                 .mount(&server)
                 .await;
@@ -524,6 +529,7 @@ impl VfsTestEnv {
             landed,
             reported_upload_size,
             info_down,
+            info_delay,
             chunk_upload_delay,
             create_file_calls,
             delete_calls,
@@ -1002,6 +1008,11 @@ impl VfsTestEnv {
         self.info_down.store(down, Ordering::SeqCst);
     }
 
+    /// Delays every future answer of `GET /file/info` by `delay`.
+    pub fn slow_down_file_info(&self, delay: Duration) {
+        *self.info_delay.lock().unwrap() = delay;
+    }
+
     /// Answers the next `n` chunk POSTs with `status` (a proxy's refusal:
     /// no Cloudreve JSON body), without recording their bytes.
     pub async fn refuse_chunks(&self, n: u64, status: u16) {
@@ -1083,9 +1094,9 @@ impl VfsTestEnv {
 
     /// Makes the next `n` `POST /api/v4/file/url` (signed download-URL)
     /// requests answer with a server error instead of a URL — simulates
-    /// being offline for exactly the fetch `Vfs::open` performs, so tests
-    /// can exercise `open`'s failure path (e.g. a reopen attempted while
-    /// offline).
+    /// being offline for exactly the fetch the first `Vfs::read` that has to
+    /// download something performs. `Vfs::open` asks for no URL: a test may
+    /// also check that it goes through all the same.
     pub fn fail_next_file_url_requests(&self, n: usize) {
         self.file_url_failures_remaining.fetch_add(n, Ordering::SeqCst);
     }

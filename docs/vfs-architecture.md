@@ -56,7 +56,7 @@ crates/cloudreve-sync/       the app side
    early. A failed listing (offline) keeps serving the last known content.
    One listing per folder is under way at a time, shared by every request
    (`Flight` in `tree.rs`). A folder already known is served as it is after
-   `LISTING_GRACE` (2 s) if the server is slow or silent, unless it was
+   `LISTING_GRACE` (1 s) if the server is slow or silent, unless it was
    changed from here since. An answer never undoes a rename, an upload or a
    creation made after it was requested.
 2. `open` asks the server for nothing; the first read that has to download
@@ -122,6 +122,14 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
 - A file kept open is uploaded once left alone for `IDLE_FLUSH` (30 s); its
   draft then stays until the last handle closes, so the app goes on reading
   and writing it, and later writes are uploaded in turn.
+- What was written is flushed to the disk (plain `fsync`) when the last handle
+  closes, on `fsync`, at the end of the debounce and at shutdown, and
+  `draft.json` then says so (`unsynced`): only a draft written since is
+  doubtful after a power cut. The NFS mount, which opens and closes the file
+  for every WRITE, answers `UNSTABLE` instead and flushes on COMMIT (or before
+  answering a WRITE that asks to be stable, or a resize). A failed flush is an
+  error for the app. The write verifier is the random handle generation, so it
+  changes with every server.
 - Before uploading, the server's current etag is compared to the draft's base
   etag. If someone else changed the file, the draft is uploaded as a
   *conflicted copy* next to it (`ConflictSaved` event, notification). Nothing
@@ -131,6 +139,7 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
   sent; otherwise, or if it cannot be asked (3 tries), the upload counts as
   failed and the draft stays. The next cycle compares the server's file with
   the draft and drops the draft without sending it again if they are equal.
+  Same for a conflicted copy, whose place `draft.json` keeps (`copy_uri`).
 - That check, and reading the new etag after an upload, ask the server about
   the one file (`GET /file/info`), never re-list its folder: copying n files
   into a folder would otherwise cost n listings of up to n entries.
@@ -157,10 +166,12 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
   and Nautilus offer to delete immediately instead of moving files into a
   hidden folder of the cloud.
 - A file deleted while open: the macOS NFS client renames it to `.nfs.<id>`
-  until the last close. `deleted_open.rs` hides it, never uploads it, and
-  records it in `<cache>/deleted-open.json`, so that what a crash leaves on the
-  server is deleted at the next mount. (While it is open, a file the server
-  already had is there under that name.) On Linux deleting an open file answers
+  until the last close. `deleted_open.rs` hides it, no upload ever starts for
+  a file of that name (idle flush, retries and relaunch included), and it is
+  recorded in `<cache>/deleted-open.json`, so that what a crash leaves, on the
+  server or as a draft, is deleted at the next mount. (While it is open, a file the server
+  already had is there under that name.) Renaming its folder takes its draft
+  and that record along. On Linux deleting an open file answers
   busy.
 - Temp files editors rename onto the real name (`.goutputstream-*`,
   `~WRL*.tmp`, `lu*.tmp`) are ordinary files: junk can never be renamed onto
@@ -173,16 +184,17 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
 - `vfs_mode::attach`: clean a stale mount first, then require an empty folder
   (`.DS_Store` and the like aside: they stay, hidden under the mount),
   then (Linux) check `/dev/fuse` and `fusermount3`, then mount.
-- macOS: the server listens on `<cache>/nfs/cloudreve-<random>.sock` (folder
+- macOS: the server listens on `~/.cloudreve/nfs/cloudreve-<random>.sock` (folder
   mode 0700; under the user's temp folder when that path is too long). An NFS
   caller's uid is only a claim and `nfsstat -m -v` shows anyone the root
   handle, so a loopback port would let another account use the drive. If
   `mount_nfs` refuses the socket, the app falls back to `127.0.0.1` and logs a
   warning.
-- A marker `<cache>/mount.port` records the owner (macOS: the socket path, or
-  the port after a fallback or an older version; Linux: the pid). On macOS a
+- A marker `<cache>/mount.port` records the owner (macOS: the socket path
+  and the pid, or the port after a fallback or an older version; Linux: the pid). On macOS a
   dead mount is also recognized without it: by the socket's name, or by the
-  port `nfsstat` gives. `cleanup_stale_mount` only force-unmounts a mount whose
+  port `nfsstat` gives. A socket whose file is gone proves nothing: then the pid
+  decides, and without one the mount is left alone. `cleanup_stale_mount` only force-unmounts a mount whose
   owner is gone — never another running instance's. On Linux a mount that
   answers ENOTCONN is stale even without a marker; `/proc/mounts` escapes
   (`\040` for a space) are decoded; the unmount ladder ends with

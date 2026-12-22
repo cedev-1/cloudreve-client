@@ -35,6 +35,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, Mutex as TokioMutex};
 
+use crate::deleted_open::is_deleted_open_path;
+
 /// Idle time after the last write before the (Task 8) background flusher
 /// moves a draft still in `Editing` to `Pending` and queues it for upload.
 /// Lives here, not in the flusher, because the draft lifecycle it gates is
@@ -95,6 +97,9 @@ struct DraftMeta {
     /// See `Entry::uploaded`.
     #[serde(default)]
     uploaded: Option<DataStamp>,
+    /// See `Entry::copy_uri`.
+    #[serde(default)]
+    copy_uri: Option<String>,
 }
 
 /// `DraftMeta::format` from which `remote_path` is a canonical URI
@@ -159,6 +164,10 @@ struct Entry {
     /// is still open on the file, which goes on reading and writing it. The
     /// next write clears this, the last close removes the draft.
     uploaded: Option<DataStamp>,
+    /// Where the current content was last sent as a conflict copy. The server
+    /// may hold it there already: the next cycle looks before it makes one
+    /// more, under yet another name. Persisted, like `attempted`.
+    copy_uri: Option<String>,
     /// Its content went up as a conflict copy while a handle was open: it
     /// conflicts for good, so it is not uploaded again until that handle
     /// closes — each idle flush would add one more copy.
@@ -170,6 +179,9 @@ struct Entry {
 /// A draft's content as one upload sends it.
 struct Snapshot {
     data_path: PathBuf,
+    /// The same file, open: still readable once a delete removed the draft,
+    /// to tell its bytes on the server from someone else's.
+    content: Option<fs::File>,
     size: u64,
     mtime_secs: i64,
     /// `Entry::write_seq` at that moment.
@@ -216,6 +228,15 @@ pub enum Durable {
     File(PathBuf),
     /// A directory's entries: a file created, renamed or removed in it.
     Dir(PathBuf),
+}
+
+/// A draft written since its content was last flushed, as [`flush_draft`]
+/// takes it.
+pub(crate) struct Unflushed {
+    data: PathBuf,
+    /// `Entry::write_seq` at that moment.
+    pub(crate) seq: u64,
+    syncer: Syncer,
 }
 
 /// Flushes one [`Durable`] to the disk. Injectable so a test can see which
@@ -362,14 +383,14 @@ impl DraftStore {
     /// A conflict copy's path for the file at `remote_path` that no draft
     /// has, in memory or on disk.
     fn free_conflict_path(&self, remote_path: &str) -> String {
-        let first = conflict_copy_path(remote_path);
-        let mut path = first.clone();
-        let mut n = 2;
-        while self.root.join(hash16(&path)).exists() {
-            path = append_uniqueness_suffix(&first, n);
+        let mut n = 1;
+        loop {
+            let path = conflict_copy_path(remote_path, n);
+            if !self.root.join(hash16(&path)).exists() {
+                return path;
+            }
             n += 1;
         }
-        path
     }
 
     /// Starts (or restarts) a draft for `remote_path`. Overwrites any
@@ -413,6 +434,7 @@ impl DraftStore {
             unsynced: true, // about to be written
             incomplete: false,
             uploaded: None,
+            copy_uri: None,
             diverged: false,
             last_write: std::time::Instant::now(),
         };
@@ -456,6 +478,7 @@ impl DraftStore {
         entry.last_write_unix = now_unix();
         entry.write_seq = seq;
         entry.attempted = false;
+        entry.copy_uri = None;
         write_meta(&self.root, &hash, entry, None)?;
         Ok(())
     }
@@ -507,6 +530,7 @@ impl DraftStore {
         entry.last_write_unix = now_unix();
         entry.write_seq = seq;
         entry.attempted = false;
+        entry.copy_uri = None;
         write_meta(&self.root, &hash, entry, None)?;
         Ok(())
     }
@@ -528,6 +552,7 @@ impl DraftStore {
                 return Err(err);
             }
         }
+        entry.uploaded = None;
         entry.last_write = std::time::Instant::now();
         Ok(())
     }
@@ -547,6 +572,7 @@ impl DraftStore {
         let hash = hash16(remote_path);
         self.entries.get(&hash).map(|e| Snapshot {
             data_path: self.data_path_for_hash(&hash),
+            content: fs::File::open(self.data_path_for_hash(&hash)).ok(),
             size: e.size,
             mtime_secs: e.last_write_unix,
             seq: e.write_seq,
@@ -581,12 +607,31 @@ impl DraftStore {
     ///   demoting a draft found `Uploading` after a crash (Task 6).
     /// - `Uploading -> `(removed)`: `WriteBackQueue::process` on success —
     ///   the draft is deleted outright, not moved to a fourth state.
+    ///
+    /// Leaving `Editing` flushes the content if it was not. Between `Editing`
+    /// and `Pending` nothing else needs the disk: `open` takes one for the
+    /// other.
     pub fn set_state(&mut self, remote_path: &str, s: DraftState) -> Result<()> {
+        let flush_content = s != DraftState::Editing;
+        self.change_state(remote_path, s, flush_content)
+    }
+
+    /// `Editing -> Pending` for a frontend that has the content flushed when
+    /// its client asks for it (`Vfs::close_unflushed`). The queue does it
+    /// otherwise, at the end of the debounce.
+    pub(crate) fn queue_unflushed(&mut self, remote_path: &str) -> Result<()> {
+        self.change_state(remote_path, DraftState::Pending, false)
+    }
+
+    fn change_state(&mut self, remote_path: &str, s: DraftState, flush_content: bool) -> Result<()> {
         let hash = hash16(remote_path);
         let entry = self
             .entries
             .get_mut(&hash)
             .ok_or_else(|| anyhow::anyhow!("no draft open for {remote_path}"))?;
+        // `attempted` and `uploaded` are what a restart must know about.
+        let mut record =
+            s == DraftState::Uploading || entry.state == DraftState::Uploading || entry.uploaded.is_some();
         // Mutated in memory BEFORE the fallible persist below, deliberately:
         // a caller relying on this method to reflect a state change it has
         // already otherwise committed to (e.g. `Vfs::open`'s reopen-cancel,
@@ -606,10 +651,59 @@ impl DraftStore {
         // The bytes first: a state that reaches the disk must never
         // describe content that did not (closing the file is the moment
         // its content is final, see `write_meta`).
-        flush(&self.syncer, Durable::File(self.root.join(&hash).join("data")))?;
-        entry.unsynced = false;
-        write_meta(&self.root, &hash, entry, Some(&self.syncer))?;
+        let flushing = flush_content && entry.unsynced;
+        if flushing {
+            flush(&self.syncer, Durable::File(self.root.join(&hash).join("data")))?;
+            entry.unsynced = false;
+            record = true;
+        }
+        if record {
+            if let Err(err) = write_meta(&self.root, &hash, entry, Some(&self.syncer)) {
+                entry.unsynced |= flushing;
+                return Err(err);
+            }
+        }
         Ok(())
+    }
+
+    /// Makes what was written survive a power cut, whatever the draft's
+    /// state, and leaves that state alone. Nothing to do for a path without
+    /// a draft, or one already flushed.
+    pub fn flush(&mut self, remote_path: &str) -> Result<()> {
+        let Some(Unflushed { data, seq, .. }) = self.unflushed(remote_path) else { return Ok(()) };
+        flush(&self.syncer, Durable::File(data))?;
+        self.flushed(remote_path, seq)
+    }
+
+    /// The drafts `flush` has something to do for.
+    pub fn unsynced(&self) -> Vec<String> {
+        self.entries.values().filter(|e| e.unsynced).map(|e| e.remote_path.clone()).collect()
+    }
+
+    /// What [`flush_draft`] needs to flush the draft without holding the
+    /// store; `None` when there is nothing to flush.
+    pub(crate) fn unflushed(&self, remote_path: &str) -> Option<Unflushed> {
+        let hash = hash16(remote_path);
+        let entry = self.entries.get(&hash).filter(|e| e.unsynced)?;
+        Some(Unflushed { data: self.data_path_for_hash(&hash), seq: entry.write_seq, syncer: self.syncer.clone() })
+    }
+
+    /// Records that the content numbered `seq` is on the disk. Written since,
+    /// the draft still has bytes that may not be: it stays `unsynced`.
+    fn flushed(&mut self, remote_path: &str, seq: u64) -> Result<()> {
+        let hash = hash16(remote_path);
+        let Some(entry) = self.entries.get_mut(&hash).filter(|e| e.unsynced && e.write_seq == seq) else {
+            return Ok(());
+        };
+        entry.unsynced = false;
+        let recorded = write_meta(&self.root, &hash, entry, Some(&self.syncer));
+        entry.unsynced = recorded.is_err();
+        recorded
+    }
+
+    /// Test-only: replaces what flushes to the disk, to count or fail it.
+    pub fn set_syncer_for_tests(&mut self, syncer: Syncer) {
+        self.syncer = syncer;
     }
 
     /// Test-only: makes the very next `set_state` call fail as if its disk
@@ -625,6 +719,20 @@ impl DraftStore {
     /// See `Entry::attempted`.
     pub fn attempted(&self, remote_path: &str) -> bool {
         self.entries.get(&hash16(remote_path)).is_some_and(|e| e.attempted)
+    }
+
+    /// See `Entry::copy_uri`.
+    fn copy_uri(&self, remote_path: &str) -> Option<String> {
+        self.entries.get(&hash16(remote_path)).and_then(|e| e.copy_uri.clone())
+    }
+
+    /// The content numbered `seq` is about to be sent to `uri` as a conflict
+    /// copy. Nothing to remember if the draft was written since.
+    fn set_copy_uri(&mut self, remote_path: &str, uri: &str, seq: u64) -> Result<()> {
+        let hash = hash16(remote_path);
+        let Some(entry) = self.entries.get_mut(&hash).filter(|e| e.write_seq == seq) else { return Ok(()) };
+        entry.copy_uri = Some(uri.to_string());
+        write_meta(&self.root, &hash, entry, Some(&self.syncer))
     }
 
     /// See `Entry::incomplete`.
@@ -650,6 +758,12 @@ impl DraftStore {
         self.set_state(remote_path, DraftState::Editing)
     }
 
+    /// The drafts of files deleted while open (`crate::deleted_open`): never
+    /// uploaded, gone with the file's last close or at the next mount.
+    pub(crate) fn deleted_open(&self) -> Vec<String> {
+        self.entries.values().map(|e| &e.remote_path).filter(|path| is_deleted_open_path(path)).cloned().collect()
+    }
+
     /// The drafts being edited whose content is not on the server.
     pub fn editing(&self) -> Vec<String> {
         self.entries
@@ -665,7 +779,11 @@ impl DraftStore {
         let mut due = Vec::new();
         let mut later = false;
         for entry in self.entries.values() {
-            if entry.state != DraftState::Editing || entry.uploaded.is_some() || entry.diverged {
+            if entry.state != DraftState::Editing
+                || entry.uploaded.is_some()
+                || entry.diverged
+                || is_deleted_open_path(&entry.remote_path)
+            {
                 continue;
             }
             if entry.last_write.elapsed() >= idle {
@@ -699,9 +817,13 @@ impl DraftStore {
     /// edit inside, while the new location keeps stale content. Denying
     /// the whole rename is deliberately simpler than teaching `rename`
     /// (the method) to migrate a whole subtree of drafts at once.
+    ///
+    /// The drafts of files deleted while open (`deleted_open`) do not count:
+    /// they never upload, so waiting for that would never end. `Vfs::rename`
+    /// moves them along.
     pub fn has_draft_strictly_under(&self, prefix: &str) -> bool {
         let nested = format!("{prefix}/");
-        self.entries.values().any(|e| e.remote_path.starts_with(&nested))
+        self.entries.values().any(|e| e.remote_path.starts_with(&nested) && !is_deleted_open_path(&e.remote_path))
     }
 
     /// Names of the never-uploaded drafts (empty `base_etag`: created here,
@@ -896,9 +1018,10 @@ impl DraftStore {
 
     /// How many files have local changes the server does not have yet:
     /// every draft, whatever its state, except those kept only for a handle
-    /// still open (`Entry::uploaded`).
+    /// still open (`Entry::uploaded`) and those of files already deleted
+    /// (`deleted_open`).
     pub fn len(&self) -> usize {
-        self.entries.values().filter(|e| e.uploaded.is_none()).count()
+        self.entries.values().filter(|e| e.uploaded.is_none() && !is_deleted_open_path(&e.remote_path)).count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -907,7 +1030,7 @@ impl DraftStore {
 
     /// Remote paths of every draft waiting to be uploaded or currently
     /// being uploaded — what Task 8's flusher and startup resume loop
-    /// iterate over.
+    /// iterate over. Not those of files deleted while open (`deleted_open`).
     ///
     /// Ordering is UNSPECIFIED and MUST NOT be relied on: this iterates
     /// `entries`, a `HashMap`, so the order is arbitrary and can change
@@ -934,6 +1057,7 @@ impl DraftStore {
         self.entries
             .values()
             .filter(|e| matches!(e.state, DraftState::Pending | DraftState::Uploading))
+            .filter(|e| !is_deleted_open_path(&e.remote_path))
             .map(|e| e.remote_path.clone())
             .collect()
     }
@@ -1388,8 +1512,13 @@ impl WriteBackQueue {
     }
 
     /// Queues an upload cycle for `remote_path`, to start after `delay`.
-    /// Replaces the one already queued for it, if any.
+    /// Replaces the one already queued for it, if any. The one place an
+    /// upload starts from: never for a file deleted while open
+    /// (`crate::deleted_open`), which would put it back in the cloud.
     fn schedule(&self, remote_path: String, delay: Duration) {
+        if is_deleted_open_path(&remote_path) {
+            return;
+        }
         // Held throughout: `shutdown` sets `stopped` before it drains the
         // tickets, and the task looks for its ticket only once it exists.
         let mut tickets = self.tickets.lock().unwrap();
@@ -1416,6 +1545,15 @@ impl WriteBackQueue {
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
                     _ = now.notified() => {}
+                }
+            }
+            // Its turn may be long to come behind other uploads: what was
+            // closed without a flush (`Vfs::close_unflushed`) must not wait
+            // for it.
+            let unflushed = this.drafts.lock().await.unflushed(&path);
+            if let Some(unflushed) = unflushed {
+                if let Err(err) = flush_draft(&this.drafts, &path, unflushed).await {
+                    tracing::warn!(remote_path = %path, err = %format!("{err:#}"), "writeback: failed to flush a draft to the disk");
                 }
             }
             this.run(path, id).await;
@@ -1568,10 +1706,12 @@ impl WriteBackQueue {
     pub async fn follow_rename(&self, old_path: &str, new_path: &str) {
         if self.cancel(old_path) {
             // Closes the old path's cycle (see `VfsEvent`); `arm` below
-            // opens one under the new path.
-            let _ = self.events.send(crate::vfs::VfsEvent::UploadRenamed {
-                from: old_path.to_string(),
-                to: new_path.to_string(),
+            // opens one under the new path, unless the file was deleted
+            // while open (`schedule`).
+            let _ = self.events.send(if is_deleted_open_path(new_path) {
+                crate::vfs::VfsEvent::UploadCancelled { remote_path: old_path.to_string() }
+            } else {
+                crate::vfs::VfsEvent::UploadRenamed { from: old_path.to_string(), to: new_path.to_string() }
             });
         }
         {
@@ -1719,8 +1859,7 @@ impl WriteBackQueue {
             let drafts = self.drafts.lock().await;
             (drafts.attempted(remote_path), drafts.incomplete(remote_path))
         };
-        let mut conflict_copy: Option<String> =
-            (incomplete && !base_etag.is_empty()).then(|| conflict_copy_path(remote_path));
+        let mut conflict_copy = incomplete && !base_etag.is_empty();
         // From here on, not only during the upload itself: a write landing
         // while the checks below run must be noticed by the settling.
         if let Err(err) =
@@ -1737,9 +1876,7 @@ impl WriteBackQueue {
                             return;
                         }
                     }
-                    if !base_etag.is_empty() {
-                        conflict_copy = Some(conflict_copy_path(remote_path));
-                    }
+                    conflict_copy |= !base_etag.is_empty();
                 }
                 Ok(_) => {}
                 // Its last upload may have landed: sending it again blindly
@@ -1758,11 +1895,6 @@ impl WriteBackQueue {
             }
         }
 
-        let (upload_uri, overwrite, previous_version) = match &conflict_copy {
-            Some(conflict_path) => (conflict_path.clone(), false, String::new()),
-            None => (remote_path.to_string(), !base_etag.is_empty(), base_etag.clone()),
-        };
-
         // `snapshot_seq` is captured in the same lock hold as the size the
         // uploader will declare: any write acknowledged after this point may
         // or may not make it into the bytes the uploader reads off disk, so
@@ -1776,12 +1908,12 @@ impl WriteBackQueue {
 
         let params = UploadParams {
             local_path: sent.data_path.clone(),
-            remote_uri: upload_uri.clone(),
+            remote_uri: remote_path.to_string(),
             file_size: sent.size,
             mime_type: None,
             last_modified: Some(sent.mtime_secs.saturating_mul(1000)),
-            overwrite,
-            previous_version,
+            overwrite: !base_etag.is_empty(),
+            previous_version: base_etag.clone(),
             task_id: format!("vfs-writeback-{remote_path}"),
             drive_id: "vfs".to_string(),
         };
@@ -1815,13 +1947,13 @@ impl WriteBackQueue {
         // future (`shutdown`, see `run`) must also stop those.
         let _cancel_chunks = CancelOnDrop(&uploader);
 
-        let attempt = self.upload_draft(remote_path, params, conflict_copy.is_some(), &sent, &uploader).await;
+        let attempt = self.upload_draft(remote_path, params, conflict_copy, &sent, &uploader).await;
 
         // Deleted while this upload ran (`Vfs::unlink`, see
         // `discard_in_flight`): its draft is gone, so there is nothing to
         // settle or retry — only to undo what may have landed.
         if self.is_discarded(remote_path) {
-            self.undo_discarded(remote_path, attempt, sent.size).await;
+            self.undo_discarded(remote_path, attempt, &sent).await;
             return;
         }
 
@@ -1842,7 +1974,7 @@ impl WriteBackQueue {
             other => other,
         };
         if matches!(attempt, Attempt::Failed { .. }) && self.is_discarded(remote_path) {
-            self.undo_discarded(remote_path, attempt, sent.size).await;
+            self.undo_discarded(remote_path, attempt, &sent).await;
             return;
         }
 
@@ -1878,8 +2010,8 @@ impl WriteBackQueue {
                     self.arm(remote_path.to_string());
                 }
             }
-            Attempt::Failed { .. } if self.is_superseded(remote_path) => {
-                self.finish_superseded(remote_path, sent, started).await
+            failed @ Attempt::Failed { .. } if self.is_superseded(remote_path) => {
+                self.finish_superseded(remote_path, sent, failed, started).await
             }
             Attempt::Failed { err, terminal, .. } => self.park_failed(remote_path, err, terminal).await,
             Attempt::Sent { .. } => unreachable!("resolved by confirm_upload above"),
@@ -1889,7 +2021,13 @@ impl WriteBackQueue {
     /// Ends a cycle stopped by [`Self::supersede`]: the draft goes back in
     /// the queue — unless the stop came too late and the server has it all,
     /// which the next cycle would otherwise take for someone else's edit.
-    async fn finish_superseded(&self, remote_path: &str, sent: Snapshot, started: std::time::Instant) {
+    async fn finish_superseded(
+        &self,
+        remote_path: &str,
+        sent: Snapshot,
+        failed: Attempt,
+        started: std::time::Instant,
+    ) {
         if let Ok(Some(current)) = self.server_file(remote_path).await {
             if etag_of(&current) != sent.base_etag
                 && self.already_landed(remote_path, &current).await.is_some_and(|now| now.seq == sent.seq)
@@ -1898,13 +2036,23 @@ impl WriteBackQueue {
                 return;
             }
         }
-        {
+        let discarded = {
             let mut drafts = self.drafts.lock().await;
-            if drafts.state(remote_path) == Some(DraftState::Uploading) {
+            // Deleted while the server was asked: the delete gave up waiting
+            // for this cycle, dropped the draft and left the rest to it. Under
+            // the lock it drops the draft with, so either this sees it or the
+            // draft is still there to be dropped.
+            let discarded = self.is_discarded(remote_path);
+            if !discarded && drafts.state(remote_path) == Some(DraftState::Uploading) {
                 if let Err(err) = drafts.set_state(remote_path, DraftState::Pending) {
                     tracing::warn!(remote_path, err = %format!("{err:#}"), "writeback: failed to persist a stopped upload's queued state");
                 }
             }
+            discarded
+        };
+        if discarded {
+            self.undo_discarded(remote_path, failed, &sent).await;
+            return;
         }
         let _ = self
             .events
@@ -1926,7 +2074,7 @@ impl WriteBackQueue {
     async fn upload_draft(
         &self,
         remote_path: &str,
-        mut params: UploadParams,
+        params: UploadParams,
         copy: bool,
         sent: &Snapshot,
         uploader: &Uploader,
@@ -1958,11 +2106,8 @@ impl WriteBackQueue {
                     return Attempt::Failed { err, terminal: false, copy: false };
                 }
             }
-            params.remote_uri = conflict_copy_path(remote_path);
-            params.overwrite = false;
-            params.previous_version = String::new();
         }
-        self.upload_conflict_copy(remote_path, uploader, params, backoff).await
+        self.upload_conflict_copy(remote_path, uploader, params, sent, backoff).await
     }
 
     /// Up to `UPLOAD_RETRIES` attempts of the same request, sleeping
@@ -1994,32 +2139,58 @@ impl WriteBackQueue {
         Err(last_err.expect("the loop always records an error before falling through"))
     }
 
-    /// Uploads a conflict copy, searching for a free name if the same-day
-    /// name (`params.remote_uri`) is taken by an earlier conflict copy.
+    /// Uploads a conflict copy next to `remote_path`, searching for a free
+    /// name if the same-day name (`conflict_copy_path`) is taken by an earlier
+    /// conflict copy. `params`: those of the upload in place.
     ///
     /// REACTIVE (retry on `ObjectExisted`) rather than a proactive listing
     /// probe on purpose: another writer could still land the same name
     /// between a probe and this upload, while the server's own "that name is
     /// taken" is atomic. The transient-retry budget is spent per candidate
     /// name.
+    ///
+    /// The copy may be there already: sent by an earlier cycle that could not
+    /// confirm it (`Entry::copy_uri`), or by an attempt of this one whose
+    /// answer got lost, which is then what takes the name.
     async fn upload_conflict_copy(
         &self,
         remote_path: &str,
         uploader: &Uploader,
         mut params: UploadParams,
+        sent: &Snapshot,
         backoff: [Duration; 2],
     ) -> Attempt {
-        let base_uri = params.remote_uri.clone();
+        let earlier = self.drafts.lock().await.copy_uri(remote_path);
+        if let Some(uri) = earlier {
+            match self.holds_copy(&uri, sent).await {
+                Ok(true) => return Attempt::Copied { uri },
+                Ok(false) => {}
+                // Later, rather than a second copy.
+                Err(err) => {
+                    let err = err.context("failed to check the last conflict copy");
+                    return Attempt::Failed { err, terminal: false, copy: true };
+                }
+            }
+        }
+        params.overwrite = false;
+        params.previous_version = String::new();
         for n in 1..=MAX_CONFLICT_NAME_ATTEMPTS {
-            params.remote_uri = if n == 1 { base_uri.clone() } else { append_uniqueness_suffix(&base_uri, n) };
+            params.remote_uri = conflict_copy_path(remote_path, n);
+            if let Err(err) = self.drafts.lock().await.set_copy_uri(remote_path, &params.remote_uri, sent.seq) {
+                tracing::warn!(remote_path, err = %format!("{err:#}"), "writeback: failed to record where a conflict copy goes");
+            }
             match self.retry_upload(remote_path, uploader, &params, backoff).await {
                 Ok(()) => return Attempt::Sent { uri: params.remote_uri, copy: true },
-                Err(err) if is_name_taken(&err) && !self.is_called_off(remote_path) => {}
+                Err(err) if is_name_taken(&err) && !self.is_called_off(remote_path) => {
+                    if matches!(self.holds_copy(&params.remote_uri, sent).await, Ok(true)) {
+                        return Attempt::Copied { uri: params.remote_uri };
+                    }
+                }
                 Err(err) => return Attempt::Failed { err, terminal: false, copy: true },
             }
         }
         let err = anyhow::anyhow!(
-            "writeback: exhausted {MAX_CONFLICT_NAME_ATTEMPTS} conflict-name candidates for {base_uri} — \
+            "writeback: exhausted {MAX_CONFLICT_NAME_ATTEMPTS} conflict-name candidates for {remote_path} — \
              refusing to keep searching indefinitely or silently overwrite an unrelated file"
         );
         Attempt::Failed { err, terminal: false, copy: true }
@@ -2027,16 +2198,22 @@ impl WriteBackQueue {
 
     /// Ends a cycle whose file was deleted meanwhile: whatever this upload
     /// put on the server goes too — and only that. A refused upload leaves
-    /// someone else's file alone; one that failed may still have landed,
-    /// which the size tells well enough for a file the user just deleted.
-    async fn undo_discarded(&self, remote_path: &str, attempt: Attempt, size: u64) {
+    /// someone else's file alone; one that failed may still have landed, which
+    /// only the file's content proves. What cannot be compared stays.
+    async fn undo_discarded(&self, remote_path: &str, attempt: Attempt, sent: &Snapshot) {
         let landed = match attempt {
             Attempt::Sent { uri, .. } | Attempt::Copied { uri } => Some(uri),
             Attempt::Landed { .. } => Some(remote_path.to_string()),
             Attempt::Failed { err, copy, .. } if copy || is_name_taken(&err) => None,
             Attempt::Failed { .. } => match self.server_file(remote_path).await {
-                Ok(Some(file)) if file.size == size as i64 && file.file_type == file_type::FILE => {
-                    Some(remote_path.to_string())
+                Ok(Some(file)) if file.size == sent.size as i64 && file.file_type == file_type::FILE => {
+                    match self.same_content(remote_path, &etag_of(&file), sent).await {
+                        Ok(same) => same.then(|| remote_path.to_string()),
+                        Err(err) => {
+                            tracing::warn!(remote_path, err = %format!("{err:#}"), "writeback: failed to tell whose file took the name of a deleted one, leaving it");
+                            None
+                        }
+                    }
                 }
                 _ => None,
             },
@@ -2148,8 +2325,18 @@ impl WriteBackQueue {
         }
     }
 
+    /// Whether the server's file at `uri` has the content of `sent`.
+    async fn holds_copy(&self, uri: &str, sent: &Snapshot) -> Result<bool> {
+        match self.server_file(uri).await? {
+            Some(file) if file.file_type == file_type::FILE && file.size == sent.size as i64 => {
+                self.same_content(uri, &etag_of(&file), sent).await
+            }
+            _ => Ok(false),
+        }
+    }
+
     async fn same_content(&self, remote_path: &str, etag: &str, sent: &Snapshot) -> Result<bool> {
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
         const STALLED: Duration = Duration::from_secs(60);
         let key = crate::cache::FileKey { remote_path: remote_path.to_string(), etag: etag.to_string() };
         let url = crate::vfs::fetch_download_url(&self.client, &key).await?;
@@ -2157,7 +2344,9 @@ impl WriteBackQueue {
             .await?
             .and_then(reqwest::Response::error_for_status)
             .map_err(reqwest::Error::without_url)?;
-        let mut local = tokio::fs::File::open(&sent.data_path).await?;
+        let content = sent.content.as_ref().context("the draft's content cannot be read")?;
+        let mut local = tokio::fs::File::from_std(content.try_clone()?);
+        local.seek(SeekFrom::Start(0)).await?;
         let (mut mine, mut compared) = (Vec::new(), 0u64);
         while let Some(theirs) =
             tokio::time::timeout(STALLED, response.chunk()).await?.map_err(reqwest::Error::without_url)?
@@ -2333,8 +2522,7 @@ fn etag_of(file: &FileResponse) -> String {
 /// Splits a leaf filename into `(stem, ".ext")` — `ext` includes the leading
 /// dot and is empty for an extension-less name (or one that's ALL
 /// extension, e.g. `.gitignore`, treated as having no stem-visible
-/// extension). Shared by `conflict_copy_path` and `append_uniqueness_suffix`
-/// so both insert their text in front of the extension the same way.
+/// extension).
 fn split_stem_ext(filename: &str) -> (&str, String) {
     match filename.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
@@ -2344,22 +2532,33 @@ fn split_stem_ext(filename: &str) -> (&str, String) {
 
 /// D5/D-const conflict-copy name: `"{stem} (conflict {YYYY-MM-DD}){.ext}"`,
 /// applied to the leaf of `remote_path` only — the directory is unchanged.
-fn conflict_copy_path(remote_path: &str) -> String {
-    let filename = uri_name(remote_path);
-    let date = chrono::Utc::now().format("%Y-%m-%d");
-    let (stem, ext) = split_stem_ext(&filename);
-    sibling_path(remote_path, &format!("{stem} (conflict {date}){ext}"))
+/// `n` is the 1-based occurrence number: from 2 on it follows the date
+/// (` 2`, ` 3`, …), for a SECOND same-day conflict not to collide with the
+/// first one's name.
+fn conflict_copy_path(remote_path: &str, n: u32) -> String {
+    let mut suffix = format!(" (conflict {})", chrono::Utc::now().format("%Y-%m-%d"));
+    if n > 1 {
+        suffix.push_str(&format!(" {n}"));
+    }
+    sibling_path(remote_path, &name_with_suffix(&uri_name(remote_path), &suffix))
 }
 
-/// Appends a uniqueness suffix (` 2`, ` 3`, …) before `path`'s extension —
-/// cycle B's answer to a SECOND same-day conflict colliding with the first
-/// one's deterministic `conflict_copy_path` name. `n` is the 1-based
-/// occurrence number (`n == 2` produces the first disambiguated name, since
-/// the bare `conflict_copy_path` result is implicitly occurrence 1).
-fn append_uniqueness_suffix(path: &str, n: u32) -> String {
-    let filename = uri_name(path);
-    let (stem, ext) = split_stem_ext(&filename);
-    sibling_path(path, &format!("{stem} {n}{ext}"))
+/// The longest file name a server (or a disk) takes, in bytes.
+const MAX_NAME_BYTES: usize = 255;
+
+/// `filename` with `suffix` in front of its extension. A name that would get
+/// too long loses the end of its stem: refused by the server, a conflict copy
+/// would never go up.
+fn name_with_suffix(filename: &str, suffix: &str) -> String {
+    let (mut stem, mut ext) = split_stem_ext(filename);
+    if suffix.len() + ext.len() >= MAX_NAME_BYTES {
+        (stem, ext) = (filename, String::new()); // no extension is that long
+    }
+    let mut end = stem.len().min(MAX_NAME_BYTES - suffix.len() - ext.len());
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}{ext}", &stem[..end])
 }
 
 /// The path of `name` in the folder of the file at `remote_path`.
@@ -2401,10 +2600,10 @@ fn hash16(remote_path: &str) -> String {
 
 /// Persists `entry` as its `draft.json`. With a `syncer`, a crash cannot
 /// take it back: the new content is flushed before the rename, and the
-/// rename after it. Every state transition passes one; `write` and
-/// `truncate` do not — an editor's every write would cost an fsync, and
+/// rename after it. Whatever a restart must not forget passes one; `write`
+/// and `truncate` do not — an editor's every write would cost an fsync, and
 /// the content they record is flushed when the file is closed
-/// (`set_state` to `Pending`).
+/// (`set_state` to `Pending`), or when asked to (`flush_draft`).
 fn write_meta(root: &Path, hash: &str, entry: &Entry, syncer: Option<&Syncer>) -> Result<()> {
     let meta = DraftMeta {
         format: CANONICAL_PATHS,
@@ -2417,6 +2616,7 @@ fn write_meta(root: &Path, hash: &str, entry: &Entry, syncer: Option<&Syncer>) -
         unsynced: entry.unsynced,
         incomplete: entry.incomplete,
         uploaded: entry.uploaded.clone(),
+        copy_uri: entry.copy_uri.clone(),
         boot_id: boot_id().map(str::to_string),
     };
     let json = serde_json::to_vec(&meta)?;
@@ -2443,6 +2643,28 @@ fn write_meta(root: &Path, hash: &str, entry: &Entry, syncer: Option<&Syncer>) -
 
 fn flush(syncer: &Syncer, target: Durable) -> Result<()> {
     syncer(&target).with_context(|| format!("failed to flush {target:?} to disk"))
+}
+
+/// [`DraftStore::flush`] without holding the store meanwhile: a big file takes
+/// a while, and every other file of the drive needs it. `unflushed` was just
+/// taken from it. `false`: no draft is at `remote_path` any more, it was
+/// uploaded, deleted or renamed meanwhile.
+pub(crate) async fn flush_draft(
+    drafts: &TokioMutex<DraftStore>,
+    remote_path: &str,
+    unflushed: Unflushed,
+) -> Result<bool> {
+    let Unflushed { data, seq, syncer } = unflushed;
+    let flushed = tokio::task::spawn_blocking(move || flush(&syncer, Durable::File(data)))
+        .await
+        .context("the flush task panicked")?;
+    let mut drafts = drafts.lock().await;
+    if drafts.state(remote_path).is_none() {
+        return Ok(false);
+    }
+    flushed?;
+    drafts.flushed(remote_path, seq)?;
+    Ok(true)
 }
 
 /// Moves `from` into `to` by renaming; if that fails (e.g. `from` sits on a
@@ -2564,6 +2786,7 @@ fn load_draft(dir: &Path) -> Result<Option<(Entry, u32)>> {
         unsynced: meta.unsynced,
         incomplete: meta.incomplete || !(same_boot || (flushed && data_len == meta.size)),
         uploaded: None,
+        copy_uri: meta.copy_uri,
         diverged: false,
         last_write: std::time::Instant::now(),
     };
@@ -2970,6 +3193,66 @@ mod tests {
         assert_eq!(DraftStore::open(dir.path()).unwrap().state(REPORT), Some(DraftState::Pending));
     }
 
+    /// Every WRITE of the NFS mount opens and closes the file.
+    #[test]
+    fn a_file_reopened_and_requeued_for_each_write_is_flushed_once() {
+        let dir = TempDir::new().unwrap();
+        let (mut s, log) = recording_store(dir.path());
+        s.begin(REPORT, "", DraftInit::Empty).unwrap();
+        taken(&log);
+        for i in 0..100u64 {
+            s.set_state(REPORT, DraftState::Editing).unwrap();
+            s.write(REPORT, i * 4096, &[7u8; 4096]).unwrap();
+            s.queue_unflushed(REPORT).unwrap();
+        }
+        assert_eq!(taken(&log), vec![]);
+        s.flush(REPORT).unwrap();
+        let entry = dir.path().join(hash16(REPORT));
+        assert_eq!(
+            taken(&log),
+            vec![Durable::File(entry.join("data")), Durable::File(entry.join("draft.json.tmp")), Durable::Dir(entry)]
+        );
+        s.flush(REPORT).unwrap();
+        assert_eq!(taken(&log), vec![], "nothing new to flush");
+        assert_eq!(s.state(REPORT), Some(DraftState::Pending), "a flush is no change of state");
+        drop(s);
+        assert!(!incomplete_after(dir.path(), true));
+    }
+
+    /// The flush ran without the store: what was written after it began may
+    /// not be on the disk.
+    #[tokio::test]
+    async fn a_write_during_a_flush_leaves_the_draft_doubtful() {
+        let dir = TempDir::new().unwrap();
+        let mut s = DraftStore::open(dir.path()).unwrap();
+        s.begin(REPORT, "e1", DraftInit::Empty).unwrap();
+        s.write(REPORT, 0, b"first").unwrap();
+        let unflushed = s.unflushed(REPORT).unwrap();
+        s.write(REPORT, 5, b" second").unwrap();
+        let store = TokioMutex::new(s);
+        assert!(flush_draft(&store, REPORT, unflushed).await.unwrap());
+        assert!(store.lock().await.unflushed(REPORT).is_some());
+        drop(store);
+        assert!(incomplete_after(dir.path(), true));
+    }
+
+    #[test]
+    fn a_flush_that_fails_is_reported_and_tried_again() {
+        let dir = TempDir::new().unwrap();
+        let mut s = DraftStore::open(dir.path()).unwrap();
+        s.begin(REPORT, "e1", DraftInit::Empty).unwrap();
+        s.write(REPORT, 0, b"totals").unwrap();
+        s.set_syncer_for_tests(Arc::new(|_: &Durable| -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        }));
+        s.flush(REPORT).expect_err("the disk refused");
+        s.set_syncer_for_tests(fsync_syncer());
+        assert_eq!(s.unsynced(), vec![REPORT.to_string()]);
+        s.flush(REPORT).unwrap();
+        drop(s);
+        assert!(!incomplete_after(dir.path(), true));
+    }
+
     #[test]
     fn a_new_draft_is_flushed_into_the_drafts_folder() {
         let dir = TempDir::new().unwrap();
@@ -3263,11 +3546,35 @@ mod tests {
 
     #[test]
     fn a_conflict_copy_is_named_after_the_plain_name() {
-        let copy = conflict_copy_path("cloudreve://my/sync/100%25%20d%C3%A9j%C3%A0.v2.txt");
+        let original = "cloudreve://my/sync/100%25%20d%C3%A9j%C3%A0.v2.txt";
+        let copy = conflict_copy_path(original, 1);
         let name = uri_name(&copy);
         assert!(name.starts_with("100% d\u{e9}j\u{e0}.v2 (conflict 2") && name.ends_with(").txt"), "{name}");
-        assert_eq!(uri_name(&append_uniqueness_suffix(&copy, 2)), name.replace(").txt", ") 2.txt"));
+        assert_eq!(uri_name(&conflict_copy_path(original, 2)), name.replace(").txt", ") 2.txt"));
         assert!(copy.starts_with("cloudreve://my/sync/100%25%20d%C3%A9j%C3%A0"), "{copy}");
+    }
+
+    #[test]
+    fn a_conflict_copy_of_a_long_name_is_not_too_long_for_the_server() {
+        // 251 bytes: accepted as it is. Two bytes a letter, three a kanji.
+        for (stem, ext) in [("\u{e9}".repeat(123), ".docx"), ("\u{6f22}".repeat(82), ".docx"), ("a".repeat(251), "")] {
+            let original = child_uri("cloudreve://my/sync", &format!("{stem}{ext}"));
+            for (n, end) in [(1, format!("){ext}")), (12, format!(") 12{ext}"))] {
+                let name = uri_name(&conflict_copy_path(&original, n));
+                assert!((250..=255).contains(&name.len()), "{} bytes: {name}", name.len());
+                assert!(name.ends_with(&end), "{name}");
+                let (kept, _) = name.split_once(" (conflict 2").expect("the date is whole");
+                assert!(stem.starts_with(kept), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_extension_too_long_to_be_one_is_cut_like_the_rest() {
+        let original = child_uri("cloudreve://my/sync", &format!("v1.{}", "x".repeat(240)));
+        let name = uri_name(&conflict_copy_path(&original, 1));
+        assert_eq!(name.len(), 255);
+        assert!(name.starts_with("v1.xxx") && name.ends_with(')'), "{name}");
     }
 
     #[test]

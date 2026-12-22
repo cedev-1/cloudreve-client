@@ -8,21 +8,23 @@
 //! the close.
 //!
 //! So while one is open it is not listed, and its local changes are not
-//! uploaded: a facade handle kept on it holds the upload back exactly like
-//! an app's would. Its bytes stay readable all along. A file the server
+//! uploaded. Its bytes stay readable all along, and its folder can be renamed. A file the server
 //! already has IS renamed there meanwhile — deleting it at once would lose
 //! what the app has not read yet. Every such path is written down before
 //! the rename, and what is left is deleted at unmount or at the next mount.
+//!
+//! Whoever would start an upload asks [`is_deleted_open_path`] first: the
+//! flush of files left open, the retries, the resume at launch.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
-use cloudreve_api::models::uri::{canonical_uri, child_uri, names_under};
+use cloudreve_api::models::uri::{canonical_uri, child_uri, names_under, uri_name};
 
 use crate::tree::NodeId;
-use crate::vfs::{FileHandle, Vfs};
+use crate::vfs::Vfs;
 
 /// Whether the macOS client made this name up for a deleted open file:
 /// `.nfs.` then hexadecimal counters (`nfs_vnops.c`, `nfs_sillyrename`).
@@ -31,12 +33,16 @@ pub(crate) fn is_deleted_open_name(name: &str) -> bool {
         .is_some_and(|id| id.len() >= 4 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.'))
 }
 
+/// [`is_deleted_open_name`] for the file at `remote_path`: nobody can see it
+/// any more, so its draft is never uploaded (`crate::writeback`).
+pub(crate) fn is_deleted_open_path(remote_path: &str) -> bool {
+    is_deleted_open_name(&uri_name(remote_path))
+}
+
 struct DeletedFile {
     parent: NodeId,
     name: String,
     path: String,
-    /// Keeps the file's draft, if it has one, from being uploaded.
-    held: Option<FileHandle>,
 }
 
 pub(crate) struct DeletedOpenFiles {
@@ -82,27 +88,52 @@ impl DeletedOpenFiles {
         }
         self.vfs.rename(parent, name, parent, new_name).await?;
         if let (Some(node), Some(path)) = (node, path) {
-            let file = DeletedFile { parent, name: new_name.to_string(), path, held: None };
+            let file = DeletedFile { parent, name: new_name.to_string(), path };
             self.files.lock().await.insert(node, file);
-            self.hold_back_upload(node).await;
         }
         Ok(())
     }
 
-    /// Call after anything that may have started a draft for `node`, before
-    /// the handle that did it closes (the last close queues the upload).
-    pub(crate) async fn hold_back_upload(&self, node: NodeId) {
-        let mut files = self.files.lock().await;
-        let Some(file) = files.get_mut(&node) else { return };
-        if file.held.is_some() || !self.vfs.has_draft_of(node).await {
-            return;
+    /// Any other rename. The deleted files inside a folder go along with it:
+    /// so must what is written down about them.
+    pub(crate) async fn rename_around(&self, parent: NodeId, name: &str, new_parent: NodeId, new_name: &str) -> Result<()> {
+        let is_dir = self.vfs.lookup(parent, name).await?.is_some_and(|(_, attr)| attr.is_dir);
+        if !is_dir {
+            return self.vfs.rename(parent, name, new_parent, new_name).await;
         }
-        match self.vfs.open(node).await {
-            Ok(handle) => file.held = Some(handle),
-            Err(err) => {
-                tracing::warn!(drive = %self.vfs.drive_label(), err = %format!("{err:#}"), "vfs: cannot hold back the upload of a deleted file");
+        let _renaming = self.renaming.lock().await;
+        // Again: it may have moved while this waited.
+        let source = self.vfs.lookup(parent, name).await?;
+        let new_folder = self.vfs.tree().getattr(new_parent).await?;
+        let (Some((_, source)), Some(new_folder)) = (source, new_folder) else {
+            return self.vfs.rename(parent, name, new_parent, new_name).await;
+        };
+        let from = format!("{}/", source.remote_path);
+        let to = format!("{}/", child_uri(&new_folder.remote_path, &crate::tree::to_nfc(new_name)));
+        let moved = |path: &str| path.strip_prefix(&from).map(|rest| format!("{to}{rest}"));
+
+        // Both places are written down until the rename is known to be done,
+        // as in `rename`.
+        let before: Vec<String> = self.paths.lock().unwrap().iter().filter(|path| path.starts_with(&from)).cloned().collect();
+        if !before.is_empty() {
+            self.update_journal(|paths| {
+                paths.extend(before.iter().filter_map(|path| moved(path)));
+                true
+            });
+        }
+        self.vfs.rename(parent, name, new_parent, new_name).await?;
+        for file in self.files.lock().await.values_mut() {
+            if let Some(path) = moved(&file.path) {
+                file.path = path;
             }
         }
+        if !before.is_empty() {
+            self.update_journal(|paths| {
+                paths.retain(|path| !before.contains(path));
+                true
+            });
+        }
+        Ok(())
     }
 
     /// The client's last descriptor on a deleted file closed.
@@ -112,13 +143,9 @@ impl DeletedOpenFiles {
             let node = files.iter().find(|(_, f)| f.parent == parent && f.name == name).map(|(node, _)| *node);
             node.and_then(|node| files.remove(&node).map(|file| (node, file)))
         };
-        let Some((node, mut file)) = deleted else {
+        let Some((node, file)) = deleted else {
             return self.vfs.unlink(parent, name).await;
         };
-        if let Some(handle) = file.held.take() {
-            // Queues the upload; the unlink right below cancels it.
-            crate::frontend_util::close_logged(&self.vfs, handle).await;
-        }
         match self.vfs.unlink(parent, name).await {
             Ok(()) => {
                 self.update_journal(|paths| paths.remove(&file.path));
@@ -128,7 +155,6 @@ impl DeletedOpenFiles {
                 // The client ignores this. Still hidden, and in the journal:
                 // removed at unmount or at the next mount.
                 self.files.lock().await.insert(node, file);
-                self.hold_back_upload(node).await;
                 Err(err)
             }
         }
@@ -139,10 +165,12 @@ impl DeletedOpenFiles {
         self.files.lock().await.iter().filter(|(_, f)| f.parent == dir).map(|(node, _)| *node).collect()
     }
 
-    /// Deletes what earlier mounts left behind.
+    /// Deletes what earlier mounts left behind: what the journal names, and
+    /// the drafts of such files, which nothing else would ever end.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) async fn remove_leftovers(&self) {
-        let paths: Vec<String> = self.paths.lock().unwrap().iter().cloned().collect();
+        let mut paths = self.paths.lock().unwrap().clone();
+        paths.extend(self.vfs.deleted_open_drafts().await);
         for path in paths {
             let _renaming = self.renaming.lock().await;
             if self.files.lock().await.values().any(|f| f.path == path) {

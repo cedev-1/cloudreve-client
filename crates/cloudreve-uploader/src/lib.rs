@@ -237,11 +237,16 @@ impl Uploader {
                 &chunks_token,
             )
             .await;
+        // A file the provider did not assemble is no more uploaded than one
+        // with a chunk missing: its session has to go all the same, or the
+        // server keeps the name taken until it expires.
+        let result = match result {
+            Ok(()) => self.complete_upload(&session).await,
+            Err(e) => Err(e),
+        };
 
         match result {
             Ok(()) => {
-                // Complete the upload
-                self.complete_upload(&session).await?;
                 // Clean up session from database
                 self.cleanup_session(&session).await?;
                 info!(
