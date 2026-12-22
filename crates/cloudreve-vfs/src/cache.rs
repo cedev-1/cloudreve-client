@@ -563,6 +563,12 @@ impl BlockCache {
         Ok(())
     }
 
+    /// Drops the cached blocks of this exact version: they turned out not to
+    /// be its content. Like [`BlockCache::purge`], ignores `retains`.
+    pub fn discard(&mut self, key: &FileKey) -> Result<()> {
+        self.remove_entry(&hash_key(&key.remote_path, &key.etag))
+    }
+
     fn remove_entry(&mut self, hash: &str) -> Result<()> {
         if let Some(entry) = self.entries.remove(hash) {
             self.used -= entry.bytes;

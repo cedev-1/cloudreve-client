@@ -117,19 +117,31 @@ struct OpenFile {
     opened_on_draft: bool,
 }
 
-/// Outcome of one ranged GET, distinguishing the two response shapes this
-/// facade must recover from automatically rather than surfacing as an
-/// error: an expired signed URL, and a range past the server's (possibly
-/// since-drifted) idea of the file's end.
+/// Outcome of one ranged GET that got an answer from the server.
 enum FetchOutcome {
+    /// Exactly the bytes asked for.
     Data(Bytes),
-    /// HTTP 416 — the server's own answer to a range past EOF. Field-
-    /// verified as the real server's actual behavior (Task 0): a well-
-    /// behaved response, not an error condition.
-    RangeNotSatisfiable,
-    /// HTTP 403 — the signed URL most likely expired.
-    Forbidden,
+    /// Not the file: a 403, a 416, another range, or a body of another
+    /// length — Cloudreve answers an expired signed URL with a 200 and a
+    /// JSON error. Most likely the URL expired, so it is worth refreshing;
+    /// otherwise the file's size is not what the tree believes. Never
+    /// content, so never cached.
+    Unusable(String),
 }
+
+/// The server, asked twice, does not serve the file as the tree knows it.
+/// The file's attributes are refreshed by the time [`Vfs::read`] returns
+/// this: opening the file again gives its current size. Frontends answer EIO.
+#[derive(Debug, Clone)]
+struct ContentMismatchError(String);
+
+impl std::fmt::Display for ContentMismatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the server did not serve the file's content: {}", self.0)
+    }
+}
+
+impl std::error::Error for ContentMismatchError {}
 
 /// Events the write-back path (Task 8) reports to whatever owns the
 /// receiver half of `Vfs::new`'s channel — a dashboard row, a toast, or (in
@@ -1223,41 +1235,58 @@ impl Vfs {
         {
             let mut cache = self.cache.lock().await;
             for b in first_block..=last_block {
-                blocks.push(cache.read_block(&of.key, b)?);
+                blocks.push(read_whole_block(&mut cache, of, b)?);
             }
         }
 
-        // Fetch each contiguous missing run with exactly one ranged GET,
-        // then re-read just those blocks back out of the cache.
+        // Fetch each contiguous missing run with exactly one ranged GET. The
+        // bytes are used as they came, not read back out of the cache: a
+        // concurrent purge or eviction could have taken them out again.
         let present: Vec<bool> = blocks.iter().map(Option::is_some).collect();
         for (run_first, run_last) in missing_runs(first_block, &present) {
-            fetch_and_cache_run(&self.client, &self.http, &self.cache, of, run_first, run_last)
-                .await?;
-            let mut cache = self.cache.lock().await;
-            for b in run_first..=run_last {
-                blocks[(b - first_block) as usize] = cache.read_block(&of.key, b)?;
+            let fetched =
+                match fetch_and_cache_run(&self.client, &self.http, &self.cache, of, run_first, run_last).await {
+                    Ok(fetched) => fetched,
+                    Err(err) => {
+                        if err.downcast_ref::<ContentMismatchError>().is_some() {
+                            self.adopt_server_attrs(of).await;
+                        }
+                        return Err(err);
+                    }
+                };
+            for (b, block) in (run_first..=run_last).zip(fetched) {
+                blocks[(b - first_block) as usize] = Some(block);
             }
         }
 
-        // Assemble exactly the requested slice. A block still `None` here
-        // means the server had fewer bytes than the tracked size promised
-        // (drift): treat it as empty, same as any other EOF tail.
+        // Assemble exactly the requested slice. Every block is whole (see
+        // `read_whole_block`, `fetch_range`): a gap would shift every byte
+        // after it, so one missing here is an error, never an empty block.
         let mut out = BytesMut::with_capacity(len as usize);
         for (idx, block) in blocks.into_iter().enumerate() {
             let b = first_block + idx as u64;
-            let block = block.unwrap_or_default();
+            let block = block.with_context(|| format!("block {b} of {} is missing", of.key.remote_path))?;
             let block_start = b * BLOCK_SIZE;
-            let want_start = offset.max(block_start) - block_start;
-            let want_end = (offset + len).min(block_start + BLOCK_SIZE) - block_start;
-            let want_start = want_start.min(block.len() as u64) as usize;
-            let want_end = want_end.min(block.len() as u64) as usize;
-            if want_start < want_end {
-                out.extend_from_slice(&block[want_start..want_end]);
-            }
+            let want_start = (offset.max(block_start) - block_start) as usize;
+            let want_end = ((offset + len).min(block_start + BLOCK_SIZE) - block_start) as usize;
+            let slice = block
+                .get(want_start..want_end)
+                .with_context(|| format!("block {b} of {} is short", of.key.remote_path))?;
+            out.extend_from_slice(slice);
         }
 
         self.spawn_readahead(of.clone(), last_block);
         Ok(out.freeze())
+    }
+
+    /// The server does not hold the file the tree describes: takes the
+    /// server's word for its size and version, so that the next open does
+    /// not fail the same way forever. Best-effort (the next failing read
+    /// tries again).
+    async fn adopt_server_attrs(&self, of: &OpenFile) {
+        if let Err(err) = self.tree.adopt_server_attrs(&of.key.remote_path).await {
+            tracing::warn!(remote_path = %of.key.remote_path, err = %format!("{err:#}"), "vfs: failed to refresh a file's attributes");
+        }
     }
 
     /// Closes a handle opened by `open`, releasing its retain on the cache
@@ -2600,7 +2629,7 @@ impl Vfs {
         let tmp_id = self.next_tmp.fetch_add(1, Ordering::SeqCst);
         let tmp_path = tmp_dir.join(format!("materialize-{tmp_id}"));
 
-        {
+        let copied: Result<()> = async {
             let mut file = File::create(&tmp_path)
                 .with_context(|| format!("failed to create {}", tmp_path.display()))?;
             // Chunked, not one giant read: `read_from_cache`'s `len` is a
@@ -2612,9 +2641,6 @@ impl Vfs {
             while offset < of.size {
                 let want = ((of.size - offset).min(CHUNK as u64)) as u32;
                 let data = self.read_from_cache(of, offset, want).await?;
-                if data.is_empty() {
-                    break; // server has fewer bytes than the tracked size promised
-                }
                 // Off the async workers: an 8 MiB synchronous write stalls
                 // every other task scheduled on this one.
                 let len = data.len() as u64;
@@ -2624,6 +2650,20 @@ impl Vfs {
                     .with_context(|| format!("failed to write {}", tmp_path.display()))?;
                 offset += len;
             }
+            // `read_from_cache` never comes back short before EOF, but the
+            // draft replaces the whole file at its upload: make sure of it.
+            anyhow::ensure!(
+                offset == of.size,
+                "copied {offset} of the {} bytes of {}",
+                of.size,
+                of.key.remote_path
+            );
+            Ok(())
+        }
+        .await;
+        if let Err(err) = copied {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
         }
 
         self.drafts.lock().await.begin(&of.key.remote_path, &of.key.etag, DraftInit::Materialized(tmp_path))?;
@@ -2690,7 +2730,7 @@ async fn readahead_fill(
     let present: Vec<bool> = {
         let mut cache = cache.lock().await;
         (first_block..=last_block)
-            .map(|b| cache.read_block(&of.key, b).map(|v| v.is_some()))
+            .map(|b| read_whole_block(&mut cache, of, b).map(|v| v.is_some()))
             .collect::<Result<_>>()?
     };
     for (run_first, run_last) in missing_runs(first_block, &present) {
@@ -2702,9 +2742,7 @@ async fn readahead_fill(
 /// Downloads one contiguous run of missing blocks with a single ranged GET
 /// and writes each block into the cache. The byte range is clamped to
 /// `of.size - 1` so a well-formed request is never even sent past the
-/// tracked EOF; `fetch_range_with_retry` still treats a 416 arriving
-/// anyway (server-side size drift) as an empty result rather than an
-/// error, per the field-verified server behavior.
+/// tracked EOF. Returns the run's blocks, each of its exact length.
 async fn fetch_and_cache_run(
     client: &cloudreve_api::Client,
     http: &reqwest::Client,
@@ -2712,22 +2750,20 @@ async fn fetch_and_cache_run(
     of: &OpenFile,
     run_first_block: u64,
     run_last_block: u64,
-) -> Result<()> {
+) -> Result<Vec<Bytes>> {
     let start_byte = run_first_block * BLOCK_SIZE;
     let end_byte = (run_last_block * BLOCK_SIZE + BLOCK_SIZE - 1).min(of.size.saturating_sub(1));
     if start_byte > end_byte {
-        return Ok(()); // the run starts at/past EOF: nothing to fetch
+        return Ok(Vec::new()); // the run starts at/past EOF: nothing to fetch
     }
 
     let data = fetch_range_with_retry(client, http, of, start_byte, end_byte).await?;
 
+    let mut blocks = Vec::with_capacity((run_last_block - run_first_block + 1) as usize);
     let mut cache = cache.lock().await;
     for b in run_first_block..=run_last_block {
         let rel_start = ((b - run_first_block) * BLOCK_SIZE) as usize;
-        if rel_start >= data.len() {
-            break; // the server returned fewer bytes than asked: real EOF
-        }
-        let rel_end = (rel_start + BLOCK_SIZE as usize).min(data.len());
+        let block = data.slice(rel_start..rel_start + block_len(of.size, b) as usize);
         // No pin argument here anymore: `write_block` consults the cache's
         // own retain count, which was already set by this handle's
         // `Vfs::open`. That also fixes the phase-1 readahead-after-close
@@ -2735,16 +2771,34 @@ async fn fetch_and_cache_run(
         // (`tokio::spawn`ed) readahead write lands, the key is no longer
         // retained and the block is correctly evictable rather than
         // re-pinning a file nobody has open anymore.
-        cache.write_block(&of.key, b, &data[rel_start..rel_end])?;
+        cache.write_block(&of.key, b, &block)?;
+        blocks.push(block);
     }
-    Ok(())
+    Ok(blocks)
+}
+
+/// How long block `b` of a `size`-byte file is: only the last one is short.
+fn block_len(size: u64, b: u64) -> u64 {
+    size.saturating_sub(b * BLOCK_SIZE).min(BLOCK_SIZE)
+}
+
+/// `b` from the cache, or `None` if it is not there. A cached block that
+/// does not fit the size of the file as opened (its size changed under the
+/// same etag) is dropped with the rest of its entry: bytes of another
+/// content.
+fn read_whole_block(cache: &mut BlockCache, of: &OpenFile, b: u64) -> Result<Option<Bytes>> {
+    match cache.read_block(&of.key, b)? {
+        Some(block) if block.len() as u64 != block_len(of.size, b) => {
+            cache.discard(&of.key)?;
+            Ok(None)
+        }
+        block => Ok(block),
+    }
 }
 
 /// Performs one ranged GET, refreshing the handle's cached download URL
-/// and retrying exactly once if the server answers 403 (the signed URL
-/// most likely expired mid-session — mirrors the recovery
-/// `cloudreve-sync`'s download task relies on for the same URLs). A 416,
-/// on either attempt, resolves as an empty tail rather than an error.
+/// and retrying exactly once if the answer is not the file (the signed URL
+/// most likely expired mid-session, see [`FetchOutcome::Unusable`]).
 async fn fetch_range_with_retry(
     client: &cloudreve_api::Client,
     http: &reqwest::Client,
@@ -2763,29 +2817,28 @@ async fn fetch_range_with_retry(
             url
         }
     };
-    match fetch_range_with_backoff(http, &url, start, end).await? {
+    let reason = match fetch_range_with_backoff(http, &url, start, end, of.size).await? {
         FetchOutcome::Data(bytes) => return Ok(bytes),
-        FetchOutcome::RangeNotSatisfiable => return Ok(Bytes::new()),
-        FetchOutcome::Forbidden => {}
-    }
+        FetchOutcome::Unusable(reason) => reason,
+    };
+    tracing::debug!(remote_path = %of.key.remote_path, %reason, "vfs: refreshing a download url");
 
     let fresh = fetch_download_url(client, &of.key)
         .await
-        .context("failed to refresh an expired download URL after a 403")?;
+        .context("failed to refresh an expired download URL")?;
     *of.download_url.write().await = Some(fresh.clone());
-    match fetch_range_with_backoff(http, &fresh, start, end).await? {
+    match fetch_range_with_backoff(http, &fresh, start, end, of.size).await? {
         FetchOutcome::Data(bytes) => Ok(bytes),
-        FetchOutcome::RangeNotSatisfiable => Ok(Bytes::new()),
-        FetchOutcome::Forbidden => bail!("download url still forbidden after one refresh"),
+        FetchOutcome::Unusable(reason) => Err(anyhow::Error::new(ContentMismatchError(reason))),
     }
 }
 
 /// Performs one ranged GET with up to [`FETCH_RETRIES`] attempts total,
 /// sleeping [`FETCH_RETRY_BACKOFF`] between them. Only a transport-level
 /// failure or an unexpected/5xx status (an `Err` from `fetch_range`) is
-/// retried; a well-formed 403/416/200/206 outcome returns immediately and
-/// never consumes an attempt from this budget — a 403 is handled by the
-/// caller's own one-time URL refresh, orthogonal to this backoff. Once
+/// retried; an answer that is not the file (`FetchOutcome::Unusable`) returns
+/// immediately and never consumes an attempt from this budget — it is
+/// handled by the caller's own one-time URL refresh, orthogonal to this backoff. Once
 /// attempts are exhausted, the last error propagates up through
 /// `Vfs::read`, which phase 3's NFS/FUSE frontends map to `EIO` per spec
 /// §7 ("retry with backoff, then EIO").
@@ -2794,10 +2847,11 @@ async fn fetch_range_with_backoff(
     url: &str,
     start: u64,
     end: u64,
+    size: u64,
 ) -> Result<FetchOutcome> {
     let mut attempt = 0u32;
     loop {
-        match fetch_range(http, url, start, end).await {
+        match fetch_range(http, url, start, end, size).await {
             Ok(outcome) => return Ok(outcome),
             Err(err) => {
                 attempt += 1;
@@ -2812,60 +2866,82 @@ async fn fetch_range_with_backoff(
     }
 }
 
-async fn fetch_range(http: &reqwest::Client, url: &str, start: u64, end: u64) -> Result<FetchOutcome> {
+/// One ranged GET of `[start, end]` in a `size`-byte file, checked against
+/// what was asked before a byte of it is trusted.
+async fn fetch_range(http: &reqwest::Client, url: &str, start: u64, end: u64, size: u64) -> Result<FetchOutcome> {
     // The url's query is a signature granting access to the file: errors
     // (logged at WARN) carry only its host and path, and reqwest's own
     // errors are stripped of it.
     let shown = redact_url(url);
-    let resp = http
+    let mut resp = http
         .get(url)
         .header("Range", format!("bytes={start}-{end}"))
         .send()
         .await
         .map_err(reqwest::Error::without_url)
         .with_context(|| format!("range GET failed for {shown}"))?;
-    match resp.status().as_u16() {
+    // `skip`: how many bytes come before `start` in the body. `count_all`:
+    // the body gives no length and has to be counted to its end.
+    let (skip, count_all) = match resp.status().as_u16() {
         206 => {
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(reqwest::Error::without_url)
-                .context("failed to read range response body")?;
-            Ok(FetchOutcome::Data(bytes))
+            let header = resp.headers().get("Content-Range").and_then(|v| v.to_str().ok()).unwrap_or("");
+            if !content_range_matches(header, start, end, size) {
+                return Ok(FetchOutcome::Unusable(format!(
+                    "asked for bytes {start}-{end} of {size}, got Content-Range {header:?}"
+                )));
+            }
+            (0, false)
         }
         // The server (or a proxy/CDN in front of it) ignored `Range` and
         // sent the whole file, which starts at offset 0, not at `start`:
-        // cut the asked-for slice out, or the cache would store the
-        // file's head under the blocks of `start`. Streamed, and dropped
-        // once past `end`: buffering the whole body held a multi-GB file
-        // in memory for one 1 MiB block.
-        200 => {
-            let mut resp = resp;
-            let mut out = BytesMut::new();
-            let mut pos = 0u64;
-            while pos <= end {
-                let Some(chunk) = resp
-                    .chunk()
-                    .await
-                    .map_err(reqwest::Error::without_url)
-                    .context("failed to read range response body")?
-                else {
-                    break;
-                };
-                let chunk_end = pos + chunk.len() as u64;
-                if chunk_end > start {
-                    let from = start.saturating_sub(pos) as usize;
-                    let to = (end + 1).min(chunk_end).saturating_sub(pos) as usize;
-                    out.extend_from_slice(&chunk[from..to]);
-                }
-                pos = chunk_end;
+        // cut the asked-for slice out. Or it is no file at all but an error
+        // with a 200: only its length tells.
+        200 => match resp.content_length() {
+            Some(length) if length != size => {
+                return Ok(FetchOutcome::Unusable(format!("got a {length}-byte body for a {size}-byte file")));
             }
-            Ok(FetchOutcome::Data(out.freeze()))
-        }
-        416 => Ok(FetchOutcome::RangeNotSatisfiable),
-        403 => Ok(FetchOutcome::Forbidden),
+            length => (start, length.is_none()),
+        },
+        status @ (403 | 416) => return Ok(FetchOutcome::Unusable(format!("status {status}"))),
         status => bail!("unexpected status {status} fetching bytes {start}-{end} from {shown}"),
+    };
+
+    // Streamed, and dropped once past the slice: buffering a whole body held
+    // a multi-GB file in memory for one 1 MiB block.
+    let wanted = end - start + 1;
+    let mut out = BytesMut::with_capacity(wanted as usize);
+    let mut pos = 0u64;
+    while pos < skip + wanted || (count_all && pos <= size) {
+        let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("failed to read range response body")?
+        else {
+            break;
+        };
+        let chunk_end = pos + chunk.len() as u64;
+        let from = skip.clamp(pos, chunk_end) - pos;
+        let to = (skip + wanted).clamp(pos, chunk_end) - pos;
+        out.extend_from_slice(&chunk[from as usize..to as usize]);
+        pos = chunk_end;
     }
+    if count_all && pos != size {
+        return Ok(FetchOutcome::Unusable(format!("got a body of another length than the file's {size} bytes")));
+    }
+    if out.len() as u64 != wanted {
+        bail!("got {} of the {wanted} bytes asked from {shown}", out.len());
+    }
+    Ok(FetchOutcome::Data(out.freeze()))
+}
+
+/// Whether a `Content-Range` header describes exactly `[start, end]` of a
+/// `size`-byte file (`*` when the server does not say the size).
+fn content_range_matches(header: &str, start: u64, end: u64, size: u64) -> bool {
+    let Some((range, total)) = header.trim().strip_prefix("bytes ").and_then(|h| h.split_once('/')) else {
+        return false;
+    };
+    range.trim() == format!("{start}-{end}") && (total.trim() == "*" || total.trim() == size.to_string())
 }
 
 /// `url` without its query and fragment (the signature of a signed

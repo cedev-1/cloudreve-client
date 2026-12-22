@@ -800,6 +800,17 @@ impl VfsTree {
     /// WRITE/SETATTRs then failed with ENOENT. A remote delete still comes
     /// through `invalidate_path` (SSE) or the next listing.
     pub async fn refresh_attrs(&self, remote_path: &str) -> Result<Option<NodeAttr>> {
+        self.fetch_attrs(remote_path, true).await
+    }
+
+    /// [`refresh_attrs`](Self::refresh_attrs), but the server's size and
+    /// mtime win even when the version is the one already known: its content
+    /// was just found not to have the size the tree reports.
+    pub async fn adopt_server_attrs(&self, remote_path: &str) -> Result<Option<NodeAttr>> {
+        self.fetch_attrs(remote_path, false).await
+    }
+
+    async fn fetch_attrs(&self, remote_path: &str, keep_known_size: bool) -> Result<Option<NodeAttr>> {
         let Some((parent_path, name)) = remote_path.rsplit_once('/') else {
             return Ok(None);
         };
@@ -843,7 +854,7 @@ impl VfsTree {
             .find(|(_, attr)| attr.is_dir && attr.remote_path == parent_path)
             .and_then(|(parent, _)| inner.known_children.named(*parent, name).first().copied());
         if let Some(old) = node.and_then(|id| inner.attrs.get_mut(&id)) {
-            if !attr.is_dir && !old.is_dir && !attr.etag.is_empty() && old.etag == attr.etag {
+            if keep_known_size && !attr.is_dir && !old.is_dir && !attr.etag.is_empty() && old.etag == attr.etag {
                 attr.size = old.size;
                 attr.mtime_secs = old.mtime_secs;
             }

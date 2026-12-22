@@ -456,15 +456,17 @@ async fn a_closed_draft_uploads_and_the_server_receives_the_exact_bytes() {
         env.download_requests("doc.txt").is_empty(),
         "no ranged download should have happened before this point"
     );
-    // The mock keeps serving the pre-upload bytes, which is what makes a
-    // server-sourced read distinguishable from the removed draft. The file's
-    // size is the uploaded one (19 bytes, see `VfsTree::record_upload`), so
-    // the read is the server's bytes clipped to it.
+    // The mock serves other bytes than the uploaded ones (same length, or
+    // the read would rightly fail), which is what makes a server-sourced
+    // read distinguishable from the removed draft.
+    let on_server = b"bytes of the server".to_vec();
+    assert_eq!(on_server.len(), saved.len());
+    env.serve_file_content("doc.txt", &on_server).await;
     let h2 = vfs.open(node).await.unwrap();
     let back = vfs.read(h2, 0, original.len() as u32).await.unwrap();
     assert_eq!(
         back.as_ref(),
-        &original[..saved.len()],
+        &on_server[..],
         "the draft is gone: a fresh read must come from the server, not the removed draft"
     );
     assert!(
