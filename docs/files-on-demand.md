@@ -37,7 +37,7 @@ The same applies later, whenever a file arrives under a name already taken on th
 
 ## Deleting and renaming in a "Download everything" drive
 
-This follows the drive's **Delete and rename in the cloud too** switch, on by default when you add a drive and changeable at any time in **Settings › Drives**. Drives added with an older version keep it off until you turn it on: an update never starts deleting in your cloud by itself. When it is off, nothing you delete here is deleted from your cloud, and a renamed file is uploaded again under its new name. When it is on:
+This follows the drive's **Delete and rename in the cloud too** switch, on by default when you add a drive and changeable at any time in **Settings › Drives**. Drives added with an older version keep it off until you turn it on: an update never starts deleting in your cloud by itself. When it is off, nothing you delete here is deleted from your cloud: since the drive keeps a copy of everything in your cloud, a file deleted here is **downloaded again** within about ten minutes (to stop syncing some files, use the ignore patterns), and a renamed file is uploaded again under its new name, while the old name comes back. When it is on:
 
 - **Deleting** a file or folder deletes it from your cloud too, into the Cloudreve trash: restore it from the web interface if it was a mistake. Deleted while the app was closed or offline, it is deleted at the next sync.
 - **Renaming or moving** a file or folder inside the drive renames or moves it in your cloud (no second copy under the new name). A rename made while the app was closed is applied as a delete of the old name plus an upload of the new one; the old version stays in the trash.
@@ -60,6 +60,8 @@ Symbolic links inside the folder are not followed: neither a linked folder's con
 If the folder of a "Download everything" drive is gone, or is suddenly another, empty folder (a disk that is not mounted), the drive stops and says so, with a **Retry** button. Nothing is deleted in your cloud and nothing is downloaded to the wrong disk. Plug the disk back in, or put the folder back: the drive starts again within five minutes, or right away with **Retry**. If the folder is gone for good, remove the drive and add it again.
 
 Emptying the folder yourself is different: the folder is still the same one, so your deletions are sent to your cloud as described above, even if the app was closed.
+
+The exception is a drive synced to an external disk itself rather than to a folder on it: once none of its synced files is left there, the app cannot tell it from another disk plugged in at the same place, so it stops as above instead of emptying your cloud. Pick a folder on the disk to avoid this.
 
 ## Pausing
 

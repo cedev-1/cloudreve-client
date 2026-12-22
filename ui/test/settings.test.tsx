@@ -18,6 +18,7 @@ const S = {
     profile: "Profile",
     about: "About",
     active: "Active",
+    paused: "Paused",
     mountFailed: "Not available",
     credentialExpired: "Credential Expired",
     mirrorLine: "Download everything · All files are kept on this computer",
@@ -79,6 +80,7 @@ const S = {
     profile: "Profil",
     about: "À propos",
     active: "Actif",
+    paused: "En pause",
     mountFailed: "Indisponible",
     credentialExpired: "Identifiants expirés",
     mirrorLine: "Tout télécharger · Tous les fichiers sont gardés sur cet ordinateur",
@@ -409,6 +411,16 @@ describe.each(LANGUAGES)("settings (%s)", (lng) => {
     status = "active";
     act(() => focusWindow(true));
     expect(await screen.findByText(s.active)).toBeInTheDocument();
+  });
+
+  it("says that a drive is paused", async () => {
+    mockCommands({
+      get_drives_info: () => [{ ...mirrorDriveInfo, status: "paused", paused: true }],
+      get_drive_sidebar: () => true,
+      get_drive_propagate_deletes: () => false,
+    });
+    await renderApp("/settings", lng);
+    expect(await screen.findByText(s.paused)).toBeInTheDocument();
   });
 
   it("says why a Retry failed, once", async () => {

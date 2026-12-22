@@ -271,6 +271,9 @@ pub struct Mount {
     /// a `Mount` built anywhere else (tests) never edits the real sidebar.
     sidebar_backend: std::sync::RwLock<Arc<dyn SidebarBackend>>,
     pub(crate) sync_lock: Mutex<()>,
+    /// Paths the server said changed, whose check waits for `sync_lock` or
+    /// is under way. See `remote_change_pending`.
+    remote_changes: std::sync::Mutex<Vec<PathBuf>>,
     pub cr_client: Arc<Client>,
     pub inventory: Arc<InventoryDb>,
     pub task_queue: Arc<TaskQueue>,
@@ -352,7 +355,7 @@ impl Mount {
         let paused = config.paused;
         let resume_on_start = config.mode == DriveMode::FullMirror
             && !paused
-            && sync_root::check(&config.sync_path, config.sync_root_id, || inventory.tracked_files(&config.id)).is_ok();
+            && sync_root::check(&config.sync_path, config.sync_root_id, &inventory, &config.id).is_ok();
         let task_queue = TaskQueue::new(
             config.id.clone(),
             cr_client.clone(),
@@ -366,6 +369,7 @@ impl Mount {
             &ignore_matcher,
             resume_on_start,
             config.propagate_deletes,
+            config.sync_root_id,
         ).await;
         let id = config.id.clone();
 
@@ -394,6 +398,7 @@ impl Mount {
             vfs_attached: std::sync::atomic::AtomicBool::new(false),
             sidebar_backend: std::sync::RwLock::new(Arc::new(NoSidebar)),
             sync_lock: Mutex::new(()),
+            remote_changes: std::sync::Mutex::new(Vec::new()),
             cr_client,
             inventory,
             task_queue,
@@ -482,6 +487,12 @@ impl Mount {
         Ok(())
     }
 
+    /// Test-only: held, it stops an attach or a detach right before it acts.
+    #[cfg(test)]
+    pub(crate) fn attach_lock_for_tests(&self) -> &Mutex<()> {
+        &self.attach_lock
+    }
+
     /// Test-only: lets a test stop the watcher, to be the only one queueing
     /// tasks.
     #[cfg(test)]
@@ -496,7 +507,7 @@ impl Mount {
             (config.sync_path.clone(), config.sync_root_id)
         };
         let (inventory, id) = (self.inventory.clone(), self.id.clone());
-        tokio::task::spawn_blocking(move || sync_root::check(&sync_path, known, || inventory.tracked_files(&id)))
+        tokio::task::spawn_blocking(move || sync_root::check(&sync_path, known, &inventory, &id))
             .await
             .context("Sync folder check panicked")?
     }
@@ -789,11 +800,23 @@ impl Mount {
         Ok(())
     }
 
+    /// On-demand only: files whose changes exist nowhere but in this drive's
+    /// cache, which `delete` removes; 0 for a mirror drive. Those still to
+    /// upload, and the drafts set aside as unusable, which never will be:
+    /// kept for the user to recover by hand.
+    pub async fn unsynced_file_count(&self) -> u64 {
+        if self.config.read().await.mode != DriveMode::OnDemand {
+            return 0;
+        }
+        let set_aside = vfs_mode::cache_dir_for(&self.id).map(|dir| drafts_set_aside(&dir)).unwrap_or(0);
+        self.files_to_upload().await + set_aside
+    }
+
     /// On-demand only: files with changes not on the server yet (see
     /// `Vfs::unsynced_file_count`); 0 for a mirror drive. Counted on disk
     /// when the facade could not be built: the last session's drafts are
-    /// still there, and `delete` removes them with the cache.
-    pub async fn unsynced_file_count(&self) -> u64 {
+    /// still there.
+    pub async fn files_to_upload(&self) -> u64 {
         let vfs = self.vfs.lock().await.clone();
         match vfs {
             Some(vfs) => vfs.unsynced_file_count().await as u64,
@@ -924,10 +947,21 @@ impl Mount {
             let mount = self.clone();
             match command {
                 MountCommand::Sync { local_paths, mode, user_initiated } => {
+                    let noted = match mode {
+                        crate::drive::sync::SyncMode::RemoteChanged => local_paths.clone(),
+                        _ => Vec::new(),
+                    };
+                    mount.remote_changes.lock().unwrap().extend(noted.iter().cloned());
                     spawn(async move {
                         let _lock = mount.sync_lock.lock().await;
                         if let Err(e) = mount.perform_sync(local_paths, mode, user_initiated).await {
                             tracing::error!(target: "drive::mounts", error = %format_args!("{e:#}"), "Sync failed");
+                        }
+                        let mut pending = mount.remote_changes.lock().unwrap();
+                        for path in &noted {
+                            if let Some(i) = pending.iter().position(|p| p == path) {
+                                pending.swap_remove(i);
+                            }
                         }
                     });
                 }
@@ -1176,6 +1210,13 @@ impl Mount {
         }
 
         Ok(())
+    }
+
+    /// Whether the server just said `path`, or a folder holding it, changed,
+    /// and that was not looked into yet: a full sync already running must
+    /// not settle it first.
+    pub(crate) fn remote_change_pending(&self, path: &Path) -> bool {
+        crate::drive::propagate::is_busy(&self.remote_changes.lock().unwrap(), path)
     }
 
     /// Whether this path is excluded from syncing, in either direction.
@@ -1614,6 +1655,38 @@ impl Mount {
         }
     }
 
+    /// The last check before a removal that must not lose anything: takes the
+    /// volume away, so nothing more can be saved there, lets uploads under
+    /// way land, and answers how many files `delete` would lose
+    /// (`unsynced_file_count`). If any, the drive goes on as before.
+    pub async fn detach_for_removal(&self) -> u64 {
+        if self.config.read().await.mode != DriveMode::OnDemand {
+            return 0;
+        }
+        let attached = self.vfs_attached.load(std::sync::atomic::Ordering::SeqCst);
+        self.unmount_on_demand().await;
+        self.wait_for_uploads().await;
+        let left = self.unsynced_file_count().await;
+        if left > 0 && attached && !self.is_paused() {
+            if let Err(e) = self.remount_on_demand().await {
+                tracing::error!(target: "drive::mounts", id = %self.id, error = ?e, "Failed to mount back a drive that was not removed");
+                let sync_path = self.get_sync_path().await;
+                self.set_mount_problem(Some(vfs_mode::mount_problem_message(vfs_mode::classify_mount_error(&e), &sync_path)));
+            }
+        }
+        left
+    }
+
+    /// Gives uploads already under way a chance to land.
+    async fn wait_for_uploads(&self) {
+        let vfs = self.vfs.lock().await.clone();
+        if let Some(vfs) = vfs {
+            let _ = tokio::time::timeout(Duration::from_secs(20), vfs.wait_for_writeback_idle()).await;
+        }
+    }
+
+    /// Removes everything this app keeps for the drive, changes not uploaded
+    /// yet included: see `detach_for_removal`.
     pub async fn delete(&self) -> Result<()> {
         self.stop(false).await;
 
@@ -1636,16 +1709,12 @@ impl Mount {
         // accumulate forever across add/remove cycles.
         if self.config.read().await.mode == DriveMode::OnDemand {
             // The cache holds the drafts — changes not on the server yet.
-            // Give uploads already under way a chance to land first; the
-            // settings window warned the user about whatever is left
-            // (`DriveInfo::unsynced_files`).
-            let vfs = self.vfs.lock().await.clone();
-            if let Some(vfs) = vfs {
-                let _ = tokio::time::timeout(Duration::from_secs(20), vfs.wait_for_writeback_idle()).await;
-                let left = vfs.unsynced_file_count().await;
-                if left > 0 {
-                    tracing::warn!(target: "drive::mounts", id = %self.id, left, "removing an on-demand drive with changes that were never uploaded");
-                }
+            // The user accepted to lose whatever is left
+            // (`DriveManager::remove_drive_checked`).
+            self.wait_for_uploads().await;
+            let left = self.unsynced_file_count().await;
+            if left > 0 {
+                tracing::warn!(target: "drive::mounts", id = %self.id, left, "removing an on-demand drive with changes that were never uploaded");
             }
             // Whatever did not land in time never will: no retry may run
             // later with the tokens of a drive that no longer exists.
@@ -1684,11 +1753,27 @@ impl Mount {
 
 
 /// How many drafts (`DraftStore`: one folder each, holding a `draft.json`)
-/// `cache_dir` holds. A drafts folder that cannot be read counts as one:
-/// removing the drive must not pass for harmless.
+/// `cache_dir` holds, in a state to be uploaded or not: one that lost its
+/// `draft.json` still has the content.
 fn drafts_on_disk(cache_dir: &Path) -> u64 {
-    match std::fs::read_dir(cache_dir.join("drafts")) {
-        Ok(dirs) => dirs.flatten().filter(|d| d.path().join("draft.json").exists()).count() as u64,
+    count_drafts(cache_dir, &cache_dir.join("drafts"), |d| d.join("draft.json").exists() || has_content(d))
+}
+
+/// How many drafts `DraftStore::open` set aside as unusable
+/// (`drafts/quarantine`). One whose content is missing holds nothing to lose.
+fn drafts_set_aside(cache_dir: &Path) -> u64 {
+    count_drafts(cache_dir, &cache_dir.join("drafts/quarantine"), has_content)
+}
+
+fn has_content(draft: &Path) -> bool {
+    std::fs::metadata(draft.join("data")).is_ok_and(|m| m.len() > 0)
+}
+
+/// A folder that cannot be read counts as one: removing the drive must not
+/// pass for harmless.
+fn count_drafts(cache_dir: &Path, folder: &Path, counts: impl Fn(&Path) -> bool) -> u64 {
+    match std::fs::read_dir(folder) {
+        Ok(dirs) => dirs.flatten().filter(|d| counts(&d.path())).count() as u64,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
         Err(err) => {
             tracing::warn!(target: "drive::mounts", cache_dir = %cache_dir.display(), ?err, "failed to look for changes not uploaded");

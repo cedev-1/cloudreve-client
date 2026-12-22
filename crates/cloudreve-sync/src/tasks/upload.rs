@@ -159,6 +159,18 @@ impl<'a> UploadTask<'a> {
             self.inventory_meta = None;
         }
 
+        // An upload of this very file was cut short, and the row says it is
+        // synced and unchanged: it was made from the unfinished file the
+        // server listed meanwhile (earlier versions did that). There is no
+        // version there to replace.
+        let placeholder_row = self
+            .inventory_meta
+            .as_ref()
+            .is_some_and(|m| m.conflict_state.is_none() && !m.is_locally_modified(&self.task.payload.local_path));
+        if placeholder_row && self.inventory.has_upload_session(path_str)? {
+            self.inventory_meta = None;
+        }
+
         // Whatever queued this upload (a save, a task left from before): while
         // the user has not picked a version, neither may replace the other.
         let unresolved = self
@@ -396,6 +408,8 @@ impl<'a> UploadTask<'a> {
             .with_size(file.size)
             .with_local_mtime(sent_mtime);
         self.inventory.upsert(&entry).context("failed to update inventory")?;
+        // The server has the file: whatever attempt was still on record is over.
+        self.inventory.batch_delete_upload_session_by_path(&[entry.local_path.as_str()])?;
 
         Ok(())
     }

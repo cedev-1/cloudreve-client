@@ -180,33 +180,45 @@ impl Uploader {
             return Err(UploadError::Cancelled.into());
         }
 
-        // Try to resume existing session or create new one
-        let mut session = match self.get_or_create_session(&params).await? {
+        // Remove what an upload cut short left behind: the server keeps the
+        // file's name taken as long as that session lives.
+        let leftover = match self.get_or_create_session(&params).await? {
             Some(session) => {
                 info!(
                     target: "uploader",
                     session_id = %session.session_id(),
                     "Found existing upload session, removing it"
                 );
-                if let Err(e) = self.delete_remote_session(&session).await {
-                    warn!(
-                        target: "uploader",
-                        session_id = %session.session_id(),
-                        error = %format_args!("{e:#}"),
-                        "Failed to delete remote upload session, will continue with new session"
-                    );
+                match self.delete_remote_session(&session).await {
+                    Ok(()) => {
+                        self.cleanup_session(&session).await?;
+                        None
+                    }
+                    Err(e) => {
+                        warn!(
+                            target: "uploader",
+                            session_id = %session.session_id(),
+                            error = %format_args!("{e:#}"),
+                            "Failed to delete remote upload session, will continue with new session"
+                        );
+                        Some(session)
+                    }
                 }
-                self.cleanup_session(&session).await?;
-                self.create_session(&params).await?
             }
             None => {
                 debug!(
                     target: "uploader",
                     "No existing session found, creating new one"
                 );
-                self.create_session(&params).await?
+                None
             }
         };
+        let mut session = self.create_session(&params).await?;
+        // Only now: had this failed too (still offline), the next attempt
+        // would have to know which session to delete.
+        if let Some(leftover) = leftover {
+            self.cleanup_session(&leftover).await?;
+        }
 
         // Create chunk uploader based on policy type
         let chunk_uploader = self.create_chunk_uploader(&session)?;
@@ -246,16 +258,18 @@ impl Uploader {
                     error = %format_args!("{e:#}"),
                     "Upload failed"
                 );
-                if let Err(e) = self.delete_remote_session(&session).await {
-                    warn!(
+                // Kept in the database when the server could not be told: the
+                // next attempt deletes it, or the server would go on listing
+                // the file as being uploaded and refuse it.
+                match self.delete_remote_session(&session).await {
+                    Ok(()) => self.cleanup_session(&session).await?,
+                    Err(e) => warn!(
                         target: "uploader",
                         local_path = %params.local_path.display(),
                         error = %format_args!("{e:#}"),
                         "Failed to delete remote upload session"
-                    );
+                    ),
                 }
-                // Clean up session from database
-                self.cleanup_session(&session).await?;
                 Err(e)
             }
         }

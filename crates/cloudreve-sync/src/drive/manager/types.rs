@@ -231,6 +231,8 @@ pub enum RemoveDriveError {
 pub enum DriveInfoStatus {
     /// Drive is active and synced
     Active,
+    /// Paused by the user: nothing syncs, and no event push is expected
+    Paused,
     // Event push subscription is lost
     EventPushLost,
     /// Credentials have expired

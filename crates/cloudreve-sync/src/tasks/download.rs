@@ -262,7 +262,7 @@ impl<'a> DownloadTask<'a> {
                 let synced_copy = self
                     .inventory_meta
                     .as_ref()
-                    .is_some_and(|meta| meta.is_synced_copy(&local_path));
+                    .is_some_and(|meta| self.inventory.is_synced_copy(meta, &local_path));
                 if local_path.exists() && !local_path.is_dir() && !synced_copy {
                     info!(target: "tasks::download", task_id = %self.task.task_id, path = %local_path.display(), "Keeping a local file the server never had in this state");
                 } else if local_path.exists() && !local_path.is_dir() {

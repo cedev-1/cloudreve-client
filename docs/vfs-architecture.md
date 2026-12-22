@@ -116,8 +116,9 @@ write -> draft (Editing) --close--> Pending --2 s debounce--> Uploading
 - On restart, every draft is queued again (`Editing` and `Uploading` are
   demoted to `Pending`): nothing written is lost by quitting or crashing. A
   draft that cannot be read back is moved to `drafts/quarantine/`, never
-  deleted. One that was being written when the machine lost power may lack
-  bytes: it goes up as a conflicted copy, never over the cloud version.
+  deleted; removing the drive warns about it like about a pending draft. One
+  that was being written when the machine lost power may lack bytes: it goes
+  up as a conflicted copy, never over the cloud version.
 - A file kept open is uploaded once left alone for `IDLE_FLUSH` (30 s); its
   draft then stays until the last handle closes, so the app goes on reading
   and writing it, and later writes are uploaded in turn.
@@ -211,7 +212,8 @@ do (`locales/app.yaml`, `mountError*`).
   remounts and clears the error.
 - A mirror drive whose sync folder cannot be opened, or is no longer the one
   that was synced (`drive::sync_root` in `cloudreve-sync`), is kept and
-  reported the same way.
+  reported the same way. A folder is known by its inode; the root of a volume,
+  whose inode is the same on every disk, must also hold a synced file.
 
 ## Refreshing open windows
 

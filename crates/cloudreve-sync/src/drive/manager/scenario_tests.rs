@@ -408,6 +408,31 @@ async fn removing_a_drive_takes_it_out_of_the_file() {
     assert_eq!(app.saved_ids(), vec![keep.id]);
 }
 
+/// The cleanup of a removed drive fails halfway: it is stopped and its
+/// cache is gone, so it must not come back at the next launch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_whose_removal_fails_halfway_does_not_come_back() {
+    use diesel::RunQueryDsl;
+    let (app, id) = synced().await;
+    let other = drive("Other", &app.cloud.uri(), app.root.path().join("Other"), DriveMode::FullMirror);
+    app.manager.add_drive(other.clone()).await.unwrap();
+    app.manager.persist().await.unwrap();
+    assert_eq!(app.saved_ids().len(), 2);
+    {
+        let mut conn = app.manager.inventory.connection().unwrap();
+        diesel::sql_query("ALTER TABLE file_metadata RENAME TO unavailable").execute(&mut conn).unwrap();
+    }
+
+    // As the `remove_drive` command does, which does not save after an error.
+    let failed = app.manager.remove_drive_checked(&id, false).await.expect_err("the cleanup cannot work");
+
+    assert!(matches!(failed, RemoveDriveError::Failed { .. }), "{failed:?}");
+    assert!(app.manager.get_drive(&id).await.is_none());
+    assert_eq!(app.saved_ids(), vec![other.id]);
+    assert_eq!(app.read("a.txt"), b"a.txt", "the files on this computer stay");
+    assert_eq!(app.cloud.names(), vec!["a.txt", "b.txt", "docs/c.txt"]);
+}
+
 /// A drive written by a newer version, with something this one does not
 /// know: the others still work, and it is not lost for that newer version.
 #[tokio::test(flavor = "multi_thread")]
@@ -595,6 +620,53 @@ async fn a_drive_saved_before_the_folder_was_recorded_starts_normally() {
     assert!(app.info(&id).await.mount_error.is_none());
     let file = app.drives_file();
     until("the folder to be recorded", || std::fs::read_to_string(&file).unwrap().contains("sync_root_id")).await;
+}
+
+/// A conflict is still listed while the disk is away (the drive stopped, or
+/// left paused). Settling it then would put a file in the bare mountpoint,
+/// which would pass for the synced folder: everything else in it would look
+/// deleted, and go from the cloud.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conflict_settled_without_the_disk_touches_nothing() {
+    for paused in [false, true] {
+        for choice in [ConflictResolution::KeepRemote, ConflictResolution::KeepBoth, ConflictResolution::KeepLocal] {
+            let what = format!("{choice:?}, paused: {paused}");
+            let (mut app, id, path) = conflicted().await;
+            app.cloud.put("a.txt", b"one");
+            app.cloud.put("b.txt", b"two");
+            app.sync(&id).await;
+            if paused {
+                app.manager.pause_drive(&id).await.unwrap();
+            }
+            app.manager.shutdown().await;
+            app.unplug();
+            std::fs::create_dir(app.dir()).unwrap();
+
+            app.relaunch().await;
+            let refused = app.manager.resolve_conflict(&id, path.to_str().unwrap(), choice).await;
+            // One queued by any other way does not get further either.
+            let mount = app.manager.get_drive(&id).await.unwrap();
+            let task = crate::tasks::TaskPayload::download(app.dir().join("a.txt")).with_force_override(true);
+            mount.task_queue.enqueue(task).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            app.manager.resume_drive(&id).await.expect_err(&what);
+            app.manager.start_sync(&id).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+
+            let message = refused.expect_err(&what).to_string();
+            assert!(message.contains("Drive"), "{what}: {message}");
+            assert_eq!(std::fs::read_dir(app.dir()).unwrap().count(), 0, "{what}: written to the wrong disk");
+            assert_eq!(app.cloud.writes(), Vec::<String>::new(), "{what}");
+            assert_eq!(app.cloud.names(), vec!["a.txt", "b.txt", "cv.docx"], "{what}");
+
+            app.plug_back();
+            app.manager.resume_drive(&id).await.expect(&what);
+            app.sync(&id).await;
+            assert_eq!(app.conflicts(&id).len(), 1, "{what}: still the user's to settle");
+            assert_eq!(app.read("cv.docx"), b"the local version", "{what}");
+            assert_eq!(app.cloud.writes(), Vec::<String>::new(), "{what}");
+        }
+    }
 }
 
 // ------------------------------------------------------- resume
@@ -970,7 +1042,9 @@ async fn a_paused_mirror_drive_is_still_paused_after_a_restart() {
     app.manager.start_sync(&id).await.unwrap();
     watcher_settles().await;
 
-    assert!(app.info(&id).await.paused);
+    let info = app.info(&id).await;
+    assert!(info.paused);
+    assert!(matches!(info.status, DriveInfoStatus::Paused), "{:?}", info.status);
     let summary = app.manager.get_status_summary(None).await.unwrap();
     assert_eq!(summary.paused_drives, vec![id.clone()]);
     assert!(summary.mount_errors.is_empty(), "paused is not a problem: {:?}", summary.mount_errors);
@@ -982,7 +1056,9 @@ async fn a_paused_mirror_drive_is_still_paused_after_a_restart() {
     until("the drive to catch up", || later.exists() && app.cloud.content("mine.txt").is_some()).await;
 
     app.relaunch().await;
-    assert!(!app.info(&id).await.paused, "resumed, then paused again by the restart");
+    let info = app.info(&id).await;
+    assert!(!matches!(info.status, DriveInfoStatus::Paused), "{:?}", info.status);
+    assert!(!info.paused, "resumed, then paused again by the restart");
 }
 
 /// Not mounted at launch, but its unsent changes still count: removing the
@@ -1048,4 +1124,196 @@ async fn an_error_page_met_while_comparing_is_not_a_conflict() {
     let path = app.dir().join("same.txt");
     let row = app.manager.inventory.query_by_path(path.to_str().unwrap()).unwrap().expect("tracked");
     assert_eq!(row.etag, app.cloud.etag("same.txt"));
+}
+
+// ------------------------------------------- an upload cut short
+
+fn has(app: &App, name: &str, content: &[u8]) -> bool {
+    app.cloud.content(name).as_deref() == Some(content)
+}
+
+/// The server lists a file from the moment its upload starts, and goes on
+/// for hours after it was cut. That is no reason to leave it unsent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_cut_by_a_pause_is_sent_when_the_drive_resumes() {
+    let (app, id) = synced().await;
+    app.cloud.stall_uploads(true);
+    app.write("new.txt", b"written here");
+    app.write("a.txt", b"edited here");
+    until("both uploads to start", || app.cloud.uploading().len() == 2).await;
+
+    app.manager.pause_drive(&id).await.unwrap();
+    app.cloud.stall_uploads(false);
+    assert_eq!(app.cloud.uploading().len(), 2, "precondition: listed as being uploaded");
+    app.manager.resume_drive(&id).await.unwrap();
+
+    until("both files to be sent", || has(&app, "new.txt", b"written here") && has(&app, "a.txt", b"edited here")).await;
+    app.sync(&id).await;
+    let mut writes = app.cloud.writes();
+    writes.sort();
+    assert_eq!(writes, vec!["upload a.txt", "upload new.txt"], "sent once");
+    assert_eq!(app.cloud.uploading(), Vec::<String>::new(), "left unfinished on the server");
+    assert!(app.conflicts(&id).is_empty());
+}
+
+/// The connection is lost mid-upload: giving the upload up on the server
+/// fails too, and so does the next attempt. Sent once it is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_cut_by_the_network_is_sent_once_it_is_back() {
+    let (app, id) = synced().await;
+    let mount = app.manager.get_drive(&id).await.unwrap();
+    *mount.fs_watcher_for_tests().lock().await = None;
+    app.cloud.cut_uploads(true);
+    app.write("new.txt", b"written here");
+    app.write("a.txt", b"edited here");
+    app.sync(&id).await;
+    app.sync(&id).await;
+    assert_eq!(app.cloud.uploading().len(), 2, "precondition: listed as being uploaded");
+    assert_eq!(app.cloud.writes(), Vec::<String>::new());
+
+    app.cloud.cut_uploads(false);
+    app.sync(&id).await;
+
+    assert!(has(&app, "new.txt", b"written here"), "{:?}", app.cloud.content("new.txt"));
+    assert!(has(&app, "a.txt", b"edited here"), "{:?}", app.cloud.content("a.txt"));
+    assert_eq!(app.cloud.uploading(), Vec::<String>::new());
+    assert!(app.conflicts(&id).is_empty());
+}
+
+/// Another computer's unfinished upload is not ours to take over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_another_computer_is_uploading_is_left_alone() {
+    let (app, id) = synced().await;
+    let mount = app.manager.get_drive(&id).await.unwrap();
+    *mount.fs_watcher_for_tests().lock().await = None;
+    app.cloud.start_upload("theirs.txt", 1000);
+    app.write("theirs.txt", b"a file of the same name");
+
+    app.sync(&id).await;
+
+    assert_eq!(app.cloud.uploading(), vec!["theirs.txt"]);
+    assert_eq!(app.cloud.writes(), Vec::<String>::new());
+    assert_eq!(app.read("theirs.txt"), b"a file of the same name");
+}
+
+// --------------------- a folder deleted on the web during a full sync
+
+impl App {
+    /// What the app does when told that `rel` changed on the server.
+    async fn server_event(&self, id: &str, rel: &str) {
+        let mount = self.manager.get_drive(id).await.unwrap();
+        mount
+            .command_tx
+            .send(MountCommand::Sync {
+                local_paths: vec![self.dir().join(rel)],
+                mode: crate::drive::sync::SyncMode::RemoteChanged,
+                user_initiated: false,
+            })
+            .unwrap();
+    }
+}
+
+/// The files of the folder wait in the queue, behind long downloads, when a
+/// full sync finds them gone from the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_sync_does_not_keep_the_files_of_a_folder_being_deleted() {
+    let (app, id) = synced().await;
+    app.cloud.delay_downloads(Duration::from_secs(4));
+    for name in ["long-1.bin", "long-2.bin"] {
+        app.cloud.put(name, b"takes both places of the queue");
+        app.server_event(&id, name).await;
+    }
+    let mount = app.manager.get_drive(&id).await.unwrap();
+    until("the queue to be busy", || mount.task_queue.inflight_count() == 2).await;
+    app.cloud.remove("docs/c.txt");
+    app.server_event(&id, "docs").await;
+    let file = app.dir().join("docs/c.txt");
+    let queued = || mount.task_queue.list_active_tasks().unwrap().iter().any(|t| Path::new(&t.local_path) == file);
+    until("the deleted file to be queued", queued).await;
+
+    app.sync(&id).await;
+
+    assert!(!file.exists(), "kept although it was deleted on the web while the app was listening");
+    assert_eq!(app.read("a.txt"), b"a.txt");
+    assert_eq!(app.cloud.writes(), Vec::<String>::new());
+}
+
+/// The server's event comes while the full sync is running: it waits for
+/// the sync to end, which must not settle the file in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_sync_leaves_a_file_to_the_event_that_waits_for_it() {
+    let (app, id) = synced().await;
+    let mount = app.manager.get_drive(&id).await.unwrap();
+    let running = mount.sync_lock.lock().await;
+    app.cloud.remove("docs/c.txt");
+    app.server_event(&id, "docs").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    crate::drive::sync::full_sync(&mount, &app.dir(), BASE).await.unwrap();
+    drop(running);
+
+    let file = app.dir().join("docs/c.txt");
+    until("the file to be deleted here too", || !file.exists()).await;
+
+    // Nothing is left pending: one deleted unnoticed later on is kept.
+    app.cloud.remove("a.txt");
+    app.sync(&id).await;
+    app.sync(&id).await;
+    assert_eq!(app.read("a.txt"), b"a.txt");
+    let row = app.manager.inventory.query_by_path(app.dir().join("a.txt").to_str().unwrap()).unwrap();
+    assert!(row.expect("tracked").is_gone_from_server());
+}
+
+impl App {
+    /// `name` as a version before this one left it: its upload cut short,
+    /// and the unfinished file the server listed taken for the synced one.
+    async fn adopted_from_an_unfinished_upload(&self, id: &str, name: &str, content: &[u8], etag: &str) {
+        self.cloud.stall_uploads(true);
+        let path = self.write(name, content);
+        until("the upload to start", || self.cloud.uploading().contains(&name.to_string())).await;
+        let mount = self.manager.get_drive(id).await.unwrap();
+        mount.task_queue.cancel_by_path(&path).await.unwrap();
+        self.cloud.stall_uploads(false);
+        let row = crate::inventory::MetadataEntry::new(uuid::Uuid::parse_str(id).unwrap(), path.to_str().unwrap(), false)
+            .with_etag(etag)
+            .with_size(content.len() as i64)
+            .with_local_mtime(crate::inventory::local_mtime_secs(&path));
+        self.manager.inventory.upsert(&row).unwrap();
+    }
+}
+
+/// Such a file is sent, whether the server still lists the unfinished
+/// upload or has dropped it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_taken_for_synced_while_its_upload_was_unfinished_is_sent() {
+    for expired in [false, true] {
+        for etag in ["", "an-unfinished-version"] {
+            let what = format!("expired: {expired}, etag: {etag:?}");
+            let (app, id) = synced().await;
+            app.adopted_from_an_unfinished_upload(&id, "photo.raw", b"only here", etag).await;
+            if expired {
+                app.cloud.expire_uploads();
+            }
+
+            app.sync(&id).await;
+            app.sync(&id).await;
+
+            assert_eq!(app.cloud.content("photo.raw").as_deref(), Some(b"only here".as_slice()), "{what}");
+            assert_eq!(app.read("photo.raw"), b"only here", "{what}");
+            assert!(app.conflicts(&id).is_empty(), "{what}");
+        }
+    }
+}
+
+/// Nor is it deleted here when told that the server no longer has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_never_fully_sent_is_not_deleted_with_its_unfinished_upload() {
+    let (app, id) = synced().await;
+    app.adopted_from_an_unfinished_upload(&id, "photo.raw", b"only here", "").await;
+    app.cloud.expire_uploads();
+
+    app.server_event(&id, "photo.raw").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    app.idle(&id).await;
+
+    assert_eq!(app.read("photo.raw"), b"only here");
 }

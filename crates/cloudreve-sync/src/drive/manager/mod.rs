@@ -523,7 +523,8 @@ impl DriveManager {
     /// 1. Stop and delete the mount (unregister sync root, cleanup inventory)
     /// 2. Remove the drive from the manager's drive map
     ///
-    /// Note: The caller is responsible for calling `persist()` after this to save the config.
+    /// Note: The caller is responsible for calling `persist()` after this to save the config
+    /// (done here when the removal fails halfway).
     pub async fn remove_drive(&self, id: &str) -> Result<Option<DriveConfig>> {
         let mut write_guard = self.drives.write().await;
         self.saved_drives.lock().unwrap().retain(|entry| entry_id(entry) != id);
@@ -542,7 +543,16 @@ impl DriveManager {
         self.summary_notifier.notify_coalesced();
 
         // Delete the mount (unregister sync root, cleanup, etc.)
-        mount.delete().await.context("Failed to delete mount")?;
+        let deleted = mount.delete().await.context("Failed to delete mount");
+        // Stopped, its cache gone: saved as removed even so (the caller only
+        // saves a success), or it would be back at the next launch, half
+        // deleted. What could not be cleaned up is this app's own records;
+        // the files here and in the cloud are untouched.
+        if deleted.is_err()
+            && let Err(e) = self.persist().await
+        {
+            tracing::warn!(target: "drive::manager", drive_id = %id, error = %format_args!("{e:#}"), "Failed to save a removed drive");
+        }
 
         // Broadcast no_drive event if no drives remain
         if self.drives.read().await.is_empty() {
@@ -550,6 +560,7 @@ impl DriveManager {
             // Stop heartbeat when there are no drives to monitor
             self.heartbeat_manager.stop().await;
         }
+        deleted?;
 
         tracing::info!(target: "drive::manager", drive_id = %id, "Drive removed successfully");
 
@@ -567,7 +578,11 @@ impl DriveManager {
         if !force
             && let Some(mount) = self.get_drive(id).await
         {
-            let count = mount.unsynced_file_count().await;
+            let mut count = mount.unsynced_file_count().await;
+            if count == 0 {
+                // Something can still be saved there until it is detached.
+                count = mount.detach_for_removal().await;
+            }
             if count > 0 {
                 tracing::info!(target: "drive::manager", drive_id = %id, count, "Drive not removed: changes are not uploaded yet");
                 return Err(RemoveDriveError::UnsyncedChanges { count });
@@ -968,7 +983,7 @@ impl DriveManager {
                 // below that counter, which can briefly run ahead of a
                 // draft's creation.
                 let in_flight = mount.vfs_pending_uploads.load(std::sync::atomic::Ordering::Relaxed);
-                pending_uploads.insert(config.id.clone(), mount.unsynced_file_count().await.max(in_flight));
+                pending_uploads.insert(config.id.clone(), mount.files_to_upload().await.max(in_flight));
                 if let Some(message) = mount.upload_problem() {
                     upload_problems.insert(config.id.clone(), message);
                 }
@@ -1100,6 +1115,13 @@ impl DriveManager {
         if !matches!(meta.conflict_state, Some(ConflictState::Pending)) {
             anyhow::bail!("File has no pending conflict: {}", local_path);
         }
+        // Without its folder (an unplugged disk), the drive may still be listed,
+        // stopped or paused: a version fetched now would land in the bare
+        // mountpoint, and make it pass for the synced folder at the next sync.
+        if let Err(e) = mount.check_sync_root().await {
+            let folder = mount.get_sync_path().await;
+            anyhow::bail!("{}", crate::drive::mounts::sync_folder_problem_message(&e, &folder));
+        }
 
         // A transfer still queued from before the choice would stand in for
         // the one that carries it (one active task per path and kind).
@@ -1174,6 +1196,8 @@ impl DriveManager {
                 DriveInfoStatus::MountFailed
             } else if drive_state.is_credential_expired() {
                 DriveInfoStatus::CredentialExpired
+            } else if mount.is_paused() {
+                DriveInfoStatus::Paused
             } else if !self.heartbeat_manager.is_online() {
                 DriveInfoStatus::Offline
             } else if !drive_state.is_event_push_subscribed() {
@@ -2283,6 +2307,63 @@ mod tests {
         assert!(!cache_dir.exists());
     }
 
+    /// Saved after the changes were counted, before the folder went away: the
+    /// drive stays, with that file, as if nothing had been asked.
+    #[tokio::test]
+    async fn a_file_saved_while_the_drive_is_being_removed_stops_the_removal() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/api/v4/file"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0, "msg": "",
+                "data": {
+                    "files": [],
+                    "pagination": { "page": 1, "page_size": 500, "total_items": 0 },
+                    "props": { "max_page_size": 10000, "order_by_options": ["name"], "order_direction_options": ["asc"] },
+                },
+            })))
+            .mount(&server)
+            .await;
+        let (manager, drive_id, hook, _tmp) = manager_with_one_on_demand_drive_at(&server.uri()).await;
+        let mount = manager.get_drive(&drive_id).await.unwrap();
+        let vfs = mount.vfs.lock().await.clone().unwrap();
+        let mounted = hook.mount_count();
+        let detaching = mount.attach_lock_for_tests().lock().await;
+        let save = async {
+            // The removal has counted, and waits to detach the folder.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let (_node, h) = vfs.create(vfs.tree().root(), "minutes.txt").await.expect("create");
+            vfs.write(h, 0, b"decisions").await.expect("write");
+            drop(detaching);
+        };
+
+        let (removed, ()) = tokio::join!(manager.remove_drive_checked(&drive_id, false), save);
+
+        assert_eq!(removed.expect_err("the file would be lost"), RemoveDriveError::UnsyncedChanges { count: 1 });
+        assert!(manager.get_drive(&drive_id).await.is_some(), "the drive must still be there");
+        assert_eq!(hook.mount_count(), mounted + 1, "and mounted again");
+        assert_eq!(vfs.unsynced_file_count().await, 1);
+        assert!(mount.mount_problem().is_none());
+
+        manager.remove_drive_checked(&drive_id, true).await.expect("the user accepted the loss");
+        assert!(manager.get_drive(&drive_id).await.is_none());
+    }
+
+    /// The same on a paused drive, which must not come out of it mounted.
+    #[tokio::test]
+    async fn a_paused_drive_whose_removal_is_refused_stays_unmounted() {
+        let (manager, drive_id, hook, _tmp) = manager_with_one_on_demand_drive_at("http://127.0.0.1:9").await;
+        manager.pause_drive(&drive_id).await.unwrap();
+        let mounted = hook.mount_count();
+        let quarantine = crate::drive::vfs_mode::cache_dir_for(&drive_id).unwrap().join("drafts/quarantine/x-1");
+        std::fs::create_dir_all(&quarantine).unwrap();
+        std::fs::write(quarantine.join("data"), b"the only copy").unwrap();
+
+        let left = manager.get_drive(&drive_id).await.unwrap().detach_for_removal().await;
+
+        assert_eq!(left, 1);
+        assert_eq!(hook.mount_count(), mounted);
+    }
+
     #[tokio::test]
     async fn a_drive_with_nothing_left_to_upload_is_removed_without_a_word() {
         let (manager, drive_id, _hook, _tmp) = manager_with_one_on_demand_drive_at("http://127.0.0.1:9").await;
@@ -2316,6 +2397,33 @@ mod tests {
         assert_eq!(info.unsynced_files, 2);
         let refused = manager.remove_drive_checked(&drives[0].id, false).await.expect_err("changes would be lost");
         assert_eq!(refused, RemoveDriveError::UnsyncedChanges { count: 2 });
+        cleanup(manager, &drives).await;
+    }
+
+    /// A draft damaged by a crash is set aside in the drive's cache, for the
+    /// user to recover: removing the drive deletes it, so it says so. It is
+    /// not waiting to be uploaded, though.
+    #[tokio::test]
+    async fn a_draft_set_aside_counts_when_the_drive_is_removed() {
+        let (manager, _sidebar, drives, _tmp) = launch_with(|tmp| {
+            let drive = on_demand_drive(tmp, "Work", false);
+            let drafts = crate::drive::vfs_mode::cache_dir_for(&drive.id).unwrap().join("drafts");
+            for (name, content) in [("0123456789abcdef", &b"the only copy"[..]), ("fedcba9876543210", &b""[..])] {
+                std::fs::create_dir_all(drafts.join(name)).unwrap();
+                std::fs::write(drafts.join(name).join("data"), content).unwrap();
+                std::fs::write(drafts.join(name).join("draft.json"), b"{\"remote_pa").unwrap();
+            }
+            vec![drive]
+        })
+        .await;
+        let id = &drives[0].id;
+        assert!(manager.get_drive(id).await.unwrap().vfs.lock().await.is_some(), "precondition: the drive works");
+
+        let refused = manager.remove_drive_checked(id, false).await.expect_err("the draft would be lost");
+        assert_eq!(refused, RemoveDriveError::UnsyncedChanges { count: 1 }, "the empty one holds nothing");
+        assert_eq!(manager.get_drives_info().await.unwrap()[0].unsynced_files, 1);
+        let summary = manager.get_status_summary(None).await.unwrap();
+        assert_eq!(summary.pending_uploads.get(id), Some(&0), "it will never be uploaded");
         cleanup(manager, &drives).await;
     }
 }

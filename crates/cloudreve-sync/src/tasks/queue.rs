@@ -1,5 +1,6 @@
 use crate::drive::event_blocker::EventBlocker;
 use crate::drive::ignore::IgnoreMatcher;
+use crate::drive::sync_root::{self, SyncRootGone};
 use crate::events::SummaryNotifier;
 use crate::inventory::{InventoryDb, NewTaskRecord, TaskRecord, TaskStatus, TaskUpdate};
 use crate::tasks::download::DownloadTask;
@@ -143,8 +144,10 @@ pub struct TaskQueue {
     /// it runs, so one queued while it was on, then replayed after it was
     /// turned off (reconnection, next launch), touches nothing.
     propagate_deletes: AtomicBool,
-    /// The folder the drive started on (`drive::sync_root::root_id`), 0 when
-    /// not known. See `check_sync_root`.
+    /// The folder the drive was synced in (`drive::sync_root::root_id`), 0
+    /// when not known: the saved one until the drive starts, a task can be
+    /// queued before that (a conflict resolved while paused). See
+    /// `check_sync_root`.
     sync_root_id: AtomicU64,
     /// Whether the previous run's tasks were replayed (once per queue).
     leftovers_resumed: AtomicBool,
@@ -173,6 +176,7 @@ impl TaskQueue {
         ignore: &IgnoreMatcher,
         resume_on_start: bool,
         propagate_deletes: bool,
+        sync_root_id: Option<u64>,
     ) -> Arc<Self> {
         let drive_id = drive_id.into();
         let max_concurrent = config.max_concurrent.max(1);
@@ -201,7 +205,7 @@ impl TaskQueue {
             task_paths: DashMap::new(),
             ignore: std::sync::RwLock::new(ignore.clone()),
             propagate_deletes: AtomicBool::new(propagate_deletes),
-            sync_root_id: AtomicU64::new(0),
+            sync_root_id: AtomicU64::new(sync_root_id.unwrap_or(0)),
             leftovers_resumed: AtomicBool::new(false),
         });
 
@@ -238,11 +242,17 @@ impl TaskQueue {
     /// disk. Reported as a connection error, so the task is parked and
     /// replayed once the folder is back.
     fn check_sync_root(&self) -> Result<()> {
-        let expected = self.sync_root_id.load(Ordering::SeqCst);
-        match crate::drive::sync_root::root_id(&self.sync_path) {
-            Some(current) if expected == 0 || current == expected => Ok(()),
-            _ => Err(std::io::Error::from(std::io::ErrorKind::NotConnected))
-                .with_context(|| format!("Sync folder is not reachable: {}", self.sync_path.display())),
+        let gone = || -> Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::NotConnected))
+                .with_context(|| format!("Sync folder is not reachable: {}", self.sync_path.display()))
+        };
+        if !self.sync_path.is_dir() {
+            return gone();
+        }
+        let known = Some(self.sync_root_id.load(Ordering::SeqCst)).filter(|id| *id != 0);
+        match sync_root::check(&self.sync_path, known, &self.inventory, &self.drive_id) {
+            Err(err) if err.downcast_ref::<SyncRootGone>().is_some() => gone(),
+            checked => checked,
         }
     }
 

@@ -19,7 +19,7 @@ export interface DriveInfo {
   unsynced_files?: number;
 }
 
-export type DriveStatus = "active" | "event_push_lost" | "offline" | "credential_expired" | "mount_failed";
+export type DriveStatus = "active" | "paused" | "event_push_lost" | "offline" | "credential_expired" | "mount_failed";
 
 // Must match `DriveMode`'s serde snake_case wire format exactly
 // (crates/cloudreve-sync/src/drive/mounts.rs).

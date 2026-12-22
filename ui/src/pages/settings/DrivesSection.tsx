@@ -375,6 +375,8 @@ export default function DrivesSection() {
     switch (status) {
       case "active":
         return t("settings.driveStatus.active");
+      case "paused":
+        return t("settings.driveStatus.paused");
       case "event_push_lost":
         return t("settings.driveStatus.eventPushLost");
       case "offline":

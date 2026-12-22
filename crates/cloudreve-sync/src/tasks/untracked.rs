@@ -136,5 +136,9 @@ pub(crate) fn track(inventory: &InventoryDb, drive: Uuid, local: &Path, remote: 
         .with_local_mtime(local_mtime_secs(local));
     entry.conflict_state = (!same).then_some(ConflictState::Pending);
     inventory.upsert(&entry).context("failed to start tracking a file")?;
+    if same {
+        // An upload that landed without its answer: over, not cut short.
+        inventory.batch_delete_upload_session_by_path(&[path])?;
+    }
     Ok(())
 }
