@@ -52,7 +52,8 @@
       "stateMismatch": "Échec de l'authentification : incohérence d'état. Veuillez réessayer.",
       "addDriveFailed": "Échec de l'ajout : {{message}}",
       "userIdMismatch": "Le compte utilisé pour la réautorisation ne correspond pas au propriétaire d'origine du disque. Veuillez vous connecter avec le même compte."
-    }
+    },
+    "folderWillMerge": "Ce dossier n'est pas vide : ses fichiers seront fusionnés avec votre cloud et y seront envoyés."
   },
   "popup": {
     "allDrives": "Tous",
@@ -84,7 +85,16 @@
     "retry": "Réessayer",
     "pause": "Mettre la synchronisation en pause",
     "resume": "Reprendre la synchronisation",
-    "pausedStatus": "Synchronisation en pause"
+    "pausedStatus": "Synchronisation en pause",
+    "statusUnavailable": "Impossible de vérifier l'état de vos fichiers. Nouvel essai...",
+    "drivesUnavailable": "{{count}} disque(s) indisponible(s)",
+    "signInAgainStatus": "Reconnectez-vous pour synchroniser {{count}} disque(s)",
+    "credentialExpired": "« {{name}} » demande de vous reconnecter. Rien n'est synchronisé d'ici là.",
+    "uploadProblemStatus": "Certaines modifications ne sont pas envoyées",
+    "somePausedStatus": "Synchronisation en pause sur {{count}} disque(s)",
+    "pauseFailed": "« {{name}} » n'a pas pu être mis en pause : {{message}}",
+    "resumeFailed": "« {{name}} » n'a pas pu reprendre : {{message}}",
+    "conflictResolveFailed": "Impossible de résoudre ce conflit : {{message}}"
   },
   "settings": {
     "title": "Paramètres",
@@ -171,7 +181,10 @@
     "autoInstallUpdatesDescription": "Télécharger et installer les mises à jour automatiquement sans demander",
     "retryMount": "Réessayer",
     "deleteOnDemandDriveConfirm": "Retirer « {{name}} » de cet ordinateur ? Vos fichiers restent dans le cloud ; le dossier sur cet ordinateur sera vide.",
-    "deleteOnDemandDriveUnsynced": "« {{name}} » a {{count}} fichier(s) dont les modifications ne sont pas encore envoyées. Si vous retirez le disque maintenant, ces modifications seront perdues. Le retirer quand même ?"
+    "deleteOnDemandDriveUnsynced": "« {{name}} » a {{count}} fichier(s) dont les modifications ne sont pas encore envoyées. Si vous retirez le disque maintenant, ces modifications seront perdues. Le retirer quand même ?",
+    "removingDrive": "Suppression... Les envois en cours ont quelques secondes pour se terminer.",
+    "deleteDriveFailed": "« {{name}} » n'a pas pu être supprimé : {{message}}",
+    "drivesLoadFailed": "Impossible de charger vos disques : {{message}}"
   },
   "about": {
     "homepage": "Page d'accueil",

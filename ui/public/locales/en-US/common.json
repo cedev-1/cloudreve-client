@@ -52,7 +52,8 @@
       "stateMismatch": "Authentication failed: state mismatch. Please try again.",
       "addDriveFailed": "Failed to add drive: {{message}}",
       "userIdMismatch": "The account used for reauthorization does not match the original drive owner. Please sign in with the same account."
-    }
+    },
+    "folderWillMerge": "This folder is not empty: its files will be merged with your cloud and uploaded to it."
   },
   "popup": {
     "allDrives": "All",
@@ -84,7 +85,16 @@
     "retry": "Retry",
     "pause": "Pause sync",
     "resume": "Resume sync",
-    "pausedStatus": "Sync paused"
+    "pausedStatus": "Sync paused",
+    "statusUnavailable": "Can't check the status of your files. Trying again...",
+    "drivesUnavailable": "{{count}} drive(s) not available",
+    "signInAgainStatus": "Sign in again to sync {{count}} drive(s)",
+    "credentialExpired": "\"{{name}}\" needs you to sign in again. Nothing syncs until then.",
+    "uploadProblemStatus": "Some changes are not uploading",
+    "somePausedStatus": "Sync paused on {{count}} drive(s)",
+    "pauseFailed": "\"{{name}}\" could not be paused: {{message}}",
+    "resumeFailed": "\"{{name}}\" could not be resumed: {{message}}",
+    "conflictResolveFailed": "Could not resolve this conflict: {{message}}"
   },
   "settings": {
     "title": "Settings",
@@ -171,7 +181,10 @@
     "autoInstallUpdatesDescription": "Download and install updates automatically without prompting",
     "retryMount": "Retry",
     "deleteOnDemandDriveConfirm": "Remove \"{{name}}\" from this computer? Your files stay in the cloud; the folder on this computer will be empty.",
-    "deleteOnDemandDriveUnsynced": "\"{{name}}\" has {{count}} file(s) with changes that are not uploaded yet. If you remove the drive now, these changes will be lost. Remove it anyway?"
+    "deleteOnDemandDriveUnsynced": "\"{{name}}\" has {{count}} file(s) with changes that are not uploaded yet. If you remove the drive now, these changes will be lost. Remove it anyway?",
+    "removingDrive": "Removing... Changes being uploaded get a few seconds to finish.",
+    "deleteDriveFailed": "\"{{name}}\" could not be removed: {{message}}",
+    "drivesLoadFailed": "Your drives could not be loaded: {{message}}"
   },
   "about": {
     "homepage": "Homepage",

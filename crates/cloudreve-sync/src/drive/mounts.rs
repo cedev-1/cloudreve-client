@@ -573,11 +573,13 @@ impl Mount {
             let mut stopped = m.server_stopped();
             let (problem, flag) = (self.mount_problem.clone(), self.vfs_server_stopped.clone());
             let (id, message) = (self.id.clone(), server_stopped_message(mountpoint));
+            let notifier = self.task_queue.notifier().clone();
             tokio::spawn(async move {
                 // `Err`: the mount was torn down on purpose — nothing to say.
                 while stopped.changed().await.is_ok() {
                     if let Some(reason) = stopped.borrow().clone() {
                         record_server_stopped(&id, &reason, &message, &problem, &flag);
+                        notifier.notify_coalesced();
                         break;
                     }
                 }
@@ -599,6 +601,7 @@ impl Mount {
     pub(crate) fn on_vfs_server_stopped(&self, reason: &str) {
         let mountpoint = self.config.try_read().map(|c| c.sync_path.clone()).unwrap_or_default();
         record_server_stopped(&self.id, reason, &server_stopped_message(&mountpoint), &self.mount_problem, &self.vfs_server_stopped);
+        self.summary_changed();
     }
 
     /// D5: unmounts the on-demand vfs (pause/shutdown/delete). The `Vfs`
@@ -633,11 +636,16 @@ impl Mount {
     }
 
     /// On-demand only: files with changes not on the server yet (see
-    /// `Vfs::unsynced_file_count`); 0 for a mirror drive.
+    /// `Vfs::unsynced_file_count`); 0 for a mirror drive. Counted on disk
+    /// when the facade could not be built: the last session's drafts are
+    /// still there, and `delete` removes them with the cache.
     pub async fn unsynced_file_count(&self) -> u64 {
         let vfs = self.vfs.lock().await.clone();
         match vfs {
             Some(vfs) => vfs.unsynced_file_count().await as u64,
+            None if self.config.read().await.mode == DriveMode::OnDemand => {
+                vfs_mode::cache_dir_for(&self.id).map(|dir| drafts_on_disk(&dir)).unwrap_or(0)
+            }
             None => 0,
         }
     }
@@ -658,8 +666,15 @@ impl Mount {
         match (previous.is_some(), message.is_some()) {
             (_, true) => tracing::warn!(target: "drive::mounts", id = %self.id, "Mount problem recorded"),
             (true, false) => tracing::info!(target: "drive::mounts", id = %self.id, "Mount problem cleared"),
-            (false, false) => {}
+            (false, false) => return,
         }
+        self.summary_changed();
+    }
+
+    /// Tells an open popup to refetch the status summary: a mirror drive's
+    /// task queue does it on its own, everything else goes through here.
+    pub(crate) fn summary_changed(&self) {
+        self.task_queue.notifier().notify_coalesced();
     }
 
     /// Test-only: install a substitute for the real OS mount/unmount calls
@@ -1146,6 +1161,8 @@ impl Mount {
                 toast::send_conflict_toast(&self.id, &display_path, Some(&copy_path));
             }
         }
+        // Last: the refetch must see the counters above.
+        self.summary_changed();
     }
 
     /// Maps a facade-internal `cloudreve://…` remote uri (as carried by
@@ -1251,6 +1268,8 @@ impl Mount {
     pub async fn set_credential_expired(&self, expired: bool) {
         let mut flags = self.status_flags.lock().await;
         flags.set_credential_expired(expired);
+        drop(flags);
+        self.summary_changed();
     }
 
     pub async fn set_initial_sync_completed(&self, completed: bool) {
@@ -1329,6 +1348,7 @@ impl Mount {
 
         // Cancel all running/pending tasks
         self.task_queue.cancel_all().await;
+        self.summary_changed();
     }
 
     /// Resume sync: clears the flag. Callers (DriveManager) are responsible
@@ -1339,6 +1359,7 @@ impl Mount {
         let was_paused = self.paused.swap(false, std::sync::atomic::Ordering::SeqCst);
         if was_paused {
             tracing::info!(target: "drive::mounts", id = %self.id, "Drive resumed");
+            self.summary_changed();
         }
         was_paused
     }
@@ -1474,6 +1495,20 @@ impl Mount {
     }
 }
 
+
+/// How many drafts (`DraftStore`: one folder each, holding a `draft.json`)
+/// `cache_dir` holds. A drafts folder that cannot be read counts as one:
+/// removing the drive must not pass for harmless.
+fn drafts_on_disk(cache_dir: &Path) -> u64 {
+    match std::fs::read_dir(cache_dir.join("drafts")) {
+        Ok(dirs) => dirs.flatten().filter(|d| d.path().join("draft.json").exists()).count() as u64,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(err) => {
+            tracing::warn!(target: "drive::mounts", cache_dir = %cache_dir.display(), ?err, "failed to look for changes not uploaded");
+            1
+        }
+    }
+}
 
 /// What the user is told when the server behind an on-demand mount died.
 fn server_stopped_message(mountpoint: &Path) -> String {

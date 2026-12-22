@@ -155,7 +155,17 @@ which fires FSEvents/kqueue (macOS) or inotify (Linux) in the file manager.
 
 - `StatusSummary::pending_uploads[drive]`: files whose changes are not on the
   server yet (all drafts, including parked failures).
-- `DriveInfo::unsynced_files`: same count, used to warn before removing a drive.
+- `StatusSummary::expired_drives`, `online`: drives to sign in again, and
+  whether the last heartbeat got an answer. The popup footer says "up to date"
+  only when none of these, nor a mount or upload problem, applies.
+- The popup refetches on `Event::SummaryChanged`: sent by the task queue for a
+  mirror drive, by `Mount::summary_changed` for everything else (upload steps,
+  mount problems, sign-in, pause; bursts are coalesced), and each time the
+  window is shown.
+- `DriveInfo::unsynced_files`: same count, used to warn before removing a drive. `remove_drive` counts
+  again and answers `unsynced_changes` unless called with `force` (the user
+  accepted the loss). Without a `Vfs` (its cache could not be opened), the
+  drafts are counted on disk.
 - Toasts: conflict copy created, upload given up for good, cache limited by
   low disk space, drive could not be opened.
 

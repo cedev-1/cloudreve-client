@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { LANGUAGES, renderApp, type Lang } from "./render";
 import { callsTo, dialog, emitEvent, mockCommands, mockHttp, opener, os } from "./tauri";
@@ -37,6 +37,7 @@ const S = {
     localPath: "Local Path",
     browse: "Browse",
     notEmpty: "The selected folder is not empty. Please choose an empty folder.",
+    willMerge: "This folder is not empty: its files will be merged with your cloud and uploaded to it.",
     finish: "Finish",
     success: "You're all set!",
     openDrive: "Open My Cloud",
@@ -79,6 +80,7 @@ const S = {
     localPath: "Chemin local",
     browse: "Parcourir",
     notEmpty: "Le dossier sélectionné n'est pas vide. Veuillez choisir un dossier vide.",
+    willMerge: "Ce dossier n'est pas vide : ses fichiers seront fusionnés avec votre cloud et y seront envoyés.",
     finish: "Terminer",
     success: "Terminé !",
     openDrive: "Ouvrir My Cloud",
@@ -118,6 +120,14 @@ async function signInInBrowser() {
     "deeplink",
     `cloudreve://callback/desktop?code=c0de&state=${encodeURIComponent(state)}&name=My%20Cloud&path=cloudreve%3A%2F%2Fmy&user_id=u1`
   );
+}
+
+/** What the webview does when the app navigates it to another `#` route. */
+function goTo(route: string) {
+  act(() => {
+    window.location.hash = `#${route}`;
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
 }
 
 async function reachFinalStep(lng: Lang) {
@@ -225,6 +235,7 @@ describe.each(LANGUAGES)("add drive (%s)", (lng) => {
     await user.click(screen.getByRole("switch", { name: s.propagate }));
     expect(screen.getByRole("switch", { name: s.propagate })).not.toBeChecked();
     await user.click(screen.getByRole("button", { name: s.browse }));
+    expect(screen.queryByText(s.willMerge)).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: s.finish }));
 
     expect(await screen.findByText(s.success)).toBeInTheDocument();
@@ -245,10 +256,13 @@ describe.each(LANGUAGES)("add drive (%s)", (lng) => {
     await user.click(onDemand);
     await user.click(screen.getByRole("button", { name: s.browse }));
     expect(await screen.findByText(s.notEmpty)).toBeInTheDocument();
+    expect(screen.queryByText(s.willMerge)).not.toBeInTheDocument();
     expect(finish).toBeDisabled();
 
     await user.click(mirror);
     expect(screen.queryByText(s.notEmpty)).not.toBeInTheDocument();
+    // Not refused, but not silent: these files end up in the cloud.
+    expect(screen.getByText(s.willMerge)).toBeInTheDocument();
     expect(finish).toBeEnabled();
     await user.click(onDemand);
     expect(screen.getByText(s.notEmpty)).toBeInTheDocument();
@@ -316,5 +330,34 @@ describe.each(LANGUAGES)("add drive (%s)", (lng) => {
     });
     await user.click(screen.getByRole("button", { name: s.close }));
     expect(callsTo("close_window")).toEqual([{ label: "add-drive" }]);
+  });
+
+  // One window serves both: the app sends it to the reauthorize page (see
+  // `show_drive_window_internal`), whatever it was showing.
+  it("switches to signing in again from an add-drive window left open", async () => {
+    cloudreveServer();
+    mockCommands({ add_drive: () => null });
+    const { user } = await renderApp("/add-drive", lng);
+    await user.type(await screen.findByLabelText(s.siteUrl, { exact: false }), "https://half-typed.example");
+
+    goTo(`/reauthorize/drive-old/${encodeURIComponent(SITE)}/${encodeURIComponent("Old Photos")}?lng=${lng}&n=1`);
+    expect(await screen.findByText(s.waitingTitle)).toBeInTheDocument();
+    await signInInBrowser();
+    expect(await screen.findByText(s.reauthTitle)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: s.reauthConfirm }));
+    expect(await screen.findByText(s.reauthSuccess)).toBeInTheDocument();
+    expect(callsTo("add_drive")[0]).toMatchObject({ config: { drive_id: "drive-old", site_url: SITE } });
+
+    // Left on its last screen, then asked for another drive, then for the
+    // same one again: each starts over.
+    for (const [drive, n] of [["drive-new", 2], ["drive-new", 3]] as const) {
+      const opened = opener.openUrl.mock.calls.length;
+      goTo(`/reauthorize/${drive}/${encodeURIComponent(SITE)}/Work?lng=${lng}&n=${n}`);
+      expect(await screen.findByText(s.waitingTitle)).toBeInTheDocument();
+      expect(screen.queryByText(s.reauthSuccess)).not.toBeInTheDocument();
+      await waitFor(() => expect(opener.openUrl.mock.calls.length).toBe(opened + 1));
+      await signInInBrowser();
+      expect(await screen.findByText(s.reauthTitle)).toBeInTheDocument();
+    }
   });
 });

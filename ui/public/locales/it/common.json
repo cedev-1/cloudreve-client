@@ -52,7 +52,8 @@
       "stateMismatch": "Autenticazione fallita: stato non corrispondente. Riprova.",
       "addDriveFailed": "Aggiunta fallita: {{message}}",
       "userIdMismatch": "L'account utilizzato per la riautorizzazione non corrisponde al proprietario originale dell'unità. Effettua l'accesso con lo stesso account."
-    }
+    },
+    "folderWillMerge": "Questa cartella non è vuota: i suoi file verranno uniti al tuo cloud e caricati."
   },
   "popup": {
     "allDrives": "Tutte",
@@ -84,7 +85,16 @@
     "retry": "Riprova",
     "pause": "Metti in pausa la sincronizzazione",
     "resume": "Riprendi la sincronizzazione",
-    "pausedStatus": "Sincronizzazione in pausa"
+    "pausedStatus": "Sincronizzazione in pausa",
+    "statusUnavailable": "Impossibile verificare lo stato dei file. Nuovo tentativo...",
+    "drivesUnavailable": "{{count}} unità non disponibili",
+    "signInAgainStatus": "Accedi di nuovo per sincronizzare {{count}} unità",
+    "credentialExpired": "\"{{name}}\" richiede un nuovo accesso. Fino ad allora non viene sincronizzato nulla.",
+    "uploadProblemStatus": "Alcune modifiche non vengono caricate",
+    "somePausedStatus": "Sincronizzazione in pausa su {{count}} unità",
+    "pauseFailed": "Impossibile mettere in pausa \"{{name}}\": {{message}}",
+    "resumeFailed": "Impossibile riprendere \"{{name}}\": {{message}}",
+    "conflictResolveFailed": "Impossibile risolvere questo conflitto: {{message}}"
   },
   "settings": {
     "title": "Impostazioni",
@@ -171,7 +181,10 @@
     "autoInstallUpdatesDescription": "Scarica e installa aggiornamenti automaticamente senza chiedere",
     "retryMount": "Riprova",
     "deleteOnDemandDriveConfirm": "Rimuovere \"{{name}}\" da questo computer? I tuoi file restano nel cloud; la cartella su questo computer sarà vuota.",
-    "deleteOnDemandDriveUnsynced": "\"{{name}}\" ha {{count}} file con modifiche non ancora caricate. Se rimuovi l'unità ora, queste modifiche andranno perse. Rimuoverla comunque?"
+    "deleteOnDemandDriveUnsynced": "\"{{name}}\" ha {{count}} file con modifiche non ancora caricate. Se rimuovi l'unità ora, queste modifiche andranno perse. Rimuoverla comunque?",
+    "removingDrive": "Rimozione in corso... I caricamenti in corso hanno qualche secondo per terminare.",
+    "deleteDriveFailed": "Impossibile rimuovere \"{{name}}\": {{message}}",
+    "drivesLoadFailed": "Impossibile caricare le unità: {{message}}"
   },
   "about": {
     "homepage": "Home page",

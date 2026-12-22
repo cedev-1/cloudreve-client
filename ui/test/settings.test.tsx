@@ -9,7 +9,7 @@ import {
   userProfile,
 } from "./fixtures";
 import { LANGUAGES, renderApp } from "./render";
-import { callsTo, dialog, mockCommands, opener, os, updater } from "./tauri";
+import { callsTo, dialog, focusWindow, mockCommands, opener, os, updater } from "./tauri";
 
 const S = {
   "en-US": {
@@ -34,10 +34,16 @@ const S = {
     propagate: "Delete and rename in the cloud too",
     propagateDescription:
       "Deleting or renaming a file in this folder does the same in your cloud (deleted files go to the cloud's trash). When off, your cloud keeps everything you delete here.",
+    loadFailed: "Your drives could not be loaded: App not yet initialized",
     noDrives: "No drives configured. Add a drive to get started.",
     deleteOnDemandUnsynced:
       "\"Work\" has 3 file(s) with changes that are not uploaded yet. If you remove the drive now, these changes will be lost. Remove it anyway?",
     deleteMirror: "Are you sure you want to delete \"Photos\"?",
+    deleteOnDemand:
+      "Remove \"Work\" from this computer? Your files stay in the cloud; the folder on this computer will be empty.",
+    removing: "Removing... Changes being uploaded get a few seconds to finish.",
+    deleteFailed: "\"Work\" could not be removed: database is locked",
+    retryFailed: "\"Work\" could not be resumed: Drive not found: drive-work",
     driveSettingsTitle: "Drive Settings",
     builtIn: "Always ignored, whatever you configure:",
     maxFileSize: "Max file size (MB)",
@@ -89,10 +95,16 @@ const S = {
     propagate: "Supprimer et renommer aussi dans le cloud",
     propagateDescription:
       "Supprimer ou renommer un fichier dans ce dossier fait de même dans votre cloud (les fichiers supprimés vont dans la corbeille du cloud). Désactivé, votre cloud garde tout ce que vous supprimez ici.",
+    loadFailed: "Impossible de charger vos disques : App not yet initialized",
     noDrives: "Aucun disque configuré. Ajoutez un disque pour commencer.",
     deleteOnDemandUnsynced:
       "« Work » a 3 fichier(s) dont les modifications ne sont pas encore envoyées. Si vous retirez le disque maintenant, ces modifications seront perdues. Le retirer quand même ?",
     deleteMirror: "Êtes-vous sûr de vouloir supprimer « Photos » ?",
+    deleteOnDemand:
+      "Retirer « Work » de cet ordinateur ? Vos fichiers restent dans le cloud ; le dossier sur cet ordinateur sera vide.",
+    removing: "Suppression... Les envois en cours ont quelques secondes pour se terminer.",
+    deleteFailed: "« Work » n'a pas pu être supprimé : database is locked",
+    retryFailed: "« Work » n'a pas pu reprendre : Drive not found: drive-work",
     driveSettingsTitle: "Paramètres du drive",
     builtIn: "Toujours ignorés, quels que soient vos réglages :",
     maxFileSize: "Taille max du fichier (Mo)",
@@ -313,12 +325,140 @@ describe.each(LANGUAGES)("settings (%s)", (lng) => {
     await screen.findByText("Photos", { selector: "p" });
 
     await user.click(within(card("Photos")).getByRole("button", { name: s.deleteDrive }));
+    await waitFor(() => expect(dialog.ask).toHaveBeenCalledTimes(1));
     expect(dialog.ask).toHaveBeenLastCalledWith(s.deleteMirror, { title: s.deleteDrive, kind: "warning" });
     expect(callsTo("remove_drive")).toEqual([]);
 
     await user.click(within(card("Work")).getByRole("button", { name: s.deleteDrive }));
+    await waitFor(() => expect(dialog.ask).toHaveBeenCalledTimes(2));
     expect(dialog.ask).toHaveBeenLastCalledWith(s.deleteOnDemandUnsynced, { title: s.deleteDrive, kind: "warning" });
-    await waitFor(() => expect(callsTo("remove_drive")).toEqual([{ driveId: onDemandDriveInfo.id }]));
+    await waitFor(() => expect(callsTo("remove_drive")).toEqual([{ driveId: onDemandDriveInfo.id, force: true }]));
+  });
+
+  // The window can stay open for hours: the count it was opened with says
+  // nothing about what is waiting now.
+  it("counts the changes not uploaded when the drive is removed, not when the window opened", async () => {
+    let unsynced = 0;
+    mockCommands({
+      get_drives_info: () => [{ ...onDemandDriveInfo, unsynced_files: unsynced }],
+      get_drive_sidebar: () => true,
+    });
+    const { user } = await renderApp("/settings", lng);
+    await screen.findByText("Work", { selector: "p" });
+    unsynced = 3;
+    await user.click(within(card("Work")).getByRole("button", { name: s.deleteDrive }));
+    await waitFor(() => expect(dialog.ask).toHaveBeenCalled());
+    expect(dialog.ask).toHaveBeenLastCalledWith(s.deleteOnDemandUnsynced, { title: s.deleteDrive, kind: "warning" });
+  });
+
+  it("asks again when a file changed while the user was answering", async () => {
+    mockCommands({
+      get_drives_info: () => [{ ...onDemandDriveInfo, unsynced_files: 0 }],
+      get_drive_sidebar: () => true,
+      remove_drive: (args) => {
+        if (!args!.force) throw { kind: "unsynced_changes", count: 3 };
+        return null;
+      },
+    });
+    dialog.ask.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    const { user } = await renderApp("/settings", lng);
+    await screen.findByText("Work", { selector: "p" });
+    const remove = within(card("Work")).getByRole("button", { name: s.deleteDrive });
+    await user.click(remove);
+    await waitFor(() => expect(dialog.ask).toHaveBeenCalledTimes(2));
+    expect(dialog.ask.mock.calls.map(([message]) => message)).toEqual([s.deleteOnDemand, s.deleteOnDemandUnsynced]);
+    // Refused: nothing is forced.
+    await waitFor(() => expect(remove).toBeEnabled());
+    expect(callsTo("remove_drive")).toEqual([{ driveId: onDemandDriveInfo.id, force: false }]);
+
+    dialog.ask.mockResolvedValue(true);
+    await user.click(remove);
+    await waitFor(() => expect(callsTo("remove_drive").at(-1)).toEqual({ driveId: onDemandDriveInfo.id, force: true }));
+  });
+
+  it("shows that a removal is under way, then why it failed", async () => {
+    let fail!: (error: unknown) => void;
+    mockCommands({
+      get_drives_info: () => [{ ...onDemandDriveInfo, unsynced_files: 0 }],
+      get_drive_sidebar: () => true,
+      remove_drive: () => new Promise((_, reject) => (fail = reject)),
+    });
+    dialog.ask.mockResolvedValueOnce(true);
+    const { user } = await renderApp("/settings", lng);
+    await screen.findByText("Work", { selector: "p" });
+    const remove = within(card("Work")).getByRole("button", { name: s.deleteDrive });
+    await user.click(remove);
+    expect(await within(card("Work")).findByText(s.removing)).toBeInTheDocument();
+    expect(remove).toBeDisabled();
+
+    await act(async () => fail({ kind: "failed", message: "database is locked" }));
+    expect(await screen.findByText(s.deleteFailed)).toBeInTheDocument();
+    expect(screen.queryByText(s.removing)).not.toBeInTheDocument();
+    expect(remove).toBeEnabled();
+  });
+
+  it("updates the drives when the window gets the focus back", async () => {
+    let status = "credential_expired";
+    mockCommands({
+      get_drives_info: () => [{ ...expiredDriveInfo, status }],
+      get_drive_sidebar: () => true,
+      get_drive_propagate_deletes: () => false,
+    });
+    await renderApp("/settings", lng);
+    expect(await screen.findByText(s.credentialExpired)).toBeInTheDocument();
+    status = "active";
+    act(() => focusWindow(true));
+    expect(await screen.findByText(s.active)).toBeInTheDocument();
+  });
+
+  it("says why a Retry failed, once", async () => {
+    let error = "Drive not found: drive-work";
+    drivesCommands(
+      { [mirrorDriveInfo.id]: true, [onDemandDriveInfo.id]: true, [expiredDriveInfo.id]: true },
+      {
+        resume_sync: () => {
+          throw error;
+        },
+      }
+    );
+    const { user } = await renderApp("/settings", lng);
+    const retry = await screen.findByRole("button", { name: s.retry });
+    await user.click(retry);
+    expect(await screen.findByText(s.retryFailed)).toBeInTheDocument();
+
+    // Usually the reason already on the card: not repeated.
+    error = MOUNT_ERROR;
+    await user.click(retry);
+    await waitFor(() => expect(screen.queryByText(s.retryFailed)).not.toBeInTheDocument());
+    await waitFor(() => expect(retry).toBeEnabled());
+    expect(callsTo("resume_sync")).toHaveLength(2);
+    expect(screen.getAllByText(MOUNT_ERROR, { exact: false })).toHaveLength(1);
+  });
+
+  it("says that the drives could not be loaded, not that there are none", async () => {
+    let fail = true;
+    mockCommands({
+      get_drives_info: () => {
+        if (fail) throw "App not yet initialized";
+        return [mirrorDriveInfo];
+      },
+      get_drive_sidebar: () => true,
+      get_drive_propagate_deletes: () => true,
+    });
+    const { user } = await renderApp("/settings", lng);
+    const alert = (await screen.findByText(s.loadFailed)).closest("[role=alert]") as HTMLElement;
+    expect(screen.queryByText(s.noDrives)).not.toBeInTheDocument();
+
+    fail = false;
+    await user.click(within(alert).getByRole("button", { name: s.retry }));
+    expect(await screen.findByText("Photos", { selector: "p" })).toBeInTheDocument();
+    expect(screen.queryByText(s.loadFailed)).not.toBeInTheDocument();
+
+    // A later failure keeps the drives already known on screen.
+    fail = true;
+    act(() => focusWindow(true));
+    expect(await screen.findByText(s.loadFailed)).toBeInTheDocument();
+    expect(screen.getByText("Photos", { selector: "p" })).toBeInTheDocument();
   });
 
   it("invites to add a drive when there is none", async () => {

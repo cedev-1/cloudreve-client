@@ -14,6 +14,16 @@ on:
         required: true
 
 jobs:
+  # The whole CI on the tag itself: a tag can point at a commit CI never ran
+  # on (its paths filter, a tag outside main). Next to the build, not before
+  # it: only `publish` waits for both.
+  tests:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ github.event.inputs.tag || github.ref }}
+
   create-release:
     permissions:
       contents: write
@@ -69,7 +79,8 @@ jobs:
           ### Installation (Linux, x86_64)
           - `.AppImage`: `chmod +x Cloudreve*.AppImage && ./Cloudreve*.AppImage`
             This is the only Linux format that can auto-update itself.
-          - `.deb`: `sudo dpkg -i *.deb` — updates must be installed manually.
+          - `.deb`: `sudo apt install ./Cloudreve*.deb` (not `dpkg -i`, which does not install
+            what the app needs) — updates must be installed manually.
           EOF
 
       # Created as a draft on purpose. A published release is immediately what
@@ -162,7 +173,7 @@ jobs:
 
       - name: Install frontend dependencies
         working-directory: ui
-        run: yarn install
+        run: yarn install --frozen-lockfile
 
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0.6.2
@@ -192,10 +203,11 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$APP"
           scripts/check-sandbox-entitlement.sh "$APP/Contents/Helpers/CloudreveSidebar.app/Contents/PlugIns/CloudreveFinderSync.appex"
 
-  # Only reached when every build succeeded, so the release becomes visible with
-  # its full set of bundles and a `latest.json` that points at files that exist.
+  # Only reached when every test and every build succeeded, so the release
+  # becomes visible tested, with its full set of bundles and a `latest.json`
+  # that points at files that exist.
   publish:
-    needs: [create-release, build]
+    needs: [tests, create-release, build]
     permissions:
       contents: write
     runs-on: ubuntu-latest

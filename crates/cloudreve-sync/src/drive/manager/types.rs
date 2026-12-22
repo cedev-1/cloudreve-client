@@ -76,6 +76,13 @@ pub struct StatusSummary {
     /// plain language (`Mount::upload_problem`).
     #[serde(default)]
     pub upload_problems: HashMap<String, String>,
+    /// Drives whose sign-in expired: nothing syncs until the user signs in
+    /// again (`DriveInfoStatus::CredentialExpired`).
+    #[serde(default)]
+    pub expired_drives: Vec<String>,
+    /// Whether the last heartbeat reached a server. The popup also follows
+    /// `Event::ConnectionStatusChanged`, but one opened later missed it.
+    pub online: bool,
 }
 
 /// A file conflict awaiting user resolution
@@ -199,6 +206,16 @@ pub struct DriveInfo {
     /// edited, waiting, uploading, or parked after failed attempts) — what
     /// removing the drive now would lose.
     pub unsynced_files: u64,
+}
+
+/// Why a drive was not removed. A type of its own, not a message: the
+/// settings window answers `UnsyncedChanges` with a question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemoveDriveError {
+    /// `count` files with changes that exist only on this computer.
+    UnsyncedChanges { count: u64 },
+    Failed { message: String },
 }
 
 /// Drive status for the settings UI

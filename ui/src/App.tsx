@@ -5,7 +5,7 @@ import {
   Box,
   useMediaQuery,
 } from "@mui/material";
-import { Routes, Route, HashRouter } from "react-router-dom";
+import { Routes, Route, HashRouter, useLocation } from "react-router-dom";
 import "@fontsource/roboto/300.css";
 import "@fontsource/roboto/400.css";
 import "@fontsource/roboto/500.css";
@@ -30,6 +30,13 @@ function LoadingFallback() {
   );
 }
 
+// The app can send the open window to another route ("Reauthorize" on a
+// drive): each request starts over, with nothing left of the previous one.
+function DriveWindow({ mode }: { mode?: "add" | "reauthorize" }) {
+  const { pathname, search } = useLocation();
+  return <AddDrive key={pathname + search} mode={mode} />;
+}
+
 function App() {
   const prefersDarkMode = useMediaQuery("(prefers-color-scheme: dark)");
   const theme = useMemo(
@@ -43,8 +50,8 @@ function App() {
         <CssBaseline enableColorScheme />
         <HashRouter>
           <Routes>
-            <Route path="/add-drive" element={<AddDrive />} />
-            <Route path="/reauthorize/:driveId/:siteUrl/:driveName" element={<AddDrive mode="reauthorize" />} />
+            <Route path="/add-drive" element={<DriveWindow />} />
+            <Route path="/reauthorize/:driveId/:siteUrl/:driveName" element={<DriveWindow mode="reauthorize" />} />
             <Route path="/popup" element={<Popup />} />
             <Route path="/settings" element={<Settings />} />
           </Routes>

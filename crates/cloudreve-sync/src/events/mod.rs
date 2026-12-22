@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tracing;
@@ -124,6 +124,8 @@ pub struct SummaryNotifier {
     broadcaster: Arc<EventBroadcaster>,
     /// Millis since `epoch` of the last throttled emission.
     last_emit_ms: AtomicU64,
+    /// Whether `notify_coalesced` already has a signal on its way.
+    tail_scheduled: Arc<AtomicBool>,
     epoch: Instant,
 }
 
@@ -132,6 +134,7 @@ impl SummaryNotifier {
         Self {
             broadcaster,
             last_emit_ms: AtomicU64::new(0),
+            tail_scheduled: Arc::new(AtomicBool::new(false)),
             epoch: Instant::now(),
         }
     }
@@ -156,6 +159,34 @@ impl SummaryNotifier {
         {
             self.broadcaster.broadcast(Event::SummaryChanged);
         }
+    }
+
+    /// For changes that come in bursts but whose last one must show (upload
+    /// steps of an on-demand drive, drive state): at once when none was
+    /// emitted lately, otherwise once, when the interval is over.
+    pub fn notify_coalesced(&self) {
+        // Outside a runtime there is nothing to delay the tail with.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return self.notify();
+        };
+        if self.tail_scheduled.swap(true, AtomicOrdering::SeqCst) {
+            return;
+        }
+        let now_ms = self.epoch.elapsed().as_millis() as u64 + SUMMARY_THROTTLE.as_millis() as u64;
+        let since_last = now_ms.saturating_sub(self.last_emit_ms.load(AtomicOrdering::Relaxed));
+        let wait = (SUMMARY_THROTTLE.as_millis() as u64).saturating_sub(since_last);
+        self.last_emit_ms.store(now_ms + wait, AtomicOrdering::Relaxed);
+        if wait == 0 {
+            self.tail_scheduled.store(false, AtomicOrdering::SeqCst);
+            return self.notify();
+        }
+        let (broadcaster, tail_scheduled) = (self.broadcaster.clone(), self.tail_scheduled.clone());
+        runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            // Before the signal: a change from here on needs one of its own.
+            tail_scheduled.store(false, AtomicOrdering::SeqCst);
+            broadcaster.broadcast(Event::SummaryChanged);
+        });
     }
 }
 
@@ -193,5 +224,26 @@ mod tests {
         notifier.notify();
         assert!(matches!(rx.try_recv(), Ok(Event::SummaryChanged)));
         assert!(matches!(rx.try_recv(), Ok(Event::SummaryChanged)));
+    }
+
+    /// A burst (a thousand files copied into an on-demand drive) costs two
+    /// refetches, and the second one comes after the last change: dropping
+    /// the tail would leave "3 files waiting" on screen once all are sent.
+    #[tokio::test]
+    async fn a_coalesced_burst_signals_at_once_then_once_more_after_its_end() {
+        let broadcaster = Arc::new(EventBroadcaster::new(256));
+        let mut rx = broadcaster.subscribe();
+        let notifier = SummaryNotifier::new(broadcaster);
+
+        for _ in 0..100 {
+            notifier.notify_coalesced();
+        }
+        assert!(matches!(rx.try_recv(), Ok(Event::SummaryChanged)), "the first change shows at once");
+        assert!(rx.try_recv().is_err(), "the rest of the burst waits");
+
+        let tail = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+        assert!(matches!(tail, Ok(Ok(Event::SummaryChanged))), "the end of the burst was never signalled");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(rx.try_recv().is_err(), "one signal is enough for the whole tail");
     }
 }

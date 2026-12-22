@@ -52,7 +52,8 @@
       "stateMismatch": "Authentifizierung fehlgeschlagen: Statuskonflikt. Bitte versuchen Sie es erneut.",
       "addDriveFailed": "Hinzufügen fehlgeschlagen: {{message}}",
       "userIdMismatch": "Das für die erneute Autorisierung verwendete Konto stimmt nicht mit dem ursprünglichen Laufwerksbesitzer überein. Bitte melden Sie sich mit demselben Konto an."
-    }
+    },
+    "folderWillMerge": "Dieser Ordner ist nicht leer: Seine Dateien werden mit Ihrer Cloud zusammengeführt und dorthin hochgeladen."
   },
   "popup": {
     "allDrives": "Alle",
@@ -84,7 +85,16 @@
     "retry": "Erneut versuchen",
     "pause": "Synchronisierung pausieren",
     "resume": "Synchronisierung fortsetzen",
-    "pausedStatus": "Synchronisierung pausiert"
+    "pausedStatus": "Synchronisierung pausiert",
+    "statusUnavailable": "Der Status Ihrer Dateien kann nicht abgerufen werden. Neuer Versuch...",
+    "drivesUnavailable": "{{count}} Laufwerk(e) nicht verfügbar",
+    "signInAgainStatus": "Melden Sie sich erneut an, um {{count}} Laufwerk(e) zu synchronisieren",
+    "credentialExpired": "Für „{{name}}“ müssen Sie sich erneut anmelden. Bis dahin wird nichts synchronisiert.",
+    "uploadProblemStatus": "Einige Änderungen werden nicht hochgeladen",
+    "somePausedStatus": "Synchronisierung auf {{count}} Laufwerk(en) pausiert",
+    "pauseFailed": "„{{name}}“ konnte nicht pausiert werden: {{message}}",
+    "resumeFailed": "„{{name}}“ konnte nicht fortgesetzt werden: {{message}}",
+    "conflictResolveFailed": "Dieser Konflikt konnte nicht gelöst werden: {{message}}"
   },
   "settings": {
     "title": "Einstellungen",
@@ -171,7 +181,10 @@
     "autoInstallUpdatesDescription": "Updates automatisch herunterladen und installieren, ohne zu fragen",
     "retryMount": "Erneut versuchen",
     "deleteOnDemandDriveConfirm": "„{{name}}“ von diesem Computer entfernen? Ihre Dateien bleiben in der Cloud; der Ordner auf diesem Computer ist danach leer.",
-    "deleteOnDemandDriveUnsynced": "„{{name}}“ hat {{count}} Datei(en) mit Änderungen, die noch nicht hochgeladen sind. Wenn Sie das Laufwerk jetzt entfernen, gehen diese Änderungen verloren. Trotzdem entfernen?"
+    "deleteOnDemandDriveUnsynced": "„{{name}}“ hat {{count}} Datei(en) mit Änderungen, die noch nicht hochgeladen sind. Wenn Sie das Laufwerk jetzt entfernen, gehen diese Änderungen verloren. Trotzdem entfernen?",
+    "removingDrive": "Wird entfernt... Laufende Uploads haben noch einige Sekunden Zeit.",
+    "deleteDriveFailed": "„{{name}}“ konnte nicht entfernt werden: {{message}}",
+    "drivesLoadFailed": "Ihre Laufwerke konnten nicht geladen werden: {{message}}"
   },
   "about": {
     "homepage": "Startseite",

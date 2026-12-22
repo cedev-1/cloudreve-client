@@ -52,7 +52,8 @@
       "stateMismatch": "驗證失敗：狀態不符。請重試。",
       "addDriveFailed": "新增失敗：{{message}}",
       "userIdMismatch": "重新授權使用的帳戶與原雲端硬碟擁有者不一致，請使用相同帳戶登入。"
-    }
+    },
+    "folderWillMerge": "此資料夾不為空：其中的檔案將與您的雲端合併並上傳。"
   },
   "popup": {
     "allDrives": "全部",
@@ -84,7 +85,16 @@
     "retry": "重試",
     "pause": "暫停同步",
     "resume": "繼續同步",
-    "pausedStatus": "同步已暫停"
+    "pausedStatus": "同步已暫停",
+    "statusUnavailable": "無法檢查檔案狀態，正在重試...",
+    "drivesUnavailable": "{{count}} 個雲端硬碟無法使用",
+    "signInAgainStatus": "請重新登入以同步 {{count}} 個雲端硬碟",
+    "credentialExpired": "「{{name}}」需要您重新登入，在此之前不會同步任何內容。",
+    "uploadProblemStatus": "部分變更未能上傳",
+    "somePausedStatus": "{{count}} 個雲端硬碟已暫停同步",
+    "pauseFailed": "無法暫停「{{name}}」：{{message}}",
+    "resumeFailed": "無法恢復「{{name}}」：{{message}}",
+    "conflictResolveFailed": "無法解決此衝突：{{message}}"
   },
   "settings": {
     "title": "設定",
@@ -171,7 +181,10 @@
     "autoInstallUpdatesDescription": "自動下載並安裝更新，無需提示",
     "retryMount": "重試",
     "deleteOnDemandDriveConfirm": "要從這台電腦移除「{{name}}」嗎？你的檔案仍保留在雲端；這台電腦上的資料夾將變為空。",
-    "deleteOnDemandDriveUnsynced": "「{{name}}」中有 {{count}} 個檔案的變更尚未上傳。如果現在移除該雲端硬碟，這些變更將會遺失。仍要移除嗎？"
+    "deleteOnDemandDriveUnsynced": "「{{name}}」中有 {{count}} 個檔案的變更尚未上傳。如果現在移除該雲端硬碟，這些變更將會遺失。仍要移除嗎？",
+    "removingDrive": "正在移除... 將等待幾秒以完成進行中的上傳。",
+    "deleteDriveFailed": "無法移除「{{name}}」：{{message}}",
+    "drivesLoadFailed": "無法載入您的雲端硬碟：{{message}}"
   },
   "about": {
     "homepage": "首頁",

@@ -33,6 +33,7 @@ export default function ConflictItem({ conflict, onResolved }: ConflictItemProps
   const { t } = useTranslation();
   const [anchorEl, setAnchorEl] = useState<HTMLElement | null>(null);
   const [resolving, setResolving] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
 
   const fileName = getFileName(conflict.local_path);
   const parentFolderName = getParentFolderName(conflict.local_path);
@@ -46,6 +47,7 @@ export default function ConflictItem({ conflict, onResolved }: ConflictItemProps
   const handleResolve = async (resolution: ConflictResolution) => {
     setAnchorEl(null);
     setResolving(true);
+    setFailure(null);
     try {
       await invoke("resolve_conflict", {
         driveId: conflict.drive_id,
@@ -54,7 +56,7 @@ export default function ConflictItem({ conflict, onResolved }: ConflictItemProps
       });
       onResolved();
     } catch (error) {
-      console.error("Failed to resolve conflict:", error);
+      setFailure(String(error));
       setResolving(false);
     }
   };
@@ -130,6 +132,11 @@ export default function ConflictItem({ conflict, onResolved }: ConflictItemProps
             >
               {parentFolderName}
             </Link>
+            {failure && (
+              <Typography variant="caption" color="error" component="div" role="alert">
+                {t("popup.conflictResolveFailed", { message: failure })}
+              </Typography>
+            )}
           </Box>
         }
       />

@@ -12,6 +12,7 @@ on:
       - 'locales/**'
       - '.github/workflows/ci.yml'
       - 'scripts/e2e-server.sh'
+      - 'vendor/**'
   pull_request:
     paths:
       - 'crates/**'
@@ -22,6 +23,14 @@ on:
       - 'locales/**'
       - '.github/workflows/ci.yml'
       - 'scripts/e2e-server.sh'
+      - 'vendor/**'
+  # release.yml: nothing is published unless all of this passes for the tag.
+  workflow_call:
+    inputs:
+      ref:
+        description: 'What to test; the ref that triggered the run when empty'
+        type: string
+        default: ''
 
 jobs:
   frontend:
@@ -33,6 +42,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Install Node.js
         uses: actions/setup-node@v6.4.0
@@ -81,6 +92,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -136,6 +149,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -190,6 +205,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -224,6 +241,10 @@ jobs:
       - name: Drives against the server (mirror and on-demand)
         run: cargo test -p cloudreve-sync --test real_server_sync -- --test-threads=1
 
+      # Quit with changes not uploaded, launch again: they must go out.
+      - name: Relaunch with changes not uploaded yet
+        run: cargo test -p cloudreve-sync --test real_server_restart
+
       - name: Drives mounted through the OS against the server
         env:
           CLOUDREVE_E2E_MOUNT: '1'
@@ -243,6 +264,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable

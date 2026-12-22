@@ -52,7 +52,8 @@
       "stateMismatch": "인증 실패: 상태 불일치. 다시 시도해 주세요.",
       "addDriveFailed": "추가 실패: {{message}}",
       "userIdMismatch": "재인증에 사용된 계정이 원래 드라이브 소유자와 일치하지 않습니다. 동일한 계정으로 로그인해 주세요."
-    }
+    },
+    "folderWillMerge": "이 폴더는 비어 있지 않습니다. 폴더의 파일이 클라우드와 병합되어 업로드됩니다."
   },
   "popup": {
     "allDrives": "전체",
@@ -84,7 +85,16 @@
     "retry": "다시 시도",
     "pause": "동기화 일시 중지",
     "resume": "동기화 재개",
-    "pausedStatus": "동기화가 일시 중지됨"
+    "pausedStatus": "동기화가 일시 중지됨",
+    "statusUnavailable": "파일 상태를 확인할 수 없습니다. 다시 시도하는 중...",
+    "drivesUnavailable": "드라이브 {{count}}개를 사용할 수 없음",
+    "signInAgainStatus": "드라이브 {{count}}개를 동기화하려면 다시 로그인하세요",
+    "credentialExpired": "\"{{name}}\"에 다시 로그인해야 합니다. 그때까지는 아무것도 동기화되지 않습니다.",
+    "uploadProblemStatus": "일부 변경 사항이 업로드되지 않고 있습니다",
+    "somePausedStatus": "드라이브 {{count}}개의 동기화가 일시 중지됨",
+    "pauseFailed": "\"{{name}}\"을(를) 일시 중지하지 못했습니다: {{message}}",
+    "resumeFailed": "\"{{name}}\"을(를) 다시 시작하지 못했습니다: {{message}}",
+    "conflictResolveFailed": "이 충돌을 해결하지 못했습니다: {{message}}"
   },
   "settings": {
     "title": "설정",
@@ -171,7 +181,10 @@
     "autoInstallUpdatesDescription": "자동으로 업데이트를 다운로드하고 설치합니다",
     "retryMount": "다시 시도",
     "deleteOnDemandDriveConfirm": "이 컴퓨터에서 \"{{name}}\"을(를) 제거할까요? 파일은 클라우드에 남고, 이 컴퓨터의 폴더는 비게 됩니다.",
-    "deleteOnDemandDriveUnsynced": "\"{{name}}\"에 아직 업로드되지 않은 변경 사항이 있는 파일이 {{count}}개 있습니다. 지금 드라이브를 제거하면 이 변경 사항은 사라집니다. 그래도 제거할까요?"
+    "deleteOnDemandDriveUnsynced": "\"{{name}}\"에 아직 업로드되지 않은 변경 사항이 있는 파일이 {{count}}개 있습니다. 지금 드라이브를 제거하면 이 변경 사항은 사라집니다. 그래도 제거할까요?",
+    "removingDrive": "제거하는 중... 진행 중인 업로드가 끝나도록 몇 초간 기다립니다.",
+    "deleteDriveFailed": "\"{{name}}\"을(를) 제거하지 못했습니다: {{message}}",
+    "drivesLoadFailed": "드라이브를 불러오지 못했습니다: {{message}}"
   },
   "about": {
     "homepage": "홈페이지",

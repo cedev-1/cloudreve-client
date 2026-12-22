@@ -35,7 +35,8 @@ import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import type { DriveInfo, DriveMode } from "./types";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import type { DriveInfo, DriveMode, RemoveDriveError } from "./types";
 import {  SecondaryButton, SecondaryErrorButton } from "../../common/StyledComponent";
 import { ask } from '@tauri-apps/plugin-dialog';
 import { platform } from "@tauri-apps/plugin-os";
@@ -65,6 +66,8 @@ export default function DrivesSection() {
   const { t } = useTranslation();
   const [drives, setDrives] = useState<DriveInfo[]>([]);
   const [loading, setLoading] = useState(true);
+  // Why the drives could not be read last time: not the same as having none.
+  const [loadError, setLoadError] = useState<string | null>(null);
   const isFetchingRef = useRef(false);
   const [editingDriveId, setEditingDriveId] = useState<string | null>(null);
   const [patternsText, setPatternsText] = useState("");
@@ -82,28 +85,41 @@ export default function DrivesSection() {
   const [patternsError, setPatternsError] = useState<string | null>(null);
   const [defaultPatterns, setDefaultPatterns] = useState<string[]>([]);
 
+  const loadDrives = useCallback(async () => {
+    const result = await invoke<DriveInfoResponse[]>("get_drives_info");
+    const loaded = result.map((drive) => ({
+      ...drive,
+      status: drive.status as DriveInfo["status"],
+    }));
+    setDrives(loaded);
+    setLoadError(null);
+    return loaded;
+  }, []);
+
   const fetchDrives = useCallback(async () => {
     if (isFetchingRef.current) return;
 
     isFetchingRef.current = true;
     try {
-      const result = await invoke<DriveInfoResponse[]>("get_drives_info");
-      setDrives(
-        result.map((drive) => ({
-          ...drive,
-          status: drive.status as DriveInfo["status"],
-        }))
-      );
+      await loadDrives();
     } catch (error) {
-      console.error("Failed to fetch drives:", error);
+      setLoadError(String(error));
     } finally {
       isFetchingRef.current = false;
       setLoading(false);
     }
-  }, []);
+  }, [loadDrives]);
 
+  // Again each time the window gets the focus back (from the browser after
+  // signing in again, from the drive folder...): it can stay open for hours.
   useEffect(() => {
     fetchDrives();
+    const unlisten = getCurrentWindow().onFocusChanged(({ payload: focused }) => {
+      if (focused) fetchDrives();
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
   }, [fetchDrives]);
 
   useEffect(() => {
@@ -164,40 +180,74 @@ export default function DrivesSection() {
     }
   };
 
-  const handleDelete = async (drive: DriveInfo) => {
+  // The drive being removed (the backend gives uploads under way up to 20 s),
+  // and why the last removal or Retry failed. Not on the drive's card: a drive
+  // whose removal failed half-way has none anymore.
+  const [removing, setRemoving] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<{ text: string; reason: string } | null>(null);
+
+  const handleDelete = async (listed: DriveInfo) => {
+    setActionError(null);
+    let drive: DriveInfo | undefined = listed;
+    try {
+      drive = (await loadDrives()).find((d) => d.id === listed.id);
+    } catch {
+      // Go on with what is on screen: the backend counts again anyway.
+    }
+    if (!drive) return;
+    const { id, name } = drive;
     const unsynced = drive.unsynced_files ?? 0;
     // On-demand: say what happens to the files (they stay in the cloud, the
     // folder empties) and warn loudly about changes not uploaded yet.
-    const message =
+    let message =
       drive.mode !== "on_demand"
         ? t("settings.deleteDriveConfirm", { name: drive.name })
         : unsynced > 0
           ? t("settings.deleteOnDemandDriveUnsynced", { name: drive.name, count: unsynced })
           : t("settings.deleteOnDemandDriveConfirm", { name: drive.name });
-    const confirmed = await ask(message, {
-      title: t("settings.deleteDrive"),
-      kind: "warning",
-    });
+    // Accepted only by answering the question that says so.
+    let force = unsynced > 0;
+    let done = false;
+    while (!done) {
+      const confirmed = await ask(message, {
+        title: t("settings.deleteDrive"),
+        kind: "warning",
+      });
+      if (!confirmed) return;
 
-    if (!confirmed) return;
-
-    try {
-      await invoke("remove_drive", { driveId: drive.id });
-      await fetchDrives();
-    } catch (error) {
-      console.error("Failed to delete drive:", error);
+      setRemoving(id);
+      done = true;
+      try {
+        await invoke("remove_drive", { driveId: id, force });
+      } catch (e) {
+        const error = e as RemoveDriveError;
+        if (error?.kind === "unsynced_changes") {
+          // Changed since the question was asked: ask the right one.
+          message = t("settings.deleteOnDemandDriveUnsynced", { name, count: error.count });
+          force = true;
+          done = false;
+        } else {
+          const reason = error?.kind === "failed" ? error.message : String(e);
+          setActionError({ reason, text: t("settings.deleteDriveFailed", { name, message: reason }) });
+        }
+      } finally {
+        setRemoving(null);
+      }
     }
+    await fetchDrives();
   };
 
   // "Retry" for an on-demand drive that could not be mounted. The backend
   // answers with the same plain-language explanation when it fails again.
   const [retrying, setRetrying] = useState<string | null>(null);
-  const handleRetryMount = async (driveId: string) => {
-    setRetrying(driveId);
+  const handleRetryMount = async ({ id, name }: DriveInfo) => {
+    setRetrying(id);
+    setActionError(null);
     try {
-      await invoke("resume_sync", { driveId });
+      await invoke("resume_sync", { driveId: id });
     } catch (error) {
-      console.error("Retry mount failed:", error);
+      const reason = String(error);
+      setActionError({ reason, text: t("popup.resumeFailed", { name, message: reason }) });
     } finally {
       setRetrying(null);
       await fetchDrives();
@@ -346,10 +396,31 @@ export default function DrivesSection() {
 
   return (
     <Box>
+      {/* Not when a card already gives that reason (a Retry that failed). */}
+      {actionError && !drives.some((d) => d.mount_error === actionError.reason) && (
+        <Alert severity="error" sx={{ mb: 2 }} onClose={() => setActionError(null)}>
+          {actionError.text}
+        </Alert>
+      )}
+      {loadError && (
+        <Alert
+          severity="error"
+          sx={{ mb: 2 }}
+          action={
+            <Button color="inherit" size="small" onClick={fetchDrives}>
+              {t("settings.retryMount")}
+            </Button>
+          }
+        >
+          {t("settings.drivesLoadFailed", { message: loadError })}
+        </Alert>
+      )}
       {drives.length === 0 ? (
-        <Typography variant="body2" color="text.secondary">
-          {t("settings.noDrives")}
-        </Typography>
+        !loadError && (
+          <Typography variant="body2" color="text.secondary">
+            {t("settings.noDrives")}
+          </Typography>
+        )
       ) : (
         <Stack spacing={2}>
           {drives.map((drive) => (
@@ -529,7 +600,7 @@ export default function DrivesSection() {
                             color="inherit"
                             size="small"
                             disabled={retrying === drive.id}
-                            onClick={() => handleRetryMount(drive.id)}
+                            onClick={() => handleRetryMount(drive)}
                           >
                             {t("settings.retryMount")}
                           </Button>
@@ -662,11 +733,20 @@ export default function DrivesSection() {
                     size="small"
                     color="error"
                     startIcon={<DeleteOutlineRounded />}
+                    disabled={removing !== null}
                     onClick={() => handleDelete(drive)}
                   >
                     {t("settings.deleteDrive")}
                   </SecondaryErrorButton>
                 </Box>
+                {removing === drive.id && (
+                  <Box sx={{ mt: 1.5 }}>
+                    <LinearProgress sx={{ borderRadius: 1, mb: 0.5 }} />
+                    <Typography variant="caption" color="text.secondary">
+                      {t("settings.removingDrive")}
+                    </Typography>
+                  </Box>
+                )}
               </CardContent>
             </Card>
           ))}

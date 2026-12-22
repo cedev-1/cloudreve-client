@@ -3,7 +3,7 @@ use chrono::{Duration, Utc};
 use cloudreve_api::api::UserApi;
 use cloudreve_sync::{
     config::LogLevel, ConfigManager, ConflictResolution, Credentials, DriveConfig, DriveInfo, DriveMode, DriveSummary,
-    StatusSummary,
+    RemoveDriveError, StatusSummary,
 };
 #[cfg(target_os = "macos")]
 use tauri::TitleBarStyle;
@@ -184,15 +184,24 @@ pub async fn add_drive(
     Ok(id)
 }
 
+/// `force`: the user accepted to lose the changes not uploaded yet. Without
+/// it, a drive that has some answers `RemoveDriveError::UnsyncedChanges`.
 #[tauri::command]
 pub async fn remove_drive(
     state: State<'_, AppStateHandle>,
     drive_id: String,
-) -> CommandResult<Option<DriveSummary>> {
-    let app_state = state.get().ok_or_else(|| "App not yet initialized".to_string())?;
+    force: Option<bool>,
+) -> Result<Option<DriveSummary>, RemoveDriveError> {
+    let failed = |message: String| RemoveDriveError::Failed { message };
+    let app_state = state.get().ok_or_else(|| failed("App not yet initialized".to_string()))?;
     // The removed drive as the UI knows it: never its tokens.
-    let result = app_state.drive_manager.remove_drive(&drive_id).await.map_err(|e| e.to_string())?.as_ref().map(DriveSummary::from);
-    app_state.drive_manager.persist().await.map_err(|e| e.to_string())?;
+    let result = app_state
+        .drive_manager
+        .remove_drive_checked(&drive_id, force.unwrap_or(false))
+        .await?
+        .as_ref()
+        .map(DriveSummary::from);
+    app_state.drive_manager.persist().await.map_err(|e| failed(e.to_string()))?;
     Ok(result)
 }
 
@@ -420,18 +429,36 @@ pub async fn show_reauthorize_window(
 }
 
 pub fn show_add_drive_window_impl(app: &AppHandle) {
-    show_drive_window_internal(app, "Add Drive", &get_url_with_lang("index.html/#/add-drive"));
+    show_drive_window_internal(app, "Add Drive", &get_url_with_lang("index.html/#/add-drive"), false);
 }
 
 pub fn show_reauthorize_window_impl(app: &AppHandle, drive_id: &str, site_url: &str, drive_name: &str) {
     let encoded_site_url = urlencoding::encode(site_url);
     let encoded_drive_name = urlencoding::encode(drive_name);
     let url_path = format!("index.html/#/reauthorize/{}/{}/{}", drive_id, encoded_site_url, encoded_drive_name);
-    show_drive_window_internal(app, "Reauthorize Drive", &get_url_with_lang(&url_path));
+    // `n`: a request of its own each time, or asking twice for the same drive
+    // would be the same address, and the page would stay where it was.
+    let url_path = format!("{}&n={}", get_url_with_lang(&url_path), Utc::now().timestamp_millis());
+    show_drive_window_internal(app, "Reauthorize Drive", &url_path, true);
 }
 
-fn show_drive_window_internal(app: &AppHandle, title: &str, url_path: &str) {
+/// `current`, the address of an open window, at the `#` route of `url_path`.
+fn at_route_of(mut current: tauri::Url, url_path: &str) -> tauri::Url {
+    current.set_fragment(url_path.split_once('#').map(|(_, route)| route));
+    current
+}
+
+/// `navigate`: whether a window already open leaves what it was showing for
+/// `url_path`. Not for "add drive": the browser sign-in comes back through it
+/// (deep link), to whichever page started it.
+fn show_drive_window_internal(app: &AppHandle, title: &str, url_path: &str, navigate: bool) {
     if let Some(window) = app.get_webview_window("add-drive") {
+        if navigate {
+            let _ = window.set_title(title);
+            if let Err(e) = window.url().and_then(|current| window.navigate(at_route_of(current, url_path))) {
+                tracing::error!(target: "main", error = %format_args!("{e:#}"), "Failed to navigate the drive window");
+            }
+        }
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -731,11 +758,47 @@ mod tests {
             pending_uploads: [("d1".to_string(), 2u64)].into_iter().collect(),
             mount_errors: [("d1".to_string(), "reason".to_string())].into_iter().collect(),
             upload_problems: [("d1".to_string(), "storage full".to_string())].into_iter().collect(),
+            expired_drives: vec!["d2".into()],
+            online: false,
         };
         let json = serde_json::to_value(&summary).unwrap();
         assert_eq!(json["mount_errors"]["d1"], "reason");
         assert_eq!(json["pending_uploads"]["d1"], 2);
         assert_eq!(json["upload_problems"]["d1"], "storage full");
+        assert_eq!(json["expired_drives"][0], "d2");
+        assert_eq!(json["online"], false);
+    }
+
+    /// The settings window tells "changes would be lost" (it asks) from any
+    /// other failure (it shows the message) by these exact fields
+    /// (`RemoveDriveError` in `ui/src/pages/settings/types.ts`).
+    #[test]
+    fn the_ui_can_tell_changes_not_uploaded_from_a_failed_removal() {
+        let json = |e: RemoveDriveError| serde_json::to_value(e).unwrap();
+        assert_eq!(
+            json(RemoveDriveError::UnsyncedChanges { count: 3 }),
+            serde_json::json!({ "kind": "unsynced_changes", "count": 3 })
+        );
+        assert_eq!(
+            json(RemoveDriveError::Failed { message: "disk full".into() }),
+            serde_json::json!({ "kind": "failed", "message": "disk full" })
+        );
+    }
+
+    /// "Reauthorize" while the add-drive window is open sends that window to
+    /// the reauthorize page: same document, only the route changes, and the
+    /// site and drive name reach it still encoded (they are path segments).
+    #[test]
+    fn an_open_drive_window_is_sent_to_the_reauthorize_route() {
+        let open = tauri::Url::parse("tauri://localhost/index.html/#/add-drive?lng=fr").unwrap();
+        let next = at_route_of(
+            open,
+            "index.html/#/reauthorize/d1/https%3A%2F%2Fcloud.example/My%20Drive%20%231?lng=fr&n=7",
+        );
+        assert_eq!(
+            next.as_str(),
+            "tauri://localhost/index.html/#/reauthorize/d1/https%3A%2F%2Fcloud.example/My%20Drive%20%231?lng=fr&n=7"
+        );
     }
 
     /// `AddDriveArgs.mode` must default to `FullMirror` when the field is

@@ -397,6 +397,7 @@ impl DriveManager {
         let mut write_guard = self.drives.write().await;
         write_guard.insert(id.clone(), mount_arc);
         drop(write_guard);
+        self.summary_notifier.notify_coalesced();
 
         // Start heartbeat monitoring if this is the first drive
         self.heartbeat_manager.start().await;
@@ -471,6 +472,7 @@ impl DriveManager {
 
         // Drop the write guard before calling delete to avoid potential deadlocks
         drop(write_guard);
+        self.summary_notifier.notify_coalesced();
 
         // Delete the mount (unregister sync root, cleanup, etc.)
         mount.delete().await.context("Failed to delete mount")?;
@@ -485,6 +487,26 @@ impl DriveManager {
         tracing::info!(target: "drive::manager", drive_id = %id, "Drive removed successfully");
 
         Ok(Some(config))
+    }
+
+    /// `remove_drive` as the settings window asks for it: refused while
+    /// changes are not on the server yet, since removing the drive deletes
+    /// them, unless the user accepted to lose them (`force`).
+    pub async fn remove_drive_checked(
+        &self,
+        id: &str,
+        force: bool,
+    ) -> std::result::Result<Option<DriveConfig>, RemoveDriveError> {
+        if !force
+            && let Some(mount) = self.get_drive(id).await
+        {
+            let count = mount.unsynced_file_count().await;
+            if count > 0 {
+                tracing::info!(target: "drive::manager", drive_id = %id, count, "Drive not removed: changes are not uploaded yet");
+                return Err(RemoveDriveError::UnsyncedChanges { count });
+            }
+        }
+        self.remove_drive(id).await.map_err(|e| RemoveDriveError::Failed { message: format!("{e:#}") })
     }
 
     /// Get a drive by ID
@@ -835,6 +857,7 @@ impl DriveManager {
         let mut pending_uploads = HashMap::new();
         let mut mount_errors = HashMap::new();
         let mut upload_problems = HashMap::new();
+        let mut expired_drives = Vec::new();
         for mount in read_guard.values() {
             let config = mount.get_config().await;
             // D7: an on-demand drive never runs `FullSync`
@@ -870,6 +893,9 @@ impl DriveManager {
             }
             if mount.is_paused() {
                 paused_drives.push(mount.id.clone());
+            }
+            if mount.get_status_flags().await.is_credential_expired() {
+                expired_drives.push(mount.id.clone());
             }
             drives.push(DriveSummary::from(&config));
         }
@@ -956,6 +982,8 @@ impl DriveManager {
             pending_uploads,
             mount_errors,
             upload_problems,
+            expired_drives,
+            online: self.heartbeat_manager.is_online(),
         })
     }
 
@@ -1202,6 +1230,7 @@ impl DriveManager {
 #[cfg(test)]
 mod tests {
     use super::conflicted_copy_path;
+    use super::RemoveDriveError;
     use crate::sidebar::SidebarBackend;
     use crate::sidebar::tests::FakeSidebar;
     use super::DriveManager;
@@ -1980,6 +2009,189 @@ mod tests {
         assert_eq!(remounts(), at_launch + 1, "the unmount must tell Finder");
         manager.resume_drive(&drives[0].id).await.expect("resume");
         assert_eq!(remounts(), at_launch + 2, "the remount must tell Finder");
+        cleanup(manager, &drives).await;
+    }
+
+    /// Whether the popup is told to refetch, now that `rx` went quiet.
+    async fn signals_a_change(rx: &mut tokio::sync::broadcast::Receiver<crate::Event>) -> bool {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let crate::Event::SummaryChanged = rx.recv().await.expect("broadcaster alive") {
+                    return;
+                }
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Lets the signals of the previous step (up to one coalescing interval
+    /// late) go by.
+    async fn drain(rx: &mut tokio::sync::broadcast::Receiver<crate::Event>) {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        while rx.try_recv().is_ok() {}
+    }
+
+    /// The popup refetches only when told to. On-demand uploads never go
+    /// through the task queue, which is what tells it for a mirror drive:
+    /// an open popup kept saying "up to date" over files still waiting.
+    #[tokio::test]
+    async fn every_on_demand_upload_step_tells_the_popup() {
+        use cloudreve_vfs::vfs::VfsEvent;
+        let (manager, drive_id, _hook, _tmp) = manager_with_one_on_demand_drive_at("http://127.0.0.1:9").await;
+        let mount = manager.get_drive(&drive_id).await.unwrap();
+        let mut rx = manager.event_broadcaster.subscribe();
+        let file = || "cloudreve://my/sync/report.pdf".to_string();
+
+        for event in [
+            VfsEvent::UploadQueued { remote_path: file() },
+            VfsEvent::UploadFailed { remote_path: file(), error: "timeout".into(), will_retry: true },
+            VfsEvent::UploadCancelled { remote_path: file() },
+            VfsEvent::UploadSucceeded { remote_path: file(), new_etag: "e2".into() },
+        ] {
+            drain(&mut rx).await;
+            let what = format!("{event:?}");
+            mount.fold_vfs_event(event).await;
+            assert!(signals_a_change(&mut rx).await, "{what} left the popup stale");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drive_that_breaks_pauses_or_recovers_tells_the_popup() {
+        let (manager, drive_id, _hook, _tmp) = manager_with_one_on_demand_drive_at("http://127.0.0.1:9").await;
+        let mount = manager.get_drive(&drive_id).await.unwrap();
+        let mut rx = manager.event_broadcaster.subscribe();
+
+        drain(&mut rx).await;
+        mount.on_vfs_server_stopped("nfs server task panicked");
+        assert!(signals_a_change(&mut rx).await, "a dead mount");
+
+        drain(&mut rx).await;
+        mount.set_mount_problem(None);
+        assert!(signals_a_change(&mut rx).await, "a mount problem cleared");
+
+        drain(&mut rx).await;
+        mount.set_credential_expired(true).await;
+        assert!(signals_a_change(&mut rx).await, "expired credentials");
+
+        drain(&mut rx).await;
+        manager.pause_drive(&drive_id).await.unwrap();
+        assert!(signals_a_change(&mut rx).await, "a pause");
+
+        drain(&mut rx).await;
+        manager.resume_drive(&drive_id).await.unwrap();
+        assert!(signals_a_change(&mut rx).await, "a resume");
+    }
+
+    #[tokio::test]
+    async fn adding_or_removing_a_drive_tells_the_popup() {
+        let (manager, tmp) = empty_manager().await;
+        manager.install_vfs_mount_hook_for_tests(MountTestHook::new());
+        let mut rx = manager.event_broadcaster.subscribe();
+
+        let id = manager.add_drive(on_demand_drive(tmp.path(), "Work", false)).await.expect("add");
+        assert!(signals_a_change(&mut rx).await, "a new drive");
+
+        drain(&mut rx).await;
+        manager.remove_drive(&id).await.expect("remove");
+        assert!(signals_a_change(&mut rx).await, "a removed drive");
+    }
+
+    /// What the popup's footer needs to not say "up to date" over a drive
+    /// that has to be signed in again, or while the server is unreachable
+    /// (a popup opened later never saw the event that said so).
+    #[tokio::test]
+    async fn the_status_summary_names_the_drives_to_sign_in_again_and_says_whether_we_are_online() {
+        let (manager, drive_id, _hook, _tmp) = manager_with_one_on_demand_drive_at("http://127.0.0.1:9").await;
+        let summary = manager.get_status_summary(None).await.unwrap();
+        assert!(summary.expired_drives.is_empty(), "{:?}", summary.expired_drives);
+        assert!(summary.online, "nothing failed yet");
+
+        manager.get_drive(&drive_id).await.unwrap().set_credential_expired(true).await;
+        // The first ping, right away, finds the port closed.
+        manager.heartbeat_manager.start().await;
+        let mut summary = manager.get_status_summary(None).await.unwrap();
+        for _ in 0..100 {
+            if !summary.online {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            summary = manager.get_status_summary(None).await.unwrap();
+        }
+        manager.heartbeat_manager.stop().await;
+
+        assert_eq!(summary.expired_drives, vec![drive_id]);
+        assert!(!summary.online, "the server cannot be reached");
+    }
+
+    /// The settings window shows a count taken when it was opened: a change
+    /// made since must still stop the removal, which deletes the drafts.
+    #[tokio::test]
+    async fn a_drive_with_changes_not_uploaded_is_only_removed_when_told_to_lose_them() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/api/v4/file"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0, "msg": "",
+                "data": {
+                    "files": [],
+                    "pagination": { "page": 1, "page_size": 500, "total_items": 0 },
+                    "props": { "max_page_size": 10000, "order_by_options": ["name"], "order_direction_options": ["asc"] },
+                },
+            })))
+            .mount(&server)
+            .await;
+        let (manager, drive_id, hook, _tmp) = manager_with_one_on_demand_drive_at(&server.uri()).await;
+        let cache_dir = crate::drive::vfs_mode::cache_dir_for(&drive_id).unwrap();
+        let vfs = manager.get_drive(&drive_id).await.unwrap().vfs.lock().await.clone().unwrap();
+        // Still open in an app: nothing queued yet, only on this computer.
+        let (_node, h) = vfs.create(vfs.tree().root(), "minutes.txt").await.expect("create");
+        vfs.write(h, 0, b"decisions").await.expect("write");
+
+        let refused = manager.remove_drive_checked(&drive_id, false).await.expect_err("changes would be lost");
+        assert_eq!(refused, RemoveDriveError::UnsyncedChanges { count: 1 });
+        assert!(manager.get_drive(&drive_id).await.is_some(), "the drive must still be there");
+        assert_eq!(hook.unmount_count(), 0, "and still mounted");
+        assert_eq!(vfs.unsynced_file_count().await, 1);
+
+        let removed = manager.remove_drive_checked(&drive_id, true).await.expect("the user accepted the loss");
+        assert_eq!(removed.map(|c| c.id), Some(drive_id.clone()));
+        assert!(manager.get_drive(&drive_id).await.is_none());
+        assert!(!cache_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn a_drive_with_nothing_left_to_upload_is_removed_without_a_word() {
+        let (manager, drive_id, _hook, _tmp) = manager_with_one_on_demand_drive_at("http://127.0.0.1:9").await;
+        manager.remove_drive_checked(&drive_id, false).await.expect("nothing to lose");
+        assert!(manager.get_drive(&drive_id).await.is_none());
+    }
+
+    /// A drive whose cache could not be opened at launch has no `Vfs` to
+    /// ask, but the changes of the last session are still in its folder,
+    /// and removing the drive deletes that folder.
+    #[tokio::test]
+    async fn changes_left_on_disk_count_even_when_the_drive_could_not_start() {
+        let (manager, _sidebar, drives, _tmp) = launch_with(|tmp| {
+            let drive = on_demand_drive(tmp, "Work", false);
+            let cache = crate::drive::vfs_mode::cache_dir_for(&drive.id).unwrap();
+            let mut drafts = cloudreve_vfs::writeback::DraftStore::open(&cache.join("drafts")).unwrap();
+            for name in ["a.txt", "b.txt"] {
+                drafts
+                    .begin(&format!("cloudreve://my/{name}"), "e1", cloudreve_vfs::writeback::DraftInit::Empty)
+                    .unwrap();
+            }
+            // The block cache cannot be opened over a plain file.
+            std::fs::write(cache.join("blocks"), b"").unwrap();
+            vec![drive]
+        })
+        .await;
+        let mount = manager.get_drive(&drives[0].id).await.expect("kept at launch");
+        assert!(mount.vfs.lock().await.is_none(), "precondition: the drive has no vfs");
+
+        let info = manager.get_drives_info().await.unwrap().remove(0);
+        assert_eq!(info.unsynced_files, 2);
+        let refused = manager.remove_drive_checked(&drives[0].id, false).await.expect_err("changes would be lost");
+        assert_eq!(refused, RemoveDriveError::UnsyncedChanges { count: 2 });
         cleanup(manager, &drives).await;
     }
 }

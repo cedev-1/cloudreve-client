@@ -1,8 +1,8 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { busySummary, emptySummary, photosDrive, workDrive } from "./fixtures";
 import { LANGUAGES, renderApp } from "./render";
-import { callsTo, emitEvent, mockCommands } from "./tauri";
+import { callsTo, emitEvent, focusWindow, mockCommands } from "./tauri";
 
 // What the user reads, written down per language (not looked up in the
 // translation files: a key that stops resolving must fail here).
@@ -20,6 +20,7 @@ const S = {
     fiveMinutesAgo: "5 minutes ago",
     modifiedBoth: "Modified on both sides",
     resolve: "Resolve",
+    resolveFailed: "Could not resolve this conflict: disk full",
     keepLocal: "Keep local version",
     keepLocalHint: "Overwrites the server file",
     keepRemote: "Keep server version",
@@ -37,6 +38,17 @@ const S = {
     pause: "Pause sync",
     resume: "Resume sync",
     paused: "Sync paused",
+    somePaused: "Sync paused on 1 drive(s)",
+    pauseFailed: "\"Photos\" could not be paused: watcher busy",
+    resumeFailed: "\"Photos\" could not be resumed: watcher busy",
+    retryFailed: "\"Work\" could not be resumed: Drive not found: drive-work",
+    loading: "Loading...",
+    statusUnavailable: "Can't check the status of your files. Trying again...",
+    driveUnavailable: "1 drive(s) not available",
+    signInAgain: "Sign in again to sync 1 drive(s)",
+    credentialExpired: "\"Work\" needs you to sign in again. Nothing syncs until then.",
+    reauthorize: "Reauthorize",
+    uploadsBlocked: "Some changes are not uploading",
   },
   fr: {
     all: "Tous",
@@ -51,6 +63,7 @@ const S = {
     fiveMinutesAgo: "Il y a 5 minutes",
     modifiedBoth: "Modifié des deux côtés",
     resolve: "Résoudre",
+    resolveFailed: "Impossible de résoudre ce conflit : disk full",
     keepLocal: "Garder la version locale",
     keepLocalHint: "Écrase le fichier sur le serveur",
     keepRemote: "Garder la version du serveur",
@@ -68,6 +81,17 @@ const S = {
     pause: "Mettre la synchronisation en pause",
     resume: "Reprendre la synchronisation",
     paused: "Synchronisation en pause",
+    somePaused: "Synchronisation en pause sur 1 disque(s)",
+    pauseFailed: "« Photos » n'a pas pu être mis en pause : watcher busy",
+    resumeFailed: "« Photos » n'a pas pu reprendre : watcher busy",
+    retryFailed: "« Work » n'a pas pu reprendre : Drive not found: drive-work",
+    loading: "Chargement...",
+    statusUnavailable: "Impossible de vérifier l'état de vos fichiers. Nouvel essai...",
+    driveUnavailable: "1 disque(s) indisponible(s)",
+    signInAgain: "Reconnectez-vous pour synchroniser 1 disque(s)",
+    credentialExpired: "« Work » demande de vous reconnecter. Rien n'est synchronisé d'ici là.",
+    reauthorize: "Réautoriser",
+    uploadsBlocked: "Certaines modifications ne sont pas envoyées",
   },
 };
 
@@ -216,5 +240,165 @@ describe.each(LANGUAGES)("popup (%s)", (lng) => {
     expect(callsTo("pause_sync")).toEqual([{ driveId: photosDrive.id }, { driveId: workDrive.id }]);
     expect(await screen.findByText(s.paused)).toBeInTheDocument();
     expect(screen.getByTitle(s.resume)).toBeInTheDocument();
+  });
+
+  // With "fast popup launch" (the default) closing the popup only hides it:
+  // the same page comes back later, over whatever it last showed.
+  it("asks again each time it is shown", async () => {
+    let waiting = 0;
+    mockCommands({
+      get_status_summary: () => emptySummary({ pending_uploads: { [workDrive.id]: waiting } }),
+    });
+    await renderApp("/popup", lng);
+    await screen.findByText(s.noActivity);
+    expect(screen.queryByTitle(s.pendingUploads)).not.toBeInTheDocument();
+
+    waiting = 3;
+    act(() => focusWindow(true));
+    expect(await screen.findByTitle(s.pendingUploads)).toBeInTheDocument();
+
+    // Some window managers show a window without focusing it.
+    waiting = 0;
+    act(() => void document.dispatchEvent(new Event("visibilitychange")));
+    await waitFor(() => expect(screen.queryByTitle(s.pendingUploads)).not.toBeInTheDocument());
+  });
+
+  it.each([
+    ["files waiting to upload", { pending_uploads: { [workDrive.id]: 3 } }, "pendingUploads"],
+    [
+      "uploads that keep failing",
+      { pending_uploads: { [workDrive.id]: 3 }, upload_problems: { [workDrive.id]: "Your storage is full." } },
+      "uploadsBlocked",
+    ],
+    ["a drive that is not mounted", { mount_errors: { [workDrive.id]: "The folder is in use." } }, "driveUnavailable"],
+    ["an expired sign-in", { expired_drives: [workDrive.id] }, "signInAgain"],
+    ["an unreachable server", { online: false }, "offline"],
+    ["a paused drive among others", { paused_drives: [workDrive.id] }, "somePaused"],
+  ] as const)("does not say up to date over %s", async (_what, state, expected) => {
+    mockCommands({ get_status_summary: () => emptySummary(state) });
+    await renderApp("/popup", lng);
+    expect(await screen.findByText(s[expected])).toBeInTheDocument();
+    expect(screen.queryByText(s.upToDate)).not.toBeInTheDocument();
+  });
+
+  it("speaks only of the selected drive", async () => {
+    mockCommands({ get_status_summary: () => emptySummary({ pending_uploads: { [workDrive.id]: 3 } }) });
+    const { user } = await renderApp("/popup", lng);
+    await screen.findByText(s.pendingUploads);
+    await user.click(screen.getByText(photosDrive.name));
+    expect(await screen.findByText(s.upToDate)).toBeInTheDocument();
+    await user.click(screen.getByText(workDrive.name));
+    expect(await screen.findByText(s.pendingUploads)).toBeInTheDocument();
+  });
+
+  it("offers to sign in again to a drive whose sign-in expired", async () => {
+    mockCommands({
+      get_status_summary: () => emptySummary({ expired_drives: [workDrive.id] }),
+      show_reauthorize_window: () => null,
+    });
+    const { user } = await renderApp("/popup", lng);
+    const alert = (await screen.findByText(s.credentialExpired)).closest("[role=alert]") as HTMLElement;
+    await user.click(within(alert).getByRole("button", { name: s.reauthorize }));
+    expect(callsTo("show_reauthorize_window")).toEqual([
+      { driveId: workDrive.id, siteUrl: workDrive.instance_url, driveName: workDrive.name },
+    ]);
+  });
+
+  // The app answers with an error until its drives are loaded.
+  it("does not say up to date when it cannot know, and recovers by itself", async () => {
+    let ready = false;
+    mockCommands({
+      get_status_summary: () => {
+        if (!ready) throw "App not yet initialized";
+        return emptySummary();
+      },
+    });
+    await renderApp("/popup", lng);
+    expect(await screen.findByText(s.statusUnavailable)).toBeInTheDocument();
+    expect(screen.queryByText(s.upToDate)).not.toBeInTheDocument();
+    ready = true;
+    expect(await screen.findByText(s.upToDate, {}, { timeout: 6000 })).toBeInTheDocument();
+    expect(screen.queryByText(s.statusUnavailable)).not.toBeInTheDocument();
+  });
+
+  it("does not say up to date before the first answer", async () => {
+    mockCommands({ get_status_summary: () => new Promise(() => {}) });
+    await renderApp("/popup", lng);
+    expect((await screen.findAllByText(s.loading)).length).toBeGreaterThan(0);
+    expect(screen.queryByText(s.upToDate)).not.toBeInTheDocument();
+  });
+
+  it("pauses or resumes the other drives when one fails, and says which", async () => {
+    let paused: string[] = [];
+    const flip = (next: () => string[]) => (args: Record<string, unknown> | undefined) => {
+      if (args!.driveId === photosDrive.id) throw "watcher busy";
+      paused = next();
+      return null;
+    };
+    mockCommands({
+      get_status_summary: () => emptySummary({ paused_drives: paused }),
+      pause_sync: flip(() => [workDrive.id]),
+      resume_sync: flip(() => []),
+    });
+    const { user } = await renderApp("/popup", lng);
+    await user.click(await screen.findByTitle(s.pause));
+    expect(await screen.findByText(s.pauseFailed)).toBeInTheDocument();
+    expect(await screen.findByText(s.somePaused)).toBeInTheDocument();
+    expect(callsTo("pause_sync")).toEqual([{ driveId: photosDrive.id }, { driveId: workDrive.id }]);
+
+    paused = [photosDrive.id, workDrive.id];
+    act(() => focusWindow(true));
+    await user.click(await screen.findByTitle(s.resume));
+    expect(await screen.findByText(s.resumeFailed)).toBeInTheDocument();
+    expect(screen.queryByText(s.pauseFailed)).not.toBeInTheDocument();
+    expect(callsTo("resume_sync")).toEqual([{ driveId: photosDrive.id }, { driveId: workDrive.id }]);
+  });
+
+  it("says why a Retry failed, once", async () => {
+    let error = "Drive not found: drive-work";
+    const reason = "The folder is in use by another program.";
+    mockCommands({
+      get_status_summary: () => emptySummary({ mount_errors: { [workDrive.id]: reason } }),
+      resume_sync: () => {
+        throw error;
+      },
+    });
+    const { user } = await renderApp("/popup", lng);
+    const retry = await screen.findByRole("button", { name: s.retry });
+    await user.click(retry);
+    expect(await screen.findByText(s.retryFailed)).toBeInTheDocument();
+
+    // Usually the reason already on screen: not repeated.
+    error = reason;
+    await user.click(retry);
+    await waitFor(() => expect(screen.queryByText(s.retryFailed)).not.toBeInTheDocument());
+    expect(callsTo("resume_sync")).toHaveLength(2);
+    expect(screen.getAllByText(reason, { exact: false })).toHaveLength(1);
+  });
+
+  it("says why a conflict could not be resolved, and lets the user try again", async () => {
+    let fail = true;
+    mockCommands({
+      get_status_summary: () => (fail ? busySummary() : { ...busySummary(), conflicts: [] }),
+      resolve_conflict: () => {
+        if (fail) throw "disk full";
+        return null;
+      },
+    });
+    const { user } = await renderApp("/popup", lng);
+    const keepBoth = async () => {
+      await user.click(await screen.findByRole("button", { name: s.resolve }));
+      await user.click(within(await screen.findByRole("menu")).getByText(s.keepBoth));
+    };
+    await keepBoth();
+    expect(await screen.findByText(s.resolveFailed)).toBeInTheDocument();
+    expect(screen.getByText("budget.xlsx")).toBeInTheDocument();
+
+    fail = false;
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+    await keepBoth();
+    await waitFor(() => expect(screen.queryByText("budget.xlsx")).not.toBeInTheDocument());
+    expect(screen.queryByText(s.resolveFailed)).not.toBeInTheDocument();
+    expect(callsTo("resolve_conflict")).toHaveLength(2);
   });
 });

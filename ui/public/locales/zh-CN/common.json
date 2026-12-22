@@ -52,7 +52,8 @@
       "stateMismatch": "认证失败：状态不匹配。请重试。",
       "addDriveFailed": "添加失败：{{message}}",
       "userIdMismatch": "重新授权使用的账户与原云盘所有者不一致，请使用相同账户登录。"
-    }
+    },
+    "folderWillMerge": "此文件夹不为空：其中的文件将与您的云端合并并上传。"
   },
   "popup": {
     "allDrives": "全部",
@@ -84,7 +85,16 @@
     "retry": "重试",
     "pause": "暂停同步",
     "resume": "恢复同步",
-    "pausedStatus": "同步已暂停"
+    "pausedStatus": "同步已暂停",
+    "statusUnavailable": "无法检查文件状态，正在重试...",
+    "drivesUnavailable": "{{count}} 个云盘不可用",
+    "signInAgainStatus": "请重新登录以同步 {{count}} 个云盘",
+    "credentialExpired": "“{{name}}”需要您重新登录，在此之前不会同步任何内容。",
+    "uploadProblemStatus": "部分更改未能上传",
+    "somePausedStatus": "{{count}} 个云盘已暂停同步",
+    "pauseFailed": "无法暂停“{{name}}”：{{message}}",
+    "resumeFailed": "无法恢复“{{name}}”：{{message}}",
+    "conflictResolveFailed": "无法解决此冲突：{{message}}"
   },
   "settings": {
     "title": "设置",
@@ -171,7 +181,10 @@
     "autoInstallUpdatesDescription": "自动下载并安装更新，无需提示",
     "retryMount": "重试",
     "deleteOnDemandDriveConfirm": "要从这台电脑移除“{{name}}”吗？你的文件仍保留在云端；这台电脑上的文件夹将变为空。",
-    "deleteOnDemandDriveUnsynced": "“{{name}}”中有 {{count}} 个文件的更改尚未上传。如果现在移除该云盘，这些更改将会丢失。仍要移除吗？"
+    "deleteOnDemandDriveUnsynced": "“{{name}}”中有 {{count}} 个文件的更改尚未上传。如果现在移除该云盘，这些更改将会丢失。仍要移除吗？",
+    "removingDrive": "正在移除... 将等待几秒以完成正在进行的上传。",
+    "deleteDriveFailed": "无法移除“{{name}}”：{{message}}",
+    "drivesLoadFailed": "无法加载您的云盘：{{message}}"
   },
   "about": {
     "homepage": "主页",
